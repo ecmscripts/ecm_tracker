@@ -22,6 +22,9 @@ def _load_matplotlib():
 
 class PressureStrainPlotWindow(QWidget):
     def __init__(self, owner):
+        # Import before the QWidget exists: a failing matplotlib backend must not leave a
+        # half-built child widget parented to the plugin window on every Plot click.
+        FigureCanvas, Toolbar, Figure = _load_matplotlib()
         super().__init__(owner)
         self.owner = owner
         self.setWindowFlags(Qt.WindowType.Window)
@@ -29,7 +32,6 @@ class PressureStrainPlotWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)  # owner drops its reference on close
         self.resize(760, 560)
 
-        FigureCanvas, Toolbar, Figure = _load_matplotlib()
         self.figure = Figure(tight_layout=True)
         self.canvas = FigureCanvas(self.figure)
         self.ax = self.figure.add_subplot(1, 1, 1)

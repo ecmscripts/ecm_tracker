@@ -9,7 +9,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QPointF
+from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 from app.core.cleanup import BAND_CAP, Thresholds, build_mask, compute_metrics, thresholds_from_dict, thresholds_to_dict
 from app.core.image_sequence import discover
@@ -256,6 +256,203 @@ class BugfixRegressions(unittest.TestCase):
         host.state.result, host.state.active_mask = make(7), np.ones(7, bool)
         with patch("builtins.id", return_value=stale_id):
             self.assertEqual(ctx.metrics().n_points, 7)
+
+    # ---- 2026-10-20 review pass -----------------------------------------------------------
+    def test_space_pan_releases_when_canvas_loses_focus(self):
+        from PySide6.QtGui import QFocusEvent, QKeyEvent
+        host = self.host()
+        canvas = host.canvas
+        canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
+        self.assertTrue(canvas._space_pan)
+        canvas.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))  # the key-release never arrives
+        self.assertFalse(canvas._space_pan)
+        self.assertFalse(canvas._panning)
+
+    def test_second_load_during_validation_is_reported_not_raised(self):
+        host = self.host()
+        host.session._validating = True  # a load is still decoding frames (progress dialog pumping events)
+        try:
+            with patch("app.gui.main_window.QMessageBox.critical", return_value=None) as box:
+                ok = host._load_paths(discover(str(self.root / "images")), str(self.root / "images"))
+        finally:
+            host.session._validating = False
+        self.assertFalse(ok)
+        self.assertTrue(box.called)
+
+    def test_point_manager_metrics_follow_result_replacement(self):
+        host = self.tracked_host()
+        host._open_point_manager()
+        dialog = host._point_manager
+        stale_id = id(host.state.result)
+        host.session.clear_tracking()
+        host.session.detect_grid(spacing_x=40, spacing_y=40)
+        host.session.track()  # a different, smaller point set
+        with patch("builtins.id", return_value=stale_id):
+            dialog.rebuild()
+        self.assertIs(dialog._metrics, host.session.metrics())
+        self.assertEqual(dialog._metrics.n_points, host.state.result.n_points)
+        self.assertEqual(dialog.table.rowCount(), host.state.result.n_points)
+
+    def test_parameter_dialogs_commit_through_session(self):
+        from app.scripting.session import PARAMS
+        from app.gui.dialogs import CornerDetectionDialog, GridDialog, TrackerDialog
+        host = self.host()
+        seen = []
+        host.session.add_listener(lambda kinds: seen.append(set(kinds)))
+        recorder = host.session.start_recording()
+        for opener, cls, field, value in (
+            (host._open_tracker_dialog, TrackerDialog, "win_size", 31),
+            (host._open_corner_dialog, CornerDetectionDialog, "max_corners", 123),
+            (host._open_grid_dialog, GridDialog, "spacing_x", 33),
+        ):
+            def exec_(dialog, field=field, value=value):
+                getattr(dialog, field).setValue(value)
+                return 1
+            with patch.object(cls, "exec", new=exec_):  # a plain function binds `dialog` as self
+                opener()
+        self.assertEqual(host.state.lk_params["win_size"], 31)
+        self.assertEqual(host.state.shi_tomasi_params["maxCorners"], 123)
+        self.assertEqual(host.state.grid_params["spacing_x"], 33)
+        self.assertEqual([k for k in seen if PARAMS in k], [{PARAMS}] * 3)
+        script = host.session.stop_recording().script()
+        self.assertIn("session.set_lk_params(", script)
+        self.assertIn("win_size=31", script)
+        self.assertIsNot(recorder, None)
+
+    def test_point_manager_regains_canvas_after_roi_definition(self):
+        from app.gui.point_manager import PointSelectInteraction
+        host = self.host()
+        host.state.roi = ROI([(40, 40), (280, 40), (280, 200), (40, 200)])
+        host._detect_grid()
+        host._open_point_manager()
+        self.assertIsInstance(host.canvas._interaction, PointSelectInteraction)
+        host._begin_roi_definition("rectangle")
+        tool = host.canvas._interaction
+        tool.on_press(QPointF(10, 10), None)
+        tool.on_move(QPointF(120, 120), None)
+        tool.on_release(QPointF(120, 120), None)
+        self.assertIsInstance(host.canvas._interaction, PointSelectInteraction)
+        host._begin_roi_definition("ngon")
+        host._cancel_roi_definition()
+        self.assertIsInstance(host.canvas._interaction, PointSelectInteraction)
+        host.add_points_action.setChecked(True)
+        host.add_points_action.setChecked(False)
+        self.assertIsInstance(host.canvas._interaction, PointSelectInteraction)
+        host._point_manager.reject()
+        self.assertIsNone(host.canvas._interaction)
+
+    def _zones_window(self, host):
+        from plugins.affine_zones.zones import AffineZonesWindow, Zone
+        ctx = PluginContext(host, "affine_zones")
+        self.addCleanup(ctx.dispose)
+        window = AffineZonesWindow(ctx)
+        self.addCleanup(window.close)
+        window.show()
+        window.zones.append(Zone([(30, 30), (290, 30), (290, 210), (30, 210)], "#2563eb"))
+        window.zones.append(Zone([(60, 60), (200, 60), (200, 180), (60, 180)], "#16a34a"))
+        window._refresh()
+        return window
+
+    def test_frame_scrub_does_not_replot_or_refresh_gauge(self):
+        host = self.tracked_host()
+        window = self._zones_window(host)
+        window._open_plot()
+        window._open_gauge()
+        with patch.object(window, "_refresh_plot") as replot, \
+                patch.object(window._gauge_window, "refresh") as gauge, \
+                patch.object(window, "fit_zone", wraps=window.fit_zone) as fits:
+            host._go_to_frame(2)
+        self.assertFalse(replot.called)
+        self.assertFalse(gauge.called)
+        self.assertEqual(fits.call_count, len(window.zones))  # current-frame fits only
+        with patch.object(window, "_refresh_plot") as replot:
+            window._refresh()  # a data change (result/mask/zones) still replots
+        self.assertTrue(replot.called)
+
+    def test_ransac_dialog_closes_when_result_is_discarded(self):
+        host = self.tracked_host()
+        window = self._zones_window(host)
+        window.table.selectRow(0)
+        window._open_ransac()
+        self.assertIsNotNone(window._ransac_dialog)
+        host.set_frame_range(0, 2)  # discards the result the dialog was previewing
+        self.assertIsNone(window._ransac_dialog)
+        self.assertIsNone(window._ransac_preview)
+
+    def test_finish_zone_button_keeps_too_few_vertices(self):
+        host = self.host()
+        window = self._zones_window(host)
+        n = len(window.zones)
+        window._start_zone()
+        tool = window._tool
+        tool.on_press(QPointF(5, 5), None)
+        tool.on_press(QPointF(50, 5), None)
+        window._finish_zone()  # the button
+        self.assertIs(window._tool, tool)
+        self.assertEqual(len(tool.vertices), 2)
+        self.assertIn("at least 3", host.statusBar().currentMessage())
+        tool.on_press(QPointF(50, 50), None)
+        window._finish_zone()
+        self.assertIsNone(window._tool)
+        self.assertEqual(len(window.zones), n + 1)
+        # With no vertices the button just leaves drawing mode.
+        window._start_zone()
+        window._finish_zone()
+        self.assertIsNone(window._tool)
+        self.assertEqual(len(window.zones), n + 1)
+
+    def test_zone_vertices_ignored_off_reference_frame(self):
+        host = self.host()
+        window = self._zones_window(host)
+        window._start_zone()
+        host._go_to_frame(2)
+        window._tool.on_press(QPointF(5, 5), None)
+        self.assertEqual(window._tool.vertices, [])
+        self.assertIn("reference frame", host.statusBar().currentMessage())
+        host._go_to_frame(0)
+        window._tool.on_press(QPointF(5, 5), None)
+        self.assertEqual(len(window._tool.vertices), 1)
+
+    def test_stretch_plot_without_data_has_no_legend_warning(self):
+        import warnings
+        host = self.host()
+        window = self._zones_window(host)  # zones but no result
+        window.ctx._state.result = None
+        from plugins.affine_zones.zones import StretchPlotWindow, _load_matplotlib
+        plot = StretchPlotWindow(window, _load_matplotlib())
+        self.addCleanup(plot.close)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            plot.replot()
+        self.assertIsNone(plot.ax.get_legend())
+
+    def test_pressure_csv_header_tolerates_padding(self):
+        from plugins.pressure_strain.analysis import parse_pressure_csv
+        path = self.root / "pressure.csv"
+        path.write_text(
+            "Timestamp, Arduino_ms, Raw_mbar\n"
+            "2026-01-01 10:00:00.000, 1000, 1013.2\n"
+            "2026-01-01 10:00:01.000, 2000, 1013.4\n"
+            "2026-01-01 10:00:02.000, 3000, 1013.9\n",
+            encoding="utf-8",
+        )
+        data = parse_pressure_csv(str(path))
+        self.assertEqual(len(data.pressure_mbar), 3)
+
+    def test_pressure_plot_failure_leaves_no_orphan_widget(self):
+        from plugins.pressure_strain.window import PressureStrainWindow
+        host = self.host()
+        ctx = PluginContext(host, "pressure_strain")
+        self.addCleanup(ctx.dispose)
+        window = PressureStrainWindow(ctx)
+        self.addCleanup(window.close)
+        before = len(window.findChildren(QWidget))
+        with patch("plugins.pressure_strain.plot._load_matplotlib", side_effect=ImportError("no backend")), \
+                patch.object(window, "plot_series_or_reason", return_value=(object(), None)), \
+                patch("plugins.pressure_strain.window.QMessageBox.critical", return_value=None):
+            window._open_plot()
+        self.assertIsNone(window._plot_window)
+        self.assertEqual(len(window.findChildren(QWidget)), before)
 
     # ---- discovery ------------------------------------------------------------------------
     def test_directory_scan_skips_hidden_files(self):

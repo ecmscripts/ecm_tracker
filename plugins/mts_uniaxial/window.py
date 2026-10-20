@@ -180,6 +180,7 @@ class MtsUniaxialWindow(QWidget):
         self.axis_enabled = QCheckBox("Use measured loading axis (reference image)")
         self.axis_angle = QDoubleSpinBox()
         self.axis_angle.setRange(-180, 180)
+        self.axis_angle.setKeyboardTracking(False)  # apply on Enter/focus-out, not per keystroke
         self.axis_angle.setSuffix("° clockwise from image +x")
         self.axis_enabled.toggled.connect(self._on_material_param_changed)
         self.axis_angle.valueChanged.connect(self._on_material_param_changed)
@@ -255,6 +256,12 @@ class MtsUniaxialWindow(QWidget):
 
         self.crop_lo = QSlider(Qt.Orientation.Horizontal)
         self.crop_hi = QSlider(Qt.Orientation.Horizontal)
+        for slider in (self.crop_lo, self.crop_hi):
+            # A crop change invalidates the reference, deletes artifacts and rewrites project
+            # files (often on a cloud-synced drive): commit once on release, not on every tick.
+            # The labels still follow the handle live.
+            slider.setTracking(False)
+            slider.sliderMoved.connect(self._on_crop_slider_moved)
         self.crop_lo.valueChanged.connect(self._on_crop_changed)
         self.crop_hi.valueChanged.connect(self._on_crop_changed)
         self.crop_lo_label = QLabel("—")
@@ -558,8 +565,21 @@ class MtsUniaxialWindow(QWidget):
                 if resumed is not None:
                     self._adopt_state(resumed)
                     return
-                QMessageBox.information(self, "Resume failed",
-                                        "Could not resume the saved project; starting fresh.")
+                # The user asked to keep their work. A fresh load wipes reference.json and
+                # trackers.npz, so never fall through to it without an explicit second consent:
+                # a changed sensor/log file (fingerprint mismatch) or a damaged manifest must not
+                # silently destroy the saved tracking.
+                overwrite = QMessageBox.question(
+                    self, "Resume failed",
+                    "The saved project could not be resumed (its raw sensor/log files changed, "
+                    "or its manifest is unreadable).\n\n"
+                    "Start fresh and overwrite the saved project, including any saved tracking?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if overwrite != QMessageBox.StandardButton.Yes:
+                    self.ctx.status("Load cancelled; the saved MTS project was left untouched.", 8000)
+                    return
 
         self._fresh_load(root, images_dir, sensor_path, log_path, image_log, sensor, ordered)
 
@@ -643,6 +663,12 @@ class MtsUniaxialWindow(QWidget):
         if not loaded:
             self.ctx.status("Could not resume MTS project: its image sequence failed validation.")
             return
+        # Same teardown as a fresh load: plots, gauge, kinematics cache and the outlier preview
+        # all belong to the previous experiment (a REFERENCE-only resume emits no result_changed,
+        # so nothing else would refresh them).
+        self._close_child_windows()
+        self._kin_cache = None
+        self._outlier_mask = None
         self.pstate = st
         if st.done(Step.REFERENCE) and st.ref_image_global is not None:
             self._loading = True
@@ -808,6 +834,7 @@ class MtsUniaxialWindow(QWidget):
 
         if not covered[ref_global]:
             self.ctx.status("Reference is outside the synchronized sensor coverage.", 8000)
+            self._sync_reference_widgets()  # put the spin box back on the reference that stands
             return
         same_range = (self.ctx.reference_index == ref_global and self.ctx.last_index == last_global)
         st.ref_algorithm = algo
@@ -974,7 +1001,7 @@ class MtsUniaxialWindow(QWidget):
         self._update_gating()
         names = ", ".join(os.path.basename(p) for p in paths)
         self.export_info.setText(f"Exported {coords.shape[1]} points × {self.ctx.frame_count} frames "
-                                 f"→ {project_io.project_dir(st.root)} ({names}).")
+                                 f"→ {os.path.dirname(paths[0])} ({names}).")
         self.ctx.status(f"Exported {coords.shape[1]} points × {self.ctx.frame_count} frames to the project folder.")
 
     # ----------------------------------------------------------------- kinematics / post-processing
@@ -1041,15 +1068,25 @@ class MtsUniaxialWindow(QWidget):
         return values
 
     # ---- material parameters -----------------------------------------
+    def _material_params(self) -> tuple:
+        st = self.pstate
+        return (st.material_width, st.material_thickness, st.incompressible, st.force_basis,
+                st.loading_axis_deg)
+
     def _on_material_param_changed(self, *_) -> None:
         if self._syncing:
             return
         st = self.pstate
+        before = self._material_params()
         st.material_width = self._read_float(self.width_edit, st.material_width)
         st.material_thickness = self._read_float(self.thickness_edit, st.material_thickness)
         st.incompressible = self.incompressible_chk.isChecked()
         st.force_basis = self.force_basis_box.currentData()
         st.loading_axis_deg = self.axis_angle.value() if self.axis_enabled.isChecked() else None
+        if self._material_params() == before:
+            # editingFinished also fires on a plain focus change; an unchanged value must not
+            # delete measures.csv, rewrite the manifest or tear down the stress plots.
+            return
         self._kin_cache = None
         self._update_a0_label()
         if st.done(Step.LOAD):
@@ -1314,6 +1351,7 @@ class MtsUniaxialWindow(QWidget):
         if self.pstate.done(Step.LOAD):
             self.pstate = MtsProjectState()  # an external File->Open replaced our sequence
             self._close_child_windows()
+            self._outlier_mask = None
             self._invalidate_kinematics()
             self._sync_widgets_from_state()
             self._update_gating()
@@ -1391,6 +1429,9 @@ class MtsUniaxialWindow(QWidget):
                     f"Zero: displacement={st.zero_disp:.4g}, force={st.zero_force:.4g} [{st.ref_algorithm}]."
                 )
             else:
+                # No reference: park the spin box at 0 so re-entering the frame it last showed
+                # (now invalidated by a crop/channel change) still emits valueChanged.
+                self.ref_spin.setValue(0)
                 self.ref_label.setText("No reference set.")
         finally:
             self._syncing = was
@@ -1404,6 +1445,16 @@ class MtsUniaxialWindow(QWidget):
         self.load_summary.setText(
             f"{log.n_images} images ({img_span}) · {sen.n_samples} sensor samples ({sen_span}){extra}."
         )
+
+    def _on_crop_slider_moved(self, position: int) -> None:
+        """Live label read-out while a crop handle is dragged (the value commits on release)."""
+        st = self.pstate
+        if st.sensor is None:
+            return
+        t = st.sensor.time_s * 1000.0
+        label = self.crop_lo_label if self.sender() is self.crop_lo else self.crop_hi_label
+        position = max(0, min(int(position), len(t) - 1))
+        label.setText(f"{position} ({t[position]:.0f} ms)")
 
     def _update_crop_labels(self) -> None:
         st = self.pstate

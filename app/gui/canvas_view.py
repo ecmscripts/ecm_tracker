@@ -283,6 +283,14 @@ class CanvasView(QWidget):
             return
         super().keyReleaseEvent(event)
 
+    def focusOutEvent(self, event) -> None:
+        # The matching key-release never arrives once focus moves elsewhere (a dialog, another
+        # window, Alt+Tab), which would leave Space-pan latched until Space is pressed again.
+        self._space_pan = False
+        self._panning = False
+        self._apply_nav_cursor()
+        super().focusOutEvent(event)
+
     # ---- painting -------------------------------------------------------
     def paintEvent(self, event) -> None:
         painter = QPainter(self)

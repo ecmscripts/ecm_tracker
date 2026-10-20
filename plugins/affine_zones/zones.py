@@ -156,6 +156,12 @@ class ZoneDrawTool(CanvasInteraction):
         self.vertices = []
 
     def on_press(self, image_pt, event):
+        ctx = self.window.ctx
+        if ctx.current_index != ctx.reference_index:
+            # Zone membership is tested against reference-frame positions (coords[0]); a vertex
+            # placed while viewing another frame would enclose the wrong points, or none.
+            ctx.status("Zones are drawn on the reference frame — jump back to it to add vertices.")
+            return
         self.vertices.append((image_pt.x(), image_pt.y()))
         self.window.on_draw_progress()
 
@@ -240,7 +246,7 @@ class AffineZonesWindow(QWidget):
         self._reference_owner = ctx.reference_index
         ctx.subscribe(ctx.signals.sequence_changed, self._on_sequence_changed)
         ctx.subscribe(ctx.signals.range_changed, self._on_range_changed)
-        ctx.signals.frame_changed.connect(self._refresh)
+        ctx.signals.frame_changed.connect(self._on_frame_changed)
         ctx.signals.result_changed.connect(self._refresh)
         ctx.signals.mask_changed.connect(self._refresh)
         self._refresh()  # also refreshes button-enable state (see _refresh's tail)
@@ -274,7 +280,7 @@ class AffineZonesWindow(QWidget):
     def dispose(self):
         """Final signal teardown for plugin reload; ordinary closes keep the cached view current."""
         for signal, slot in (
-            (self.ctx.signals.frame_changed, self._refresh),
+            (self.ctx.signals.frame_changed, self._on_frame_changed),
             (self.ctx.signals.result_changed, self._refresh),
             (self.ctx.signals.mask_changed, self._refresh),
         ):
@@ -319,12 +325,15 @@ class AffineZonesWindow(QWidget):
         self.ctx.request_redraw()
 
     def _finish_zone(self, *, continue_drawing=False):
-        if continue_drawing:
-            if self._tool is None:
-                return
-            if len(self._tool.vertices) < MIN_ZONE_POINTS:
-                self.ctx.status("Add at least 3 vertices before right-clicking to finish the zone.")
-                return
+        if continue_drawing and self._tool is None:
+            return
+        if self._tool is not None and len(self._tool.vertices) < MIN_ZONE_POINTS and (
+            continue_drawing or self._tool.vertices
+        ):
+            # Too few vertices for a polygon: keep drawing rather than silently discarding them.
+            # (The button with *no* vertices simply leaves drawing mode.)
+            self.ctx.status("Add at least 3 vertices to finish the zone.")
+            return
         if self._tool is not None and len(self._tool.vertices) >= MIN_ZONE_POINTS:
             self.zones.append(Zone(self._tool.vertices, default_zone_color(len(self.zones))))
         if continue_drawing:
@@ -359,8 +368,7 @@ class AffineZonesWindow(QWidget):
         self._ransac_preview = None
         if self._ransac_dialog is not None:
             self._ransac_dialog.close()
-        self._refresh()
-        self._refresh_plot()
+        self._refresh()  # also replots / refreshes the gauge
 
     def _update_buttons(self):
         drawing = self._tool is not None
@@ -438,8 +446,15 @@ class AffineZonesWindow(QWidget):
             out.append(self.fit_zone(zone, ref_pts, cur_pts, cut, valid=valid))
         return out
 
-    def _refresh(self):
+    def _on_frame_changed(self, _global_index=None):
+        # Only the current-frame fits/table/overlay depend on the frame; the plot (all frames) and
+        # the gauge (its own slider) do not, and replotting them per slider tick stalls scrubbing.
+        self._refresh(data_changed=False)
+
+    def _refresh(self, *, data_changed=True):
         self._fits_cache = None  # state changed: recompute fits once, then reuse in _paint
+        if self._ransac_dialog is not None and not self.ctx.has_result:
+            self._ransac_dialog.close()  # bound to the discarded result (its finished() clears us)
         fits = self._get_fits()
         self.table.setRowCount(len(self.zones))
         for z, fit in enumerate(fits):
@@ -466,9 +481,10 @@ class AffineZonesWindow(QWidget):
                 f"{len(self.zones)} zone(s). Stretches map reference → current frame. {self.analysis_label()}"
             )
         self._update_buttons()
-        if self._gauge_window is not None and self._gauge_window.isVisible():
-            self._gauge_window.refresh()  # propagate zone add/clear/recolor + RANSAC edits
-        self._refresh_plot()
+        if data_changed:
+            if self._gauge_window is not None and self._gauge_window.isVisible():
+                self._gauge_window.refresh()  # propagate zone add/clear/recolor + RANSAC edits
+            self._refresh_plot()
         self.ctx.request_redraw()
 
     def _set_cell(self, row, col, text):
@@ -845,7 +861,7 @@ class StretchPlotWindow(QWidget):
         self.ax.set_title("Including alignment scale/shear" if self.owner.include_alignment.isChecked()
                           else "Residual deformation", fontsize="small")
         self.ax.grid(True, alpha=0.3)
-        if self.owner.zones:
+        if self.ax.lines:  # a legend without artists only produces a matplotlib warning
             self.ax.legend(fontsize="small", ncol=2)
         self.canvas.draw_idle()
 

@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from app.core.cleanup import compute_metrics
 from app.gui.point_tools import nearest_point
 
 SELECT_COLOR = QColor(255, 60, 60)  # the app's standard "drop / special status" red
@@ -105,11 +104,10 @@ class PointManagerDialog(QDialog):
         try:
             if post_track:
                 self._row_to_index = [int(p) for p in np.where(state.active_mask)[0]]
-                h, w = state.image_size()
-                key = (id(result), tuple(state.roi.corners) if state.roi is not None else None)
-                if getattr(self, "_metrics_key", None) != key or self._metrics is None:
-                    self._metrics = compute_metrics(result, state.roi, (h, w))
-                    self._metrics_key = key
+                # The session caches metrics by result *identity* (and ROI). A local cache keyed
+                # on id(result) could survive a result replacement when the old object's address
+                # is reused, showing the previous result's rows (or indexing past a smaller P).
+                self._metrics = self._window.session.metrics()
                 quality_label = {"photometric": "Photometric mean (↓)", "min_eigenvalue": "Min eigenvalue (↑)", "unknown": "LK quality (unknown)"}[result.error_kind]
                 headers = ["Point", "FB mean", quality_label]
             else:

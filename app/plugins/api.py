@@ -613,6 +613,9 @@ class PluginContext:
         handler, self._interaction_handler = self._interaction_handler, None
         if handler is not None and self._window.canvas._interaction is handler:
             self._window.canvas.clear_interaction()
+            restore = getattr(self._window, "_restore_point_manager_interaction", None)
+            if restore is not None:
+                restore()  # an open Point Manager gets its click-to-select back
 
     # ---- persistent settings -------------------------------------------
     def get_settings(self) -> dict:

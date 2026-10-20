@@ -108,7 +108,10 @@ def parse_pressure_csv(path: str) -> PressureData:
     try:
         with open(path, "r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            fields = set(reader.fieldnames or ())
+            # Hand-edited or spreadsheet-exported logs often carry "Timestamp, Arduino_ms, ..."
+            # with a space after each comma; the names are the same columns.
+            reader.fieldnames = [name.strip() for name in (reader.fieldnames or ())]
+            fields = set(reader.fieldnames)
             missing = [name for name in required if name not in fields]
             if missing:
                 raise ValueError("Missing required CSV column(s): " + ", ".join(missing))

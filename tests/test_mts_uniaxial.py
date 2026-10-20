@@ -751,9 +751,93 @@ def test_measures_export():
     if "pk_stress_MPa" in header:
         assert np.isfinite(float(rows[1][header.index("pk_stress_MPa")]))
     assert "measures.csv" in STEP_ARTIFACTS[Step.EXPORT]  # wiped with the aligned data
+    # A focus change re-emits editingFinished with the same text: nothing changed, keep the file.
+    win._on_material_param_changed()
+    assert os.path.isfile(mpath)
     win.width_edit.setText("12.5")
     win._on_material_param_changed()
     assert not os.path.exists(mpath)  # stress table used the old cross-section and is now stale
+    assert not win.axis_angle.keyboardTracking()  # typing "45" must not fire for "4" first
+    win.close()
+
+
+def test_failed_resume_never_wipes_saved_tracking():
+    """Resume on a project whose raw sensor file changed: the user must consent again before a
+    fresh load deletes reference.json / trackers.npz."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
+
+    w = _main_window()
+    win = _plugin_window(w)
+    d = tempfile.mkdtemp(prefix="mts_")
+    exp = make_mts_experiment(d, n_frames=10)
+    win._set_root_candidate(exp["root"])
+    win._on_load()
+    win._on_detect_reference()
+    _track_in_app(w)
+    pdir = project_io.project_dir(exp["root"])
+    assert os.path.isfile(os.path.join(pdir, "trackers.npz"))
+    win.close()
+
+    with open(exp["sensor_file"], "a") as f:  # the camera/MTS software appended a sample
+        f.write("1000\t9\t9\t9\t9\n")
+    assert project_io.load_project(exp["root"]) is None  # fingerprint mismatch: not resumable
+
+    w2 = _main_window()
+    win2 = _plugin_window(w2)
+    win2._set_root_candidate(exp["root"])
+    yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+    with patch("plugins.mts_uniaxial.window.QMessageBox.question", side_effect=[yes, no]) as asked:
+        win2._on_load()  # Resume -> cannot -> decline the overwrite
+    assert asked.call_count == 2
+    assert os.path.isfile(os.path.join(pdir, "trackers.npz"))
+    assert os.path.isfile(os.path.join(pdir, "reference.json"))
+    assert not win2.pstate.done(Step.LOAD)
+    with patch("plugins.mts_uniaxial.window.QMessageBox.question", side_effect=[yes, yes]):
+        win2._on_load()  # explicit consent: now the fresh load may overwrite
+    assert win2.pstate.done(Step.LOAD)
+    assert not os.path.exists(os.path.join(pdir, "trackers.npz"))
+    win2.close()
+
+
+def test_resume_tears_down_previous_experiment_views():
+    w = _main_window()
+    win = _plugin_window(w)
+    d = tempfile.mkdtemp(prefix="mts_")
+    exp_a = make_mts_experiment(os.path.join(d, "a"), n_frames=10)
+    exp_b = make_mts_experiment(os.path.join(d, "b"), n_frames=10)
+    win._set_root_candidate(exp_b["root"])  # B: a reference-only resumable project
+    win._on_load()
+    win._on_detect_reference()
+    win._set_root_candidate(exp_a["root"])  # A: tracked, with kinematics and a plot window open
+    win._on_load()
+    win._on_detect_reference()
+    _track_in_app(w)
+    assert win.kinematics() is not None
+    win._open_kinematics_plot()
+    assert win._kin_plot is not None
+    win._outlier_mask = np.zeros(3, dtype=bool)
+    loaded_b = project_io.load_project(exp_b["root"])
+    assert loaded_b is not None and not loaded_b.done(Step.TRACK)
+    win._adopt_state(loaded_b)
+    assert win._kin_plot is None and win._kin_cache is None and win._outlier_mask is None
+    assert win.kinematics() is None  # B has no result; nothing of A's survives
+    win.close()
+
+
+def test_crop_sliders_commit_on_release():
+    w = _main_window()
+    win = _plugin_window(w)
+    d = tempfile.mkdtemp(prefix="mts_")
+    exp = make_mts_experiment(d, n_frames=10)
+    win._set_root_candidate(exp["root"])
+    win._on_load()
+    assert not win.crop_lo.hasTracking() and not win.crop_hi.hasTracking()
+    win.crop_lo.sliderMoved.emit(7)  # dragging only updates the read-out ...
+    assert win.crop_lo_label.text().startswith("7 (")
+    assert win.pstate.crop_start == 0
+    win.crop_lo.setValue(7)  # ... the release commits the crop
+    assert win.pstate.crop_start == 7
     win.close()
 
 

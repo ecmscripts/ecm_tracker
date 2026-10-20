@@ -60,9 +60,9 @@ Individual, inspectable files, written after each step so work resumes on reopen
 | `crop.json` | crop | first/last sensor index |
 | `reference.json` | reference | algorithm, reference/last frame, zero offsets |
 | `trackers.npz` | tracking | reloadable core result, cumulative statuses, ROI, and active mask |
-| `tracked_coords.npy` | export | `(frames, points, 2)` float32 (active, fully valid points) |
-| `point_indices.npy` | export | original ids of the exported points |
-| `aligned_data.csv` | export | per frame: `frame_global, image_time_ms, displacement, force, in_range` |
+| `export-<id>/tracked_coords.npy` | export | `(frames, points, 2)` float32 (active, fully valid points) |
+| `export-<id>/point_indices.npy` | export | original ids of the exported points |
+| `export-<id>/aligned_data.csv` | export | per frame: `frame_global, image_time_ms, displacement, force, in_range` |
 | `measures.csv` | export | per frame: selected derived measures (time, strains, stretches, PK/Cauchy stress, …) |
 
 `in_range = 0` flags frames whose timestamp falls outside the sensor's time coverage (the value

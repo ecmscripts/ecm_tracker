@@ -915,10 +915,10 @@ class Session:
         with self._progress("Tracking...", max(1, 2 * (n - 1)), 0, progress) as cb:
             result = track(sequence, s.reference_index, s.last_index, features.copy(),
                            dict(s.lk_params), cb)
-        if s.revision != revision:
-            raise StaleResultError("Tracking inputs changed while tracking ran; the stale result was discarded.")
         if result is None:
             raise OperationCancelled("Tracking cancelled.")
+        if s.revision != revision:
+            raise StaleResultError("Tracking inputs changed while tracking ran; the stale result was discarded.")
         with self._change(RESULT):
             s.undo_stack = []
             s.touch()

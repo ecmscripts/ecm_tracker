@@ -573,7 +573,9 @@ class MainWindow(QMainWindow):
         except OperationCancelled:
             self.statusBar().showMessage("Image loading cancelled.", 4000)
             return False
-        except (IOError, ValueError, cv2.error) as exc:
+        except (IOError, ValueError, RuntimeError, cv2.error) as exc:
+            # RuntimeError: a second load was requested while the first is still validating
+            # (the progress dialog only appears after a short delay, so the menu is reachable).
             QMessageBox.critical(self, "Load failed", str(exc))
             return False
         return True
@@ -925,7 +927,15 @@ class MainWindow(QMainWindow):
             # an ROI tool or plugin, that may have replaced ours).
             if isinstance(self.canvas._interaction, (AddPointsTool, DeletePointsTool)):
                 self.canvas.clear_interaction()
+                self._restore_point_manager_interaction()
             self.canvas.unsetCursor()
+
+    def _restore_point_manager_interaction(self) -> None:
+        """Hand the canvas back to an open Point Manager once a tool has released it, so clicking
+        points keeps selecting rows after an ROI definition or Add/Delete session."""
+        dialog = self._point_manager
+        if dialog is not None and self.canvas._interaction is None:
+            self.canvas.set_interaction(PointSelectInteraction(dialog))
 
     def _deactivate_point_tool(self, action) -> None:
         """Uncheck one point tool (its toggled handler clears the interaction). Guarded so the
@@ -991,6 +1001,7 @@ class MainWindow(QMainWindow):
         self._roi_before_definition = None
         self.define_roi_action.setChecked(False)
         self.canvas.clear_interaction()
+        self._restore_point_manager_interaction()
         try:
             command(*args)
         except ValueError as exc:
@@ -1012,6 +1023,7 @@ class MainWindow(QMainWindow):
         if not self.define_roi_action.isChecked():
             return
         self.canvas.clear_interaction()
+        self._restore_point_manager_interaction()
         self.define_roi_action.setChecked(False)
         if self.state.roi is None or not self.state.roi.is_complete:
             # Nothing new was committed: keep the ROI that existed before this definition began.
@@ -1029,39 +1041,47 @@ class MainWindow(QMainWindow):
         self._roi_before_definition = None
         if self.define_roi_action.isChecked():
             self.define_roi_action.setChecked(False)
+        self._restore_point_manager_interaction()
         self.session.clear_roi()
 
     # ---- feature detection ---------------------------------------------
+    def _apply_params(self, command, values: dict) -> None:
+        """Commit a parameter dialog's values through the session (validated, observable by
+        plugins/scripts, recorded) instead of poking ProjectState directly."""
+        try:
+            command(**values)
+        except (TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "Invalid parameters", str(exc))
+
     def _open_corner_dialog(self) -> None:
         dialog = CornerDetectionDialog(self.state.shi_tomasi_params, self)
         if dialog.exec():
-            self.state.shi_tomasi_params = dialog.values()
+            self._apply_params(self.session.set_corner_params, dialog.values())
         dialog.deleteLater()
 
     def _open_grid_dialog(self) -> None:
         dialog = GridDialog(self.state.grid_params, self)
         if dialog.exec():
-            self.state.grid_params = dialog.values()
+            self._apply_params(self.session.set_grid_params, dialog.values())
         dialog.deleteLater()
 
     def _open_tracker_dialog(self) -> None:
         dialog = TrackerDialog(self.state.lk_params, self)
         if dialog.exec():
-            self.state.lk_params = dialog.values()
+            self._apply_params(self.session.set_lk_params, dialog.values())
         dialog.deleteLater()
 
     def _open_display_dialog(self) -> None:
         snapshot = dict(self.state.display_params)
 
         def _apply(values: dict) -> None:
-            self.state.display_params = values
-            self.canvas.update()
+            self._apply_params(self.session.set_display_params, values)  # DISPLAY -> repaint
 
         dialog = DisplayDialog(snapshot, _apply, self)
         if dialog.exec():
-            self.state.display_params = dialog.values()
+            self._apply_params(self.session.set_display_params, dialog.values())
         else:
-            self.state.display_params = snapshot
+            self._apply_params(self.session.set_display_params, snapshot)
         dialog.deleteLater()
         self.canvas.update()
 
