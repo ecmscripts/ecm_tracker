@@ -158,11 +158,11 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 
 <section id="track">
 <h2><span class="num">05</span>Tracking &amp; parameters</h2>
-<p>With at least one seed, click <strong>Track → Run</strong>. Pyramidal Lucas–Kanade (LK) follows points from Reference to Last, then tracks backward from Last to Reference. The backward pass checks consistency. <strong>Cancel</strong> stops the run without installing partial results.</p>
+<p>With at least one seed, click <strong>Track → Run</strong>. The selected tracking algorithm (pyramidal Lucas–Kanade by default, or digital image correlation) follows points from Reference to Last, then tracks backward from Last to Reference. The backward pass checks consistency. <strong>Cancel</strong> stops the run without installing partial results.</p>
 <p>Scrub Current to check that markers follow actual features. A failed point remains invalid for the rest of that pass; a visible marker does not guarantee a fully valid track. <strong>Track → Clear</strong> discards results and cleanup history after confirmation, but keeps the ROI and seeds.</p>
 <div class="callout warning"><span class="callout-label">Running again</span>A successful rerun replaces the result, resets the active set, and clears cleanup history. Save trackers first if you want to retain the previous result.</div>
 <details class="reference"><summary>Tracker parameters — all settings and tuning</summary><div class="detail-body">
-<p>Open <strong>Parameters → Tracker…</strong>. Changes affect the next run; they do not recalculate an existing result. OK, Cancel, and Save as defaults work as described in the <a href="#detect">parameter reference</a>.</p>
+<p>Open <strong>Parameters → Tracker…</strong>. <strong>Algorithm</strong> selects the tracking method: Pyramidal Lucas–Kanade (the default, settings below) or Digital image correlation (DIC, next section). Each method keeps its own settings, and OK applies the selected method with the settings shown for it. Changes affect the next run; they do not recalculate an existing result. OK, Cancel, and Save as defaults work as described in the <a href="#detect">parameter reference</a>.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">Meaning</th></tr></thead><tbody>
 <tr><td><code>winSize (square)</code></td><td>21 px</td><td>Width and height of the local tracking window. Larger windows include more texture but blend more local deformation.</td></tr>
 <tr><td><code>maxLevel</code></td><td>3</td><td>Highest image-pyramid level; 0 uses only the original resolution. More levels can accommodate larger inter-frame motion.</td></tr>
@@ -173,9 +173,23 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </tbody></table></div>
 <p>Start with defaults. If points lose fast motion, try a larger window or more pyramid levels. If too few features exist, improve texture or adjust detection. Check the image and errors after every change; no threshold guarantees a correct track.</p>
 </div></details>
+<details class="reference"><summary>Digital image correlation (DIC) — settings and when to use it</summary><div class="detail-body">
+<p>DIC matches a square <em>subset</em> around each point using the zero-normalized cross-correlation (ZNCC), which ignores brightness and contrast changes. It refines each match to sub-pixel precision. With the first-order shape, each subset may stretch, shear and rotate with the material. Use it when the specimen deforms noticeably: Lucas–Kanade assumes each window only translates, and loses accuracy under strain. DIC is slower than Lucas–Kanade. Seed points must lie at least the subset radius plus 2 px inside the image; a point whose subset leaves the image is lost.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>subset radius</code></td><td>15 px</td><td>Half-width of the subset (15 gives 31 × 31 px). Larger subsets are more robust on weak texture but average more local deformation. The window-size box on the canvas shows the subset.</td></tr>
+<tr><td><code>subset shape</code></td><td>First-order</td><td>First-order lets the subset deform; Zero-order only translates it, which is faster but inaccurate under strain.</td></tr>
+<tr><td><code>search radius</code></td><td>8 px</td><td>Integer-pixel search around the previous position before refinement. Raise it if points jump further than this between frames; 0 relies on small motion.</td></tr>
+<tr><td><code>reference subset</code></td><td>Fixed</td><td><strong>Fixed</strong> correlates against the start frame of each pass, so positions do not drift. <strong>Update when ZNCC drops</strong> re-cuts a point's subset from the current frame once its ZNCC falls below <code>update below ZNCC</code>. <strong>Every frame</strong> always does, which follows very large deformation but accumulates drift.</td></tr>
+<tr><td><code>update below ZNCC</code></td><td>0.900</td><td>Threshold used by Update when ZNCC drops.</td></tr>
+<tr><td><code>minimum ZNCC</code></td><td>0.700</td><td>A point whose best match correlates less than this is lost.</td></tr>
+<tr><td><code>max iterations</code></td><td>30</td><td>Sub-pixel refinement steps per frame; a point that has not converged by then is lost.</td></tr>
+<tr><td><code>convergence</code></td><td>0.001 px</td><td>Refinement stops when an update moves the subset by less than this.</td></tr>
+</tbody></table></div>
+<p>The quality value of a DIC result is <strong>1 − ZNCC</strong>: 0 is a perfect match and lower is better. The Max/Mean error cleanup filters use this value.</p>
+</div></details>
 <details class="reference"><summary>What the error measures mean</summary><div class="detail-body">
 <p><strong>FB mean / FB max</strong> are the mean and maximum distances, in pixels, between forward and backward positions at matching valid frames. The final frame is excluded because it seeds the backward pass and its discrepancy is necessarily zero. These are consistency measures, not calibrated measurement uncertainty.</p>
-<p><strong>Photometric error</strong> describes image mismatch, not displacement in pixels. Its maximum and mean exclude the reference seed frame. In minimum-eigenvalue mode the quality value instead measures local trackability; the cleanup threshold uses the minimum over valid forward transitions. Unavailable or insufficiently supported measures may be infinite or invalid.</p>
+<p><strong>Photometric error</strong> describes image mismatch, not displacement in pixels (for DIC it is 1 − ZNCC). Its maximum and mean exclude the reference seed frame. In minimum-eigenvalue mode the quality value instead measures local trackability; the cleanup threshold uses the minimum over valid forward transitions. Unavailable or insufficiently supported measures may be infinite or invalid.</p>
 </div></details>
 </section>
 
@@ -336,7 +350,7 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <ul>
 <li><strong>Python Console</strong> (<strong>Scripting → Console</strong>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>) docks below the image. Type <code>session</code> for a summary or <code>help(session.track)</code> for one command. <kbd>Tab</kbd> completes, <kbd>↑</kbd>/<kbd>↓</kbd> browse history, <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts. Commands update the image and tools exactly like the matching buttons.</li>
 <li><strong>Script Editor</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) edits <code>.py</code> files in tabs. <kbd>F5</kbd> runs the script, <kbd>F9</kbd> the selection or current line, <strong>Stop</strong> (<kbd>Shift</kbd>+<kbd>F5</kbd>) interrupts it. Output appears below; a failing line is highlighted. Scripts share the console’s variables. <strong>File → Open Example</strong> lists ready-made workflows, and <strong>Help → Session API Reference</strong> lists every command.</li>
-<li><strong>Record</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>) writes each action you take as a line of Python in a live macro tab; the status bar shows <strong>● REC</strong>. Stop recording to edit, run, or save the macro. Recorded calls carry every parameter, so a macro replays identically on another computer. Image navigation, zoom, and display settings are not recorded.</li>
+<li><strong>Record</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>) writes each action you take as a line of Python in a live macro tab; the status bar shows <strong>● REC</strong>. Stop recording to edit, run, or save the macro. Recorded calls carry every parameter, so a macro replays identically on another computer. What you do in plugin windows is recorded too, as plugin commands such as <code>session.plugin('mts_uniaxial').set_crop(0, 4200)</code>. Image navigation, zoom, display settings and opening windows are not recorded.</li>
 </ul>
 <pre><code>session.open_directory(r"C:\data\experiment")
 session.set_roi_rectangle(60, 50, 240, 180)
@@ -345,7 +359,15 @@ session.track(win_size=31)
 session.cleanup(fb_mean=0.5, drop_left_image=True)
 session.export_npy(r"C:\data\experiment\coords.npy")</code></pre>
 <p><strong>Without the GUI.</strong> <code>tracker --run macro.py [arguments]</code> runs a script headless; <code>tracker --script macro.py</code> opens the app and runs it there. From your own Python program, <code>import ecm_tracker</code> and create <code>ecm_tracker.Session()</code>; a recorded macro also runs as a plain program because it starts with <code>session = get_session()</code>. While a script runs, the main window’s controls are locked; long steps show their usual progress dialog and can be cancelled.</p>
-<p class="small">Frame indices in scripts are global positions in the loaded sequence. <code>session.coords()</code> rows start at the reference frame. GUI-only helpers such as <code>app.launch_plugin("mts_uniaxial")</code> are available as <code>app</code> inside the application.</p>
+<p><strong>Plugins in scripts.</strong> Each plugin's actions are commands on <code>session.plugin("&lt;plugin id&gt;")</code> (the id is the plugin's folder name; <code>session.plugins.ids()</code> lists them). The plugin window and your script share the same plugin state, so a command typed in the console updates an open plugin window. Plugin commands also run headless, e.g. the MTS workflow over many experiment folders (<strong>File → Open Example → mts_batch.py</strong>):</p>
+<pre><code>mts = session.plugin("mts_uniaxial")
+mts.load_experiment(r"C:\data\specimen-3", resume=False)
+mts.detect_reference("Set preforce", preforce=0.1)
+session.set_roi_rectangle(60, 50, 240, 180)
+session.detect_corners()
+session.track()
+mts.export_measures()</code></pre>
+<p class="small">Frame indices in scripts are global positions in the loaded sequence. <code>session.coords()</code> rows start at the reference frame. GUI-only helpers such as <code>app.launch_plugin("mts_uniaxial")</code> (open a plugin's window) are available as <code>app</code> inside the application.</p>
 </section>
 
 <section id="shortcuts">

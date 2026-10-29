@@ -9,16 +9,21 @@ zone gets a unique color (with a per-row color picker); a RANSAC dialog cleans t
 zone's points; a plot window shows λ1 (solid) / λ2 (dashed) over frames in the zone color; and
 the per-frame stretches export to CSV. Demonstrates: canvas mouse capture, overlays, per-frame
 compute, embedded matplotlib, and ``ctx.apply_keep_mask``.
+
+Scriptable: ``session.plugin("affine_zones")`` is the plugin's engine
+(:class:`~plugins.affine_zones.engine.AffineZonesEngine`); the window is a view over it.
 """
 from app.plugins import TrackerPlugin
 
-from .zones import AffineZonesWindow
+from .engine import AffineZonesEngine
 
 
 class AffineZonesPlugin(TrackerPlugin):
+    API_VERSION = 2
     NAME = "Affine Zone Tool"
     DESCRIPTION = "Draw zones and fit a RANSAC affine deformation per zone."
     ORDER = 20  # pinned second, after MTS Uniaxial
+    ENGINE = AffineZonesEngine
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -26,7 +31,9 @@ class AffineZonesPlugin(TrackerPlugin):
 
     def launch(self):
         if self._window is None:
-            self._window = AffineZonesWindow(self.ctx)
+            from .zones import AffineZonesWindow  # Qt: imported only when the window opens
+
+            self._window = AffineZonesWindow(self.ctx, self.engine)
         self._window.show()
         return self._window
 

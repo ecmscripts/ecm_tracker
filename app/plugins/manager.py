@@ -12,16 +12,19 @@ imported (their name/description are read statically) and get no side-pane butto
 builds the side-pane launch buttons and the Plugins menu, installs plugins from zip archives,
 instantiates plugins on demand, keeps their windows alive, and isolates failures so one broken
 plugin never takes down the app.
+
+It is also the window session's plugin source for scripting: ``session.plugin("<id>")`` resolves
+through :meth:`PluginManager._plugin_class`, so scripts reach exactly the enabled, loaded plugins,
+and whenever a plugin's code is unloaded (reload, disable, reinstall, remove, shutdown) its engine
+is discarded with it. Closing or deleting a plugin *window* never touches the engine.
 """
 from __future__ import annotations
 
 import importlib
-import inspect
 import logging
 import shutil
 import sys
 import traceback
-import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Type
@@ -38,32 +41,16 @@ from PySide6.QtWidgets import (
 )
 
 from app.core import settings
-from app.plugins import packages
-from app.plugins.api import API_VERSION, PluginContext, TrackerPlugin
+from app.plugins import loader, packages
+from app.plugins.api import PluginContext, SessionError, TrackerPlugin
 from app.plugins.manager_dialog import PluginManagerDialog
 
 logger = logging.getLogger(__name__)
 
-def _project_root() -> Path:
-    """Locate the directory that holds the ``plugins/`` folder.
-
-    In a source checkout that's the repo root, two levels up from this file
-    (.../tracker/app/plugins/manager.py -> .../tracker). In a Nuitka-standalone
-    build the source tree is gone and ``plugins/`` ships next to the executable,
-    so anchor on the compiled binary's directory (``__compiled__.containing_dir``)
-    — a compiled module's ``__file__`` points inside the baked-in package tree,
-    not the dist folder. Nuitka does not set ``sys.frozen``, hence the
-    ``__compiled__`` probe.
-    """
-    compiled = globals().get("__compiled__")
-    if compiled is not None:
-        return Path(compiled.containing_dir)
-    return Path(__file__).resolve().parents[2]
-
-
-PROJECT_ROOT = _project_root()
-PLUGINS_DIR = PROJECT_ROOT / "plugins"  # the one and only plugin folder
-SETTINGS_SECTION = "plugins"  # settings.json: {"disabled": [plugin_id, ...]}
+# Module-level so tests (and a frozen build) can repoint them; every use reads them at call time.
+PROJECT_ROOT = loader.PROJECT_ROOT
+PLUGINS_DIR = loader.PLUGINS_DIR  # the one and only plugin folder
+SETTINGS_SECTION = loader.SETTINGS_SECTION  # settings.json: {"disabled": [plugin_id, ...]}
 TRASH_NAME = "Recycle Bin" if sys.platform == "win32" else "Trash"
 
 
@@ -73,14 +60,11 @@ def _legacy_user_plugins_dir() -> Path:
 
 
 def _disabled_ids() -> Set[str]:
-    ids = (settings.get_section(SETTINGS_SECTION) or {}).get("disabled", [])
-    return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
+    return loader.disabled_ids()
 
 
 def _save_disabled_ids(ids: Iterable[str]) -> None:
-    section = settings.get_section(SETTINGS_SECTION) or {}
-    section["disabled"] = sorted(set(ids))
-    settings.update_section(SETTINGS_SECTION, section)
+    loader.save_disabled_ids(ids)
 
 
 def _plugin_traceback(exc: BaseException) -> str:
@@ -144,6 +128,14 @@ class PluginManager:
         self._menu: Optional[QMenu] = None
         self._panel_layout = None
         self._dialog: Optional[PluginManagerDialog] = None
+        self._windows_enabled = True  # False while a script runs (see set_windows_enabled)
+        session = self._session()
+        if session is not None:
+            # Scripts see exactly the plugins this manager loaded (`session.plugin("id")`).
+            session.plugins.set_source(self._plugin_class, self._scriptable_ids)
+
+    def _session(self):
+        return getattr(self._window, "session", None)
 
     @property
     def plugins_dir(self) -> Path:
@@ -173,23 +165,9 @@ class PluginManager:
 
     @staticmethod
     def _ensure_package() -> None:
-        """Make ``plugins`` an importable package rooted at PLUGINS_DIR.
-
-        Standalone Nuitka wipes ``sys.path`` and ignores ``PYTHONPATH``, and the folder may lack
-        an ``__init__.py``, so the package module is created when the import fails; its
-        ``__path__`` is pinned to PLUGINS_DIR either way."""
-        if str(PROJECT_ROOT) not in sys.path:
-            sys.path.insert(0, str(PROJECT_ROOT))
-        importlib.invalidate_caches()
-        try:
-            package = importlib.import_module("plugins")
-        except ModuleNotFoundError as exc:
-            if exc.name != "plugins":
-                raise
-            package = types.ModuleType("plugins")
-            package.__package__ = "plugins"
-            sys.modules["plugins"] = package
-        package.__path__ = [str(PLUGINS_DIR)]
+        """Make ``plugins`` an importable package rooted at PLUGINS_DIR (see
+        :func:`app.plugins.loader.ensure_package`)."""
+        loader.ensure_package(PROJECT_ROOT, PLUGINS_DIR)
 
     def _migrate_legacy_plugins(self) -> None:
         legacy = _legacy_user_plugins_dir()
@@ -206,19 +184,12 @@ class PluginManager:
         path = PLUGINS_DIR / plugin_id
         try:
             module = importlib.import_module(f"plugins.{plugin_id}")
-            cls = self._find_plugin_class(module)
+            cls = loader.find_plugin_class(module)
             if cls is None:
                 return self._failed_record(
                     plugin_id, "No TrackerPlugin subclass found (expose PLUGIN = YourClass)."
                 )
-            if type(cls.ORDER) is not int:
-                raise TypeError("ORDER must be an integer")
-            if not isinstance(cls.NAME, str) or not cls.NAME.strip():
-                raise TypeError("NAME must be a nonempty string")
-            if not isinstance(cls.DESCRIPTION, str):
-                raise TypeError("DESCRIPTION must be a string")
-            if type(cls.API_VERSION) is not int or cls.API_VERSION != API_VERSION:
-                raise ValueError(f"Unsupported API_VERSION; host supports {API_VERSION}")
+            loader.validate_plugin_class(cls)
             return PluginRecord(
                 plugin_id, cls.NAME, cls.DESCRIPTION, cls=cls, path=path, order=cls.ORDER
             )
@@ -243,25 +214,29 @@ class PluginManager:
             path=path, enabled=False, order=int(meta.get("order", TrackerPlugin.ORDER)),
         )
 
-    @staticmethod
-    def _find_plugin_class(module) -> Optional[Type[TrackerPlugin]]:
-        explicit = getattr(module, "PLUGIN", None)
-        if explicit is not None:
-            if inspect.isclass(explicit) and explicit is not TrackerPlugin and issubclass(explicit, TrackerPlugin):
-                return explicit
-            raise TypeError("PLUGIN must name a TrackerPlugin subclass")
-        candidates = set()
-        for obj in vars(module).values():
-            if (
-                inspect.isclass(obj)
-                and issubclass(obj, TrackerPlugin)
-                and obj is not TrackerPlugin
-                and obj.__module__.startswith(module.__name__)
-            ):
-                candidates.add(obj)
-        if len(candidates) > 1:
-            raise ValueError("Ambiguous plugin classes; expose PLUGIN = YourClass.")
-        return next(iter(candidates), None)
+    # ---- scripting (the session's plugin source) ----------------------------
+    def _plugin_class(self, plugin_id: str) -> Type[TrackerPlugin]:
+        """Resolver for ``session.plugin(plugin_id)``: only enabled, loaded plugins."""
+        rec = self._records.get(plugin_id)
+        if rec is None:
+            available = ", ".join(self._scriptable_ids()) or "none"
+            raise SessionError(f"No plugin {plugin_id!r} in {PLUGINS_DIR}. Scriptable plugins: {available}.")
+        if not rec.enabled:
+            raise SessionError(
+                f"Plugin {plugin_id!r} ({rec.name}) is disabled. Enable it in Plugins → Manage Plugins….")
+        if rec.cls is None:
+            raise SessionError(f"Plugin {plugin_id!r} ({rec.name}) failed to load:\n{rec.error or ''}")
+        return rec.cls
+
+    def _scriptable_ids(self) -> List[str]:
+        return [r.plugin_id for r in self._records.values()
+                if r.enabled and r.cls is not None and r.cls.ENGINE is not None]
+
+    def _unload_engine(self, plugin_id: str) -> None:
+        """Discard the plugin's engine: its code is about to be unloaded or replaced."""
+        session = self._session()
+        if session is not None:
+            session.plugins.unload(plugin_id)
 
     def _rescan(self, plugin_ids: Iterable[str], disabled: Optional[Set[str]] = None) -> None:
         """Re-read individual plugins from disk (after install/remove/toggle), leaving the rest
@@ -274,7 +249,8 @@ class PluginManager:
             rec = self._records.pop(plugin_id, None)
             if rec is not None:
                 self._unload(rec)
-            self._purge_modules(plugin_id)
+            self._unload_engine(plugin_id)
+            loader.purge_modules(plugin_id)
             if plugin_id in present:
                 self._records[plugin_id] = (
                     self._disabled_record(plugin_id) if plugin_id in disabled
@@ -282,13 +258,6 @@ class PluginManager:
                 )
         self._records = {r.plugin_id: r for r in sorted(self._records.values(), key=_sort_key)}
         self._refresh_views()
-
-    @staticmethod
-    def _purge_modules(plugin_id: str) -> None:
-        """Drop a plugin's cached modules so its next import reads the files on disk."""
-        prefix = f"plugins.{plugin_id}"
-        for name in [m for m in sys.modules if m == prefix or m.startswith(prefix + ".")]:
-            del sys.modules[name]
 
     # ---- enable / disable -----------------------------------------------
     def set_enabled(self, plugin_id: str, enabled: bool) -> Optional[PluginRecord]:
@@ -349,7 +318,8 @@ class PluginManager:
         for pid in existing + replaced:  # Close windows and drop cached modules before files change.
             if pid in self._records:
                 self._unload(self._records[pid])
-            self._purge_modules(pid)
+            self._unload_engine(pid)
+            loader.purge_modules(pid)
         try:
             packages.install_zip(zip_path, PLUGINS_DIR, overwrite=bool(existing))
         except (packages.PluginPackageError, OSError) as exc:
@@ -379,7 +349,8 @@ class PluginManager:
         if answer != yes:
             return False
         self._unload(rec)
-        self._purge_modules(plugin_id)
+        self._unload_engine(plugin_id)
+        loader.purge_modules(plugin_id)
         removed = _move_to_trash(path)
         if not removed and QMessageBox.warning(
             parent, "Remove Plugin",
@@ -515,9 +486,26 @@ class PluginManager:
                 except RuntimeError:
                     pass
             rec.window = window
-        session = getattr(self._window, "session", None)
-        if session is not None:  # a macro being recorded replays this as app.launch_plugin(...)
+            if not self._windows_enabled:  # opened by a running script: locked like the others
+                window.setEnabled(False)
+        session = self._session()
+        if session is not None and rec.cls.ENGINE is None:
+            # A plugin with an engine records its actions as engine commands, and opening its
+            # window is a view action like zooming. Without an engine, the macro can at least
+            # replay opening the window in the GUI: app.launch_plugin(...).
             session.record_command("app", "launch_plugin", plugin_id)
+
+    def set_windows_enabled(self, enabled: bool) -> None:
+        """Enable/disable every plugin window (and its child windows), including ones opened
+        until the next call — the main window locks them while a script runs, so a click cannot
+        change state under the script."""
+        self._windows_enabled = enabled
+        for rec in self._records.values():
+            if rec.window is not None:
+                try:
+                    rec.window.setEnabled(enabled)
+                except RuntimeError:
+                    pass  # the native window is already gone
 
     def shutdown(self) -> None:
         """Release every plugin resource and the manager window when the host closes."""
@@ -531,8 +519,12 @@ class PluginManager:
                 pass
 
     def _unload_all(self) -> None:
+        """Unload every plugin, engines included (rediscovery, reload and shutdown)."""
         for rec in self._records.values():
             self._unload(rec)
+        session = self._session()
+        if session is not None:
+            session.plugins.unload_all()
 
     def reload(self) -> None:
         """Unload all plugins and re-scan (drops cached modules so code edits take effect)."""
@@ -545,6 +537,8 @@ class PluginManager:
 
     @staticmethod
     def _unload(rec: PluginRecord) -> None:
+        """Release a plugin's instance, window and context. Its engine (session state) is kept:
+        it is discarded only when the plugin's code is (see ``_unload_engine``)."""
         if rec.instance is not None:
             try:
                 rec.instance.on_unload()

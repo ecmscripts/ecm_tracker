@@ -120,10 +120,8 @@ def test_tracking_recovers_motion_and_fb():
 
 
 def test_tracking_failure_is_terminal():
-    """A failed point stays invalid and frozen even if a later LK call reports success."""
-    from unittest.mock import patch
-
-    from app.core.tracking import _track_pass, _cv_lk_kwargs
+    """A failed point stays invalid and frozen even if a later step reports success."""
+    from app.core.tracking import _track_pass
 
     seed = np.array([[10.0, 10.0], [20.0, 20.0]], dtype=np.float32)
     responses = [
@@ -138,16 +136,16 @@ def test_tracking_failure_is_terminal():
             np.ones((2, 1), dtype=np.float32),
         ),
     ]
-    with patch("app.core.tracking.cv2.calcOpticalFlowPyrLK", side_effect=responses):
-        coords, status, errors, _done = _track_pass(
-            lambda _i: np.zeros((20, 20), dtype=np.uint8),
-            [0, 1, 2],
-            seed,
-            _cv_lk_kwargs(DEFAULT_LK),
-            None,
-            4,
-            0,
-        )
+    steps = iter(responses)  # OpenCV-shaped (P, 1, 2) / (P, 1) outputs are accepted
+    coords, status, errors, _done = _track_pass(
+        lambda _i: np.zeros((20, 20), dtype=np.uint8),
+        [0, 1, 2],
+        seed,
+        lambda prev_gray, cur_gray, prev_pts, alive: next(steps),
+        None,
+        4,
+        0,
+    )
     assert status[:, 0].tolist() == [1, 0, 0]
     assert np.all(coords[:, 0] == seed[0])
     assert np.isinf(errors[1:, 0]).all()

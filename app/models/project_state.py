@@ -3,11 +3,10 @@ from typing import Optional
 
 import numpy as np
 
-from app.core import settings
+from app.core import settings, trackers
 from app.core.feature_detection import DEFAULT_GRID, DEFAULT_SHI_TOMASI
 from app.core.image_sequence import ImageSequence
 from app.core.roi import ROI
-from app.core.tracking import DEFAULT_LK
 
 # Marker-rendering preferences (display-only, persisted under the "display" settings section).
 DEFAULT_DISPLAY = dict(
@@ -64,24 +63,12 @@ def validate_grid(values) -> dict:
 
 
 def validate_lk(values) -> dict:
-    result = _validated(
-        DEFAULT_LK,
-        values,
-        {
-            "win_size": (3, 201),
-            "max_level": (0, 10),
-            "max_iter": (1, 1000),
-            "epsilon": (0.0001, 10.0),
-            "flags": (0, 8),
-            "min_eig_threshold": (0.0, 1.0),
-        },
-    )
-    # OpenCV defines bit 4 as USE_INITIAL_FLOW, which this app intentionally cannot select because
-    # it does not supply a separate initial next-point estimate. Bit 8 switches the error output
-    # to minimum eigenvalues; all other values are either meaningless here or unsafe.
-    if result["flags"] not in (0, 8):
-        result["flags"] = DEFAULT_LK["flags"]
-    return result
+    return trackers.get("lk").validate(values)
+
+
+def validate_tracking_method(value) -> str:
+    """A registered algorithm id; anything else (e.g. a since-removed one) falls back to LK."""
+    return value if trackers.is_registered(value) else trackers.DEFAULT_METHOD
 
 
 def validate_display(values) -> dict:
@@ -114,12 +101,17 @@ class ProjectState:
         self.roi: Optional[ROI] = None
 
         # Built-in defaults merged with any persisted user defaults.
-        def saved(section):
-            return settings.get_section(section) if use_saved_defaults else None
+        self._use_saved_defaults = use_saved_defaults
+        saved = self._saved_section
 
         self.shi_tomasi_params: dict = validate_shi_tomasi(saved("shi_tomasi"))
         self.grid_params: dict = validate_grid(saved("grid"))
-        self.lk_params: dict = validate_lk(saved("lk"))
+        self.tracking_method: str = validate_tracking_method((saved("tracking") or {}).get("method"))
+        # Algorithm id -> its flat parameters. Each algorithm keeps its own set, so switching
+        # back and forth loses nothing; algorithms registered later are added on first use.
+        self.tracking_param_sets: dict = {}
+        for algorithm in trackers.available():
+            self.tracking_params_for(algorithm.id)
         self.display_params: dict = validate_display(saved("display"))
         self.features: Optional[np.ndarray] = None  # (N, 2) reference-frame seed points
         self.result = None  # TrackerResult, set after tracking
@@ -129,6 +121,32 @@ class ProjectState:
     def touch(self) -> None:
         """Advance scientific state; display-only navigation does not change this revision."""
         self.revision += 1
+
+    def _saved_section(self, section: str):
+        return settings.get_section(section) if self._use_saved_defaults else None
+
+    # ---- tracking parameters ---------------------------------------------
+    def tracking_params_for(self, method: str) -> dict:
+        """The (live) parameter dict of tracking algorithm ``method``; ValueError if unknown."""
+        if method not in self.tracking_param_sets:
+            algorithm = trackers.get(method)
+            self.tracking_param_sets[method] = algorithm.validate(
+                self._saved_section(algorithm.settings_section)
+            )
+        return self.tracking_param_sets[method]
+
+    @property
+    def tracking_params(self) -> dict:
+        """Parameters of the selected algorithm (:attr:`tracking_method`)."""
+        return self.tracking_params_for(self.tracking_method)
+
+    @property
+    def lk_params(self) -> dict:
+        return self.tracking_params_for("lk")
+
+    @lk_params.setter
+    def lk_params(self, params: dict) -> None:
+        self.tracking_param_sets["lk"] = params
 
     # ---- sequence -------------------------------------------------------
     def load_sequence(self, sequence: ImageSequence, source_dir: Optional[str]) -> None:

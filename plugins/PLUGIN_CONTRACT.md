@@ -1,22 +1,30 @@
-# ECM Tracker plugin contract — API 1
+# ECM Tracker plugin contract — API 2
 
-This document, the example in [_sdk/example](_sdk/example/__init__.py), and the
-[API reference](plugin-api.html) are sufficient for a small plugin. Do not read or import
+This document, the template in [_sdk/example](_sdk/example/__init__.py), and the
+[API reference](plugin-api.html) are sufficient to write a plugin. Do not read or import
 host GUI/model/core internals. This is a trusted Python extension API, not a sandbox.
+
+API 2 adds the **engine**: every plugin action is a scriptable, recordable command. API 1
+plugins (no engine) still load unchanged, but their actions cannot be scripted or recorded —
+write new plugins against API 2.
 
 ## Start here
 
-1. Copy the example folder into **Plugins → Open Plugins Folder**, rename it using
-   letters/digits/underscores, edit its `__init__.py`, and choose **Reload Plugins**.
-2. Import `TrackerPlugin` from `app.plugins`; expose `PLUGIN = YourClass`.
-3. Declare `API_VERSION = 1`, a nonempty string `NAME`, string `DESCRIPTION`,
-   and integer `ORDER` (default 100). A malformed plugin is disabled independently.
-4. Implement `launch()`: create/show and return a PySide6 QWidget, or return None
-   for an action without a window. Handle an empty session. Keep launch/paint callbacks fast.
-5. Read `ctx.tracks()`; use its validity mask in EVERY displacement/strain calculation.
-6. Use `ctx.subscribe(signal, callback)` for lifecycle-managed callbacks. Return/close
-   child windows and release your own files, timers and workers in `on_unload()`.
-7. Test the pure calculation, then run the host smoke test and try reload/shutdown.
+1. Copy the template folder into **Plugins → Open Plugins Folder**, rename it using
+   letters/digits/underscores (the folder name is the plugin id, as in `session.plugin("id")`),
+   and choose **Reload Plugins**.
+2. `engine.py` — the plugin's state and actions, **Qt-free**: subclass `PluginEngine`, make
+   every action an `@command` (see "The engine" below).
+3. `window.py` — the PySide6 view: it calls engine commands and redraws on engine events and
+   host signals. It never changes plugin state itself.
+4. `__init__.py` — `API_VERSION = 2`, a nonempty string `NAME`, string `DESCRIPTION`, integer
+   `ORDER` (default 100), `ENGINE = YourEngine`, and `launch()`, which imports the window
+   **inside** the method and returns it (or None for an action without a window). Expose
+   `PLUGIN = YourClass`. A malformed plugin is disabled independently.
+5. Read tracked data with `ctx.tracks()`; use its validity mask in EVERY displacement/strain
+   calculation.
+6. Test headless (`app.plugins.testing`): the pure calculation, the engine's commands, and that
+   a recorded macro replays to the same result. Then run the host check (`--check-plugin`).
 
 All plugins live in one folder, `plugins/` next to the application; plugins included with the
 app and ones you add are treated the same. **Plugins → Manage Plugins…** lists every plugin:
@@ -26,6 +34,77 @@ A distributable plugin is a zip of its folder (`my_plugin/__init__.py` inside th
 Updating the app replaces the included plugins' files, so to customize one, copy it under a
 new folder name instead of editing it in place.
 
+## The engine: scripting, macros, headless runs
+
+The host has ONE kernel, the scripting `Session`. Every GUI action, console line, script and
+headless run (`tracker --run script.py`) goes through it, and the macro recorder writes every
+top-level command as Python. A plugin joins this by putting its state and actions into an
+engine. A session creates the engine on first use and keeps it, so the plugin window, the
+console, scripts and macros all drive **the same object**:
+
+```python
+mts = session.plugin("mts_uniaxial")      # the engine (created on first use)
+mts.set_crop(120, 4800)                    # recorded: session.plugin('mts_uniaxial').set_crop(120, 4800)
+session.plugins.ids()                      # the scriptable plugins
+```
+
+Rules (the `--check-plugin` command verifies the mechanical ones):
+
+1. **Qt-free.** `engine.py` and everything `__init__.py` imports at module level must not
+   import PySide6 (or `PluginContext`/`CanvasInteraction`/`PluginSignals`). Import the window
+   lazily in `launch()`. The engine then also runs in headless scripts and batch jobs.
+2. **All workflow state lives in the engine** — files loaded, parameters that define results,
+   zones, steps reached. The window holds only view state (scroll positions, open plots, an
+   unsaved text field, a live preview). One engine exists per session; it outlives the window
+   and is discarded only when the plugin's code unloads (reload/disable/remove) or the session
+   ends.
+3. **Every action that changes state or writes files is an `@command`** on the engine, and
+   the window calls it. Never mutate engine state from the window — then the click is not
+   scriptable and not recorded.
+4. **Arguments are plain data and fully determine the result**: numbers, strings, paths,
+   booleans, None, lists/tuples/dicts of those, numeric arrays. Never read the current frame,
+   a widget, or saved preferences inside a command: the window passes them explicitly
+   (`export_csv(path, strain_mode=self.mode())`). A macro must replay identically on another
+   machine. Round mouse-picked coordinates (e.g. `round(x, 2)`) *before* the command, so the
+   macro holds exactly the applied values. Use defaults equal to the built-in behaviour —
+   keyword arguments equal to their default are omitted from the recording.
+5. **A command either succeeds or raises** (`SessionError` for "cannot do that now",
+   `ValueError`/`IndexError` for bad arguments, `OSError` for files) and is recorded only on
+   success. Validate before changing anything — with the SDK's shared validators, so every
+   plugin accepts the same values: `require_int(value, name)` / `require_float(value, name)`
+   from `app.plugins`, and `ransac_parameters(...)` from `app.plugins.analysis` for RANSAC
+   arguments. For a problem that did not stop the command
+   (e.g. a project file could not be written although the data is loaded) call
+   `self.ctx.warn(message)`; for information `self.ctx.status(message)`. The window catches
+   the exceptions and shows them; scripts see them.
+6. **Change host state only through `self.ctx.session`** — the strict scripting API
+   (`set_frame_range`, `load_sequence`, `save_trackers`, …; see `help(session)`) — or
+   `self.ctx.apply_keep_mask(keep)`. Session commands a command runs are part of it: they are
+   not recorded separately and every notification is delivered once, when the outermost
+   command returns.
+7. **Reads are plain methods/properties** (never recorded): `zones`, `kinematics()`,
+   `summary()`. Give every engine a class docstring with a short usage example and every
+   command a docstring — they become the generated API reference
+   (*Script Editor → Help → Session API Reference*).
+8. **Events.** Wrap state changes in `with self._change(KIND):` (or `self._notify(KIND)` for
+   derived data) with your own string kinds; the window subscribes with
+   `ctx.subscribe(engine, callback)` and receives the `frozenset` of kinds once per outermost
+   command, whoever called it (window, console, script).
+9. **Host changes.** Override `on_session_changed(kinds)` (kinds: `Change.SEQUENCE`,
+   `RANGE`, `FRAME`, `ROI`, `SEEDS`, `RESULT`, `MASK`, `PARAMS`, `DISPLAY`, `PAIR`). It
+   receives only the changes made by **others** (the user, a script, another plugin); do the
+   follow-up of your own session changes inside the command that made them. It runs before the
+   GUI refreshes and before windows hear about the change. Changes you make there are
+   consequences, not recorded. An exception is reported, never propagated — a broken plugin
+   cannot break a core command.
+10. **Cosmetic or view-only actions** that should never reach a macro (a color, a display
+    toggle) are `@command(record=False)` or plain window code. `@command(coalesce=True)` lets
+    consecutive calls of a *full-state* setter (all of the concept's values as arguments, e.g.
+    `set_crop(start, end)`) collapse into the last one — never use it on partial updates.
+
+Opening an engine plugin's window is a view action and is not recorded; a plugin without an
+engine is recorded as the GUI-only `app.launch_plugin("id")`.
+
 ## Data: one coherent snapshot
 
 `ctx.tracks(active_only=True) -> TrackingSnapshot | None`. None means no result.
@@ -34,13 +113,14 @@ state after an event. Request a new snapshot after scientific state changes.
 
 | Field | Meaning |
 |---|---|
-| revision | Monotonic host scientific-state version; use for stale-result checks |
+| revision | Monotonic host scientific-state version; use for stale-result checks and caches |
 | frame_indices (N,) | Global image indices; first is reference_index |
 | point_ids (A,) | Original zero-based point columns, stable within this result |
 | coords (N,A,2) | Image pixels, (x,y), x right / y down; origin upper left |
 | valid (N,A) | True = measured/trusted; False = lost track with frozen coordinates |
-| quality (N,A) | Forward LK quality; ignore the seed row and invalid entries |
-| tracking_params | Read-only producing LK parameters (legacy results may have none) |
+| quality (N,A) | Forward per-step quality of the tracking algorithm; ignore the seed row and invalid entries |
+| tracking_method | Id of the producing tracking algorithm (`"lk"` = pyramidal Lucas-Kanade) |
+| tracking_params | Read-only producing algorithm parameters (legacy results may have none) |
 | error_kind | photometric (lower better), min_eigenvalue (higher better), or unknown |
 | reference_index / last_index | Inclusive GLOBAL bounds |
 
@@ -55,6 +135,10 @@ the whole trajectory. Frame indices must be integers. Image helpers accept globa
 `frame_bgr` is read-only uint8 H×W×3 BGR; `frame_rgb` and `frame_gray` are owned copies.
 `image_size()` returns (height,width), or None. No sequence raises RuntimeError; an
 out-of-range image raises IndexError.
+
+These readers exist on both contexts: the engine's `EngineContext` (Qt-free, `engine.ctx`)
+and the window's `PluginContext` (a superset that adds the GUI). Cache derived data keyed on
+`ctx.revision` (plus your own state), not on events, so it is always consistent.
 
 For an aligned image pair, these image helpers return the shared overlap crops and tracking
 coordinates use that same cropped origin. Displacement excludes the manual alignment shift.
@@ -71,32 +155,35 @@ Legacy adapters remain supported: `coords()`, `track_status()`, `point_indices()
 
 ## Mutation and events
 
-All GUI/context calls occur on the Qt main thread. A worker may compute from a detached
-snapshot; deliver its answer back to the main thread and reject a changed revision.
+All engine and window code runs on the Qt main thread (or the script's thread headless). A
+worker may compute from a detached snapshot; deliver its answer back and reject a changed
+revision.
 
 `ctx.apply_keep_mask(keep, revision=snapshot.revision)` accepts a one-dimensional mask
-of length A or P. It can only remove currently active points, is undoable, and raises
-ValueError for wrong shape/length or a stale revision. There is no general state setter.
+of length A or P. It can only remove currently active points, is undoable, returns how many
+points it removed, and raises ValueError for wrong shape/length or a stale revision.
 
-Workflow methods are also public, but deliberately destructive to dependent state:
+Engines change everything else through `ctx.session` (strict: out-of-range values raise):
 
-| Operation | Effect / signals after coherent state commit |
-|---|---|
-| load_sequence(paths, source_dir) | Validates first; success replaces session and emits sequence_changed; false retains old session |
-| set_current_frame(global) | Clamped display navigation; frame_changed(int); no revision change |
-| set_frame_range(ref,last) | Atomic inclusive bounds; changed bounds discard tracks; range_changed, then result_changed if needed |
-| set_reference_frame / set_last_frame | Legacy one-bound adapters; same invalidation rules |
-| Reference changes | Also clear ROI/seeds and emit roi_changed, seeds_changed |
-| Tracking result installed/cleared | result_changed |
-| apply_keep_mask / user cleanup undo | mask_changed |
-| User seed edits / ROI edits | seeds_changed / roi_changed |
-| load_trackers(path) | Validates before install; range_changed, seeds_changed, roi_changed, result_changed, mask_changed, frame_changed |
+| Session command | Effect | Change kinds |
+|---|---|---|
+| load_sequence(paths, source_dir) | Validates first; replaces the session (order kept verbatim) | SEQUENCE |
+| set_frame_range(ref, last) | Inclusive global bounds; changed bounds discard tracking; a moved reference clears ROI/seeds | RANGE (+RESULT, ROI, SEEDS) |
+| set_current_frame(i) | Display navigation only; never recorded; no revision change | FRAME |
+| save_trackers(path) / load_trackers(path) | Atomic NPZ; load validates before installing | — / RANGE, SEEDS, ROI, RESULT, MASK, FRAME, PARAMS |
+| apply_keep_mask / cleanup / undo_cleanup | Active-set changes | MASK |
+| track / clear_tracking | Result installed or discarded (resets the mask) | RESULT |
 
-Events are invalidation notifications, not a transaction log. Re-read context inside the
-callback; tolerate repeated events. A sequence_changed callback must forget sequence-owned
-zones, imported time mappings and calculation caches. range_changed must invalidate anything
-tied to a reference or cut range. Do not mutate the session recursively inside those callbacks.
-Tracking initiated before a scientific-state change cannot install its stale result.
+The window's `PluginContext` keeps the API-1 adapters `load_sequence` (error box, returns
+bool), `set_frame_range`/`set_reference_frame`/`set_last_frame`/`set_current_frame` (clamped),
+`save_trackers`/`load_trackers`. Windows of API-2 plugins call engine commands instead.
+
+The window also sees every host change as a Qt signal (`ctx.signals`):
+sequence_changed, range_changed, seeds_changed, roi_changed, result_changed, mask_changed,
+frame_changed(int). They fire after the engines reacted, whoever made the change. Events are
+invalidation notifications, not a transaction log: re-read state in the callback and tolerate
+repeated events. Do not mutate the session recursively inside those callbacks. Tracking
+initiated before a scientific-state change cannot install its stale result.
 
 `save_trackers(path)` writes a complete atomic NPZ. `load_trackers(path)` requires a loaded
 matching image sequence. Current files carry ordered image-content fingerprints and producing
@@ -113,20 +200,24 @@ Subclass `CanvasInteraction` for on_press/on_move/on_release/on_cancel, receivin
 QPointF values. `begin_canvas_interaction(handler)` replaces the current capture and cancels
 conflicting tools. `end_canvas_interaction()` releases only YOUR capture. Cancellation must
 discard unfinished geometry. Sequence/range replacement cancels unfinished interactions.
+When the drawing is complete, hand the geometry to an engine command.
 
 The manager owns the plugin context and returned window. Visible relaunch focuses it;
 relaunch after an ordinary close calls launch() again on the same instance (return your
 cached window to keep its state; a different returned window replaces and deletes the
-closed one). Deleted-window relaunch releases the old instance and creates a fresh one.
-Reload, disable, reinstall, remove and shutdown call on_unload, disconnect managed
-subscriptions, remove overlays, release owned capture, and schedule window deletion—even if
-plugin cleanup raises.
-Direct `ctx.signals.x.connect(...)` remains a legacy API but requires manual disconnection.
-on_unload must stop/join your own workers and timers; host disposal is not thread cancellation.
+closed one). Deleted-window relaunch releases the old instance and creates a fresh one — the
+engine is unaffected by any of this. Reload, disable, reinstall, remove and shutdown call
+on_unload, disconnect managed subscriptions, remove overlays, release owned capture, schedule
+window deletion—even if plugin cleanup raises—and discard the engine (`on_unload` of the
+engine runs too). While a script runs, plugin windows are disabled like the main window.
+Use `ctx.subscribe(source, callback)` (a Qt signal or your engine) for lifecycle-managed
+callbacks; direct `ctx.signals.x.connect(...)` remains a legacy API but requires manual
+disconnection. on_unload must stop/join your own workers and timers; host disposal is not
+thread cancellation.
 
 `ctx.window` is supported ONLY as a Qt parent. `ctx.canvas` and `ctx.result` are legacy
 advanced escape hatches, not a stable implementation API. Names starting with _ are private.
-New plugins must not use them. These adapters remain in API 1; removing them requires a major
+New plugins must not use them. These adapters remain in API 2; removing them requires a major
 API revision. Do not use them to change scientific state.
 
 ## Math helpers and conventions
@@ -189,10 +280,18 @@ In an installed build:
     ECMTracker.exe --check-plugin PATH_TO_PLUGIN --report plugin-check.json
 
 On macOS use ECMTracker.app/Contents/MacOS/ECMTracker. The command executes trusted code,
-checks supported imports/metadata, and exercises empty-session launch/events/relaunch/unload.
-It does NOT prove scientific correctness or test modal workflows. Read the JSON report.
-`app.plugins.testing.sample_tracks()` and FakeContext support pure calculation tests with
-nonzero global indices and a failed track. Add analytic fixtures for your own quantities.
+checks supported imports/metadata, verifies that the package and its engine import without Qt,
+lists the engine's commands (warning about undocumented ones), runs the engine's hooks on an
+empty headless session, and exercises empty-session launch/events/relaunch/unload. It does
+NOT prove scientific correctness or test modal workflows. Read the JSON report.
+
+`app.plugins.testing` (Qt-free) has what plugin tests need: `sample_tracks()` and `FakeContext`
+for pure calculations (nonzero global indices and a failed track); `synthetic_session()` — a
+headless session on a synthetic speckle sequence with known translation, seeded and tracked;
+`attach_engine(MyEngine, session, "my_plugin")` — your engine as `session.plugin("my_plugin")`
+returns it; and `replay(script, session)` to run a recorded macro (`session.start_recording()`
+… `session.stop_recording().script()`) on a fresh session and compare. The template's
+`test_engine.py` shows all three kinds of test. Add analytic fixtures for your own quantities.
 
 The host bundles NumPy, OpenCV, PySide6, SciPy and matplotlib; exact release dependency
 versions are in the shipped _sdk/uv.lock. Import PySide6, never PyQt. An installed executable

@@ -23,11 +23,17 @@ That single path is what makes macro recording exact: while a
 as the Python call that reproduces it (nested commands and commands issued by signal handlers
 are consequences, not user actions, and are not recorded).
 
+Plugins extend the session the same way: ``session.plugin("mts_uniaxial")`` returns that
+plugin's *engine* (:class:`~app.plugins.base.PluginEngine`), whose ``@command`` methods share
+this module's event batching and recording (recorded as
+``session.plugin('mts_uniaxial').set_crop(0, 120)``). See :mod:`app.scripting.plugins`.
+
 Observers learn about state changes through :meth:`Session.add_listener`; callbacks receive a
 ``frozenset`` of change kinds (``SEQUENCE``, ``RANGE``, ``FRAME``, ``ROI``, ``SEEDS``,
 ``RESULT``, ``MASK``, ``PARAMS``, ``DISPLAY``, ``PAIR``). ``before`` callbacks run just before
 a change is applied (the GUI tears down editors bound to the old state there), ``after``
-callbacks once the outermost command has finished.
+callbacks once the outermost command has finished. Plugin engines are notified before these
+listeners, so the GUI and plugin windows always observe engines that already reacted.
 
 Index convention: every frame index here is **global** (position in the loaded sequence). Arrays
 of tracked data are indexed by **cut** index on axis 0 (``0`` = the reference frame); use
@@ -45,7 +51,7 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from app.core import tracker_io
+from app.core import tracker_io, trackers
 from app.core.cleanup import Metrics, build_mask, compute_metrics, thresholds_from_filters
 from app.core.export import export, export_csv
 from app.core.feature_detection import regular_grid, shi_tomasi
@@ -61,6 +67,7 @@ from app.models.project_state import (
     validate_grid,
     validate_lk,
     validate_shi_tomasi,
+    validate_tracking_method,
 )
 
 # Change kinds delivered to listeners.
@@ -92,12 +99,16 @@ class OperationCancelled(Exception):
 
 
 def command(_fn=None, *, record: bool = True, coalesce: bool = False):
-    """Mark a Session method as a command: event batching + macro recording.
+    """Mark a method as a command: event batching + macro recording.
 
+    Used on :class:`Session` methods and on plugin engine methods
+    (:class:`~app.plugins.base.PluginEngine`); both share the session's command depth, so a
+    plugin command that runs several session commands produces one consolidated notification.
     Listener notifications are deferred until the outermost command returns, so observers see
     one consistent update. A successful *top-level* call is recorded as Python source (keyword
     arguments equal to the method's defaults and ``progress`` callbacks are left out).
     ``coalesce`` collapses consecutive recordings of the same command into its last call.
+    ``record=False`` marks cosmetic or navigation commands that never reach a macro.
     """
 
     def deco(fn):
@@ -110,28 +121,45 @@ def command(_fn=None, *, record: bool = True, coalesce: bool = False):
 
         @functools.wraps(fn)
         def wrapper(self, *args, **kwargs):
-            top = self._depth == 0
-            self._depth += 1
+            # The owning session, the recorded target ("session" or "session.plugin('id')") and
+            # the engine whose changes these are (None for the session's own commands).
+            session, target, origin = self._command_host()
+            # Top-level = no other command running (an engine's bare `_change` block does not
+            # count); `_depth` additionally counts change blocks, for notification batching.
+            top = session._command_depth == 0
+            session._command_depth += 1
+            session._depth += 1
+            previous_origin = session._origin
+            if origin is not None:
+                session._origin = origin
             ok = False
             try:
                 value = fn(self, *args, **kwargs)
                 ok = True
                 return value
             finally:
-                self._depth -= 1
-                if self._depth == 0:
+                session._origin = previous_origin
+                session._command_depth -= 1
+                session._depth -= 1
+                if session._depth == 0:
                     if ok and top and record:
                         recorded = {
                             k: v for k, v in kwargs.items()
                             if k != "progress" and not (k in defaults and _same(v, defaults[k]))
                         }
-                        self._record("session", fn.__name__, args, recorded, coalesce=coalesce)
-                    self._flush_events()
+                        session._record(target, fn.__name__, args, recorded, coalesce=coalesce)
+                    session._flush_events()
 
         wrapper.__ecm_command__ = True
+        wrapper.__ecm_recorded__ = record
         return wrapper
 
     return deco(_fn) if _fn is not None else deco
+
+
+def is_command(member) -> bool:
+    """True if ``member`` (a function or bound method) is a ``@command``."""
+    return bool(getattr(member, "__ecm_command__", False))
 
 
 def _same(a, b) -> bool:
@@ -196,19 +224,30 @@ class Session:
     tracking) that were not given an explicit ``progress=`` callback.
     """
 
+    #: Rounds of follow-up notifications (listeners issuing commands) before giving up.
+    MAX_NOTIFICATION_ROUNDS = 100
+
     def __init__(self, state: Optional[ProjectState] = None):
         self.state = state if state is not None else ProjectState(use_saved_defaults=False)
         self.progress_handler = None
         self._before: List[Callable[[frozenset], None]] = []
         self._after: List[Callable[[frozenset], None]] = []
-        self._depth = 0
-        self._pending: set = set()
+        self._depth = 0  # commands + change blocks in progress (notifications wait for 0)
+        self._command_depth = 0  # commands in progress (recording: only top-level ones)
+        # kind -> ids of the engines that made the change (None: the session itself / the user)
+        self._pending: dict = {}
+        self._origin = None  # the plugin engine whose command or hook is running, if any
         self._dispatching = False
         self._validating = False
         self._recorder = None
         self._record_suspended = 0
         self._metrics_cache = None
         self._export_cache = None
+        self._plugins = None  # PluginRegistry, created on first use of `plugins`
+
+    def _command_host(self):
+        """``(session, recorded target, origin)`` for the ``@command`` decorator."""
+        return self, "session", None
 
     # ==================================================================== events
     def add_listener(self, after=None, *, before=None) -> Callable[[], None]:
@@ -232,35 +271,77 @@ class Session:
     @contextmanager
     def _change(self, *kinds):
         kinds = frozenset(kinds)
+        origin = self._origin
+        if self._plugins is not None:
+            self._plugins._session_changing(kinds, origin)
         for listener in list(self._before):
             listener(kinds)
         self._depth += 1
         try:
             yield
         finally:
-            self._pending |= kinds
+            key = None if origin is None else id(origin)
+            for kind in kinds:
+                self._pending.setdefault(kind, set()).add(key)
             self._depth -= 1
             if self._depth == 0:
                 self._flush_events()
 
     def _flush_events(self) -> None:
-        if not self._pending or self._dispatching:
+        """Deliver pending notifications: plugin engines first, then the listeners, then the
+        engines' own events (to plugin windows). Repeats while listeners issue further commands."""
+        if self._dispatching:
             return
-        kinds, self._pending = frozenset(self._pending), set()
-        self._dispatching = True
         error = None
-        try:
-            for listener in list(self._after):
-                try:
-                    listener(kinds)
-                except Exception as exc:  # deliver to every listener, re-raise the first failure
-                    error = error or exc
-        finally:
-            self._dispatching = False
-        if self._pending:  # a listener issued further commands
-            self._flush_events()
+        rounds = 0
+        while self._pending or (self._plugins is not None and self._plugins._has_pending()):
+            rounds += 1
+            if rounds > self.MAX_NOTIFICATION_ROUNDS:
+                self._pending = {}
+                if self._plugins is not None:
+                    self._plugins._discard_pending()
+                raise RuntimeError("State-change notifications did not settle: listeners keep "
+                                   "changing the state they are notified about.")
+            pending, self._pending = self._pending, {}
+            self._dispatching = True
+            try:
+                if pending:
+                    kinds = frozenset(pending)
+                    if self._plugins is not None:
+                        self._plugins._session_changed(pending)  # isolates plugin failures
+                    for listener in list(self._after):
+                        try:
+                            listener(kinds)
+                        except Exception as exc:  # deliver to every listener, re-raise the first failure
+                            error = error or exc
+                if self._plugins is not None:
+                    self._plugins._flush_engine_events()
+            finally:
+                self._dispatching = False
         if error is not None:
             raise error
+
+    # =================================================================== plugins
+    @property
+    def plugins(self):
+        """The plugins' scripting engines: ``session.plugins.ids()``, ``session.plugins.mts_uniaxial``.
+
+        See :meth:`plugin` (the form macros record) and :mod:`app.scripting.plugins`."""
+        if self._plugins is None:
+            from app.scripting.plugins import PluginRegistry
+
+            self._plugins = PluginRegistry(self)
+        return self._plugins
+
+    def plugin(self, plugin_id: str):
+        """The scripting engine of plugin ``plugin_id`` (its folder name), created on first use.
+
+        Engines own a plugin's workflow state; their commands are recorded as
+        ``session.plugin('<id>').<command>(...)``. The plugin window and scripts share one
+        engine, so a command typed here updates an open plugin window and vice versa.
+        Raises :class:`SessionError` for an unknown, disabled or broken plugin, or one without
+        a scripting engine. ``session.plugins.ids()`` lists the scriptable plugins."""
+        return self.plugins.get(plugin_id)
 
     # ================================================================= recording
     def start_recording(self, recorder=None):
@@ -308,7 +389,7 @@ class Session:
 
         For front ends that perform an action through lower-level calls (e.g. the GUI's pair
         alignment editor, or launching a plugin as ``app.launch_plugin(...)``)."""
-        if self._depth == 0:
+        if self._command_depth == 0:
             self._record(target, name, args, kwargs)
 
     # ============================================================ read-only view
@@ -413,8 +494,23 @@ class Session:
         return dict(self.state.grid_params)
 
     @property
+    def tracking_method(self) -> str:
+        """Id of the tracking algorithm :meth:`track` uses (``"lk"``: pyramidal Lucas-Kanade)."""
+        return self.state.tracking_method
+
+    @property
+    def tracking_methods(self) -> List[str]:
+        """Ids of the available tracking algorithms (:mod:`app.core.trackers`)."""
+        return [algorithm.id for algorithm in trackers.available()]
+
+    @property
+    def tracking_params(self) -> dict:
+        """Parameters (copy) of the selected tracking algorithm."""
+        return dict(self.state.tracking_params)
+
+    @property
     def lk_params(self) -> dict:
-        """Lucas-Kanade parameters (copy) used by :meth:`track`."""
+        """Lucas-Kanade parameters (copy), used by :meth:`track` while ``"lk"`` is selected."""
         return dict(self.state.lk_params)
 
     @property
@@ -521,6 +617,8 @@ class Session:
             )
         else:
             lines.append("  tracking : none")
+        if self._plugins is not None and self._plugins.loaded():
+            lines.append(f"  plugins  : {', '.join(self._plugins.loaded())} (engines in use)")
         lines.append(f"  recording: {'on' if self.is_recording else 'off'}")
         return "\n".join(lines)
 
@@ -788,15 +886,33 @@ class Session:
                 self.state.grid_params = merged
         return dict(merged)
 
+    def _update_tracking(self, method: str, params: dict, *, select: bool) -> dict:
+        algorithm = trackers.get(method)
+        current = self.state.tracking_params_for(algorithm.id)
+        merged = _strict_params(algorithm.label or algorithm.id, algorithm.validate, current, params)
+        if merged != current or (select and algorithm.id != self.state.tracking_method):
+            with self._change(PARAMS):
+                if select:
+                    self.state.tracking_method = algorithm.id
+                self.state.tracking_param_sets[algorithm.id] = merged
+        return dict(merged)
+
+    @command
+    def set_tracking_method(self, method: str, **params) -> dict:
+        """Select the tracking algorithm (one of :attr:`tracking_methods`) and update any of its
+        parameters given as keywords. Returns the algorithm's full parameter set."""
+        return self._update_tracking(method, params, select=True)
+
+    @command
+    def set_tracking_params(self, **params) -> dict:
+        """Update parameters of the selected tracking algorithm; returns its full set."""
+        return self._update_tracking(self.state.tracking_method, params, select=False)
+
     @command
     def set_lk_params(self, **params) -> dict:
         """Update Lucas-Kanade parameters (``win_size``, ``max_level``, ``max_iter``,
-        ``epsilon``, ``flags`` 0/8, ``min_eig_threshold``)."""
-        merged = _strict_params("tracking", validate_lk, self.state.lk_params, params)
-        if merged != self.state.lk_params:
-            with self._change(PARAMS):
-                self.state.lk_params = merged
-        return dict(merged)
+        ``epsilon``, ``flags`` 0/8, ``min_eig_threshold``), whichever algorithm is selected."""
+        return self._update_tracking("lk", params, select=False)
 
     @command(record=False)
     def set_display_params(self, **params) -> dict:
@@ -898,23 +1014,26 @@ class Session:
 
     # ================================================================== tracking
     @command
-    def track(self, *, progress: Optional[ProgressCb] = None, **lk_params) -> TrackerResult:
-        """Track the seeds forward (reference -> last) and backward with pyramidal LK.
+    def track(self, *, method: Optional[str] = None, progress: Optional[ProgressCb] = None,
+              **params) -> TrackerResult:
+        """Track the seeds forward (reference -> last) and backward with the selected
+        algorithm (:attr:`tracking_method`, pyramidal Lucas-Kanade by default).
 
-        Keyword arguments update :attr:`lk_params` first. Returns the new result and resets
-        the active mask to all points. Raises :class:`OperationCancelled` if cancelled."""
+        ``method`` selects the algorithm first and keyword arguments update its parameters
+        (see :meth:`set_tracking_method`). Returns the new result and resets the active mask
+        to all points. Raises :class:`OperationCancelled` if cancelled."""
         sequence = self._require_sequence()
         features = self.state.features
         if features is None or len(features) == 0:
             raise SessionError("No seed points to track. Detect or add seeds first.")
-        if lk_params:
-            self.set_lk_params(**lk_params)
+        if method is not None or params:
+            self.set_tracking_method(self.state.tracking_method if method is None else method, **params)
         s = self.state
         revision = s.revision
         n = s.last_index - s.reference_index + 1
         with self._progress("Tracking...", max(1, 2 * (n - 1)), 0, progress) as cb:
             result = track(sequence, s.reference_index, s.last_index, features.copy(),
-                           dict(s.lk_params), cb)
+                           dict(s.tracking_params), cb, method=s.tracking_method)
         if result is None:
             raise OperationCancelled("Tracking cancelled.")
         if s.revision != revision:
@@ -965,7 +1084,7 @@ class Session:
             self.state.undo_stack.append(active.copy())
             self.state.touch()
             self.state.active_mask = active & keep
-        if self._depth == 1:  # called directly, not from cleanup()/remove_points()
+        if self._command_depth == 1:  # called directly, not from another command (cleanup() ...)
             self._record("session", "remove_points", (dropped.tolist(),))
         return int(dropped.size)
 
@@ -1047,6 +1166,9 @@ class Session:
             sequence_fingerprint=s.sequence.fingerprint,
             error_kind=result.error_kind if result is not None else "unknown",
             tracking_params=dict(result.tracking_params) if result is not None else {},
+            tracking_method=result.tracking_method if result is not None else None,
+            selected_tracking_method=s.tracking_method,
+            tracking_param_sets=s.tracking_param_sets,
         )
 
     @command
@@ -1073,6 +1195,7 @@ class Session:
                                    last_index=bundle["last_index"], win_size=bundle["win_size"],
                                    error_kind=bundle.get("error_kind", "unknown"),
                                    tracking_params=bundle.get("tracking_params", {}),
+                                   tracking_method=bundle["tracking_method"],
                                    **bundle["result_arrays"]) if bundle["has_result"] else None)
         with self._change(RANGE, SEEDS, ROI_KIND, RESULT, MASK, FRAME, PARAMS):
             s.touch()
@@ -1086,7 +1209,12 @@ class Session:
             s.result = candidate
             s.active_mask = bundle["active_mask"] if candidate is not None else None
             # Parameters that produced this session (merged over built-ins, like ProjectState).
+            # Sets of algorithms not installed here are dropped; the result keeps its own copy.
+            for method, params in bundle["tracking_param_sets"].items():
+                if trackers.is_registered(method):
+                    s.tracking_param_sets[method] = trackers.get(method).validate(params)
             s.lk_params = validate_lk(bundle["lk_params"])
+            s.tracking_method = validate_tracking_method(bundle["selected_tracking_method"])
             s.shi_tomasi_params = validate_shi_tomasi(bundle["shi_tomasi_params"])
             s.grid_params = validate_grid(bundle["grid_params"])
         return bundle

@@ -48,8 +48,10 @@ Things to know about recording:
 * A recorded macro starts with `session = get_session()`. Inside the app that's the open
   project, and in a plain Python program it's a new headless session. So the same file runs in
   the editor, with `tracker --run`, and with plain `python`.
-* Opening a plugin is recorded as `app.launch_plugin("...")`. `app` only exists in the GUI. A
-  headless run stops there with a clear error, so delete those lines from batch scripts.
+* What you do in a plugin window is recorded too, as that plugin's commands, e.g.
+  `session.plugin('mts_uniaxial').set_crop(0, 4200)`. These lines replay headless like every
+  other line. Opening a plugin's window is a view action and is not recorded (a plugin without
+  a scripting engine is recorded as the GUI-only `app.launch_plugin("...")`).
 
 ## The API at a glance
 
@@ -98,6 +100,18 @@ session.save_trackers(path) / session.load_trackers(path)
 # parameters
 session.corner_params / grid_params / lk_params           # read (copies)
 session.set_corner_params(...) / set_grid_params(...) / set_lk_params(...)
+
+# tracking algorithm ("lk" = pyramidal Lucas-Kanade, the default; "dic" = digital image correlation)
+session.tracking_methods                  # available algorithm ids
+session.track(method="dic", subset_radius=15, shape=1)  # DIC with a 31x31 px affine subset
+session.tracking_method / tracking_params # selected algorithm and its parameters (copy)
+session.set_tracking_method("lk", win_size=31)  # select + update its parameters
+session.set_tracking_params(win_size=31)  # update the selected algorithm's parameters
+session.track(method="lk", win_size=31)   # select, update and track in one call
+
+# plugins
+session.plugin("mts_uniaxial")           # a plugin's commands (see "Plugins" below)
+session.plugins.ids()                    # the scriptable plugins
 ```
 
 Rules the kernel enforces (the same ones the GUI enforces):
@@ -112,12 +126,57 @@ Rules the kernel enforces (the same ones the GUI enforces):
 * Long commands report progress (a cancellable dialog in the GUI, a one-line counter
   headless). Cancelling raises `OperationCancelled`.
 
+## Plugins
+
+Every plugin's actions are commands too, on the plugin's *engine*:
+`session.plugin("<plugin id>")` (the id is the plugin's folder name). The plugin window and
+your script share that one engine, so a command typed in the console updates the open window,
+and a click in the window is visible to the script. Engines work headless as well, so a
+plugin workflow can run as a batch job.
+
+```python
+mts = session.plugin("mts_uniaxial")
+mts.set_specimen(10.0, 0.5)                       # cross-section, mm
+mts.load_experiment(r"C:\data\specimen-3", resume=False)
+mts.set_crop(120, 4800)                           # sensor samples
+mts.detect_reference("Set preforce", preforce=0.1)  # sets the tracked range
+session.set_roi_rectangle(60, 50, 240, 180)
+session.detect_corners()
+session.track()
+mts.apply_ransac()
+mts.export_aligned()
+mts.export_measures()
+
+zones = session.plugin("affine_zones")
+z = zones.add_zone([(60, 50), (240, 50), (240, 180), (60, 180)])
+zones.apply_ransac(z, reproj=2.0)
+zones.export_csv(r"C:\data\zones.csv")
+
+ps = session.plugin("pressure_strain")
+ps.load_pressure(r"C:\data\pressure.csv")
+ps.export_csv(r"C:\data\pressure_strain.csv", strain_mode="mean", zero_pressure=True)
+```
+
+`help(session.plugin("mts_uniaxial"))` documents a plugin; *Script Editor → Help → Session API
+Reference* lists every plugin's commands and reads. Rules:
+
+* Commands change state and are recorded; reads (`mts.kinematics()`, `zones.stretches()`,
+  `ps.plot_series()`, `.state`, `.summary()`) are not.
+* Commands validate like session commands and raise instead of guessing: e.g.
+  `load_experiment` on a folder that already holds an MTS project asks you to pass
+  `resume=True` or `resume=False`.
+* `session.plugins.ids()` lists the scriptable plugins. In the app, a disabled or broken
+  plugin raises a clear error. Headless runs load plugins from the `plugins` folder whether or
+  not they are enabled in the Plugin Manager.
+* A plugin keeps its state for the whole session: closing its window does not reset it,
+  reloading or disabling the plugin does.
+
 ## GUI-only helpers: `app`
 
-Inside the app, `app` gives scripts the window: `app.launch_plugin(id)`, `app.plugin(id)`
-(the running plugin instance), `app.plugins()`, `app.fit_view()`, `app.zoom_in()`,
-`app.save_view("view.png")` (the canvas with its overlays), `app.message(text)`,
-`app.process_events()`, plus `app.window` / `app.canvas` for advanced use.
+Inside the app, `app` gives scripts the window: `app.launch_plugin(id)` (open a plugin's
+window), `app.plugin(id)` (the running plugin's window side), `app.plugins()`,
+`app.fit_view()`, `app.zoom_in()`, `app.save_view("view.png")` (the canvas with its overlays),
+`app.message(text)`, `app.process_events()`, plus `app.window` / `app.canvas` for advanced use.
 
 ## Running long scripts in the GUI
 
@@ -147,4 +206,5 @@ state changes with `session.add_listener(callback)`. Record programmatically wit
 
 Ready-made scripts are in `examples/scripts/`; in the editor they're under *File → Open Example*:
 `basic_workflow.py`, `batch_folders.py` (one recipe over many experiment folders),
-`parameter_sweep.py` (pick the LK window by FB error) and `use_as_library.py`.
+`parameter_sweep.py` (pick the LK window by FB error), `use_as_library.py` and
+`mts_batch.py` (the MTS Uniaxial plugin workflow over many experiment folders, headless).

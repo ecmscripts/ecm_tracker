@@ -48,9 +48,12 @@ def _format_flat(value) -> str:
         return _format_flat(value.tolist())
     if isinstance(value, np.generic):
         return _format_flat(value.item())
-    if value is None or isinstance(value, (bool, int)):
+    if value is None or isinstance(value, bool):
         return repr(value)
+    if isinstance(value, int):
+        return repr(int(value))  # an IntEnum member's repr is not Python source
     if isinstance(value, float):
+        value = float(value)
         if math.isnan(value):
             return 'float("nan")'
         if math.isinf(value):
@@ -59,6 +62,7 @@ def _format_flat(value) -> str:
     if isinstance(value, os.PathLike):
         return _format_flat(os.fspath(value))
     if isinstance(value, str):
+        value = str.__str__(value)  # a str-based Enum member formats as its value
         # Raw strings keep Windows paths readable; they cannot end in a backslash or hold quotes.
         if "\\" in value and not value.endswith("\\") and '"' not in value and "\n" not in value:
             return f'r"{value}"'
@@ -71,6 +75,22 @@ def _format_flat(value) -> str:
     if isinstance(value, dict):
         return "{" + ", ".join(f"{_format_flat(k)}: {_format_flat(v)}" for k, v in value.items()) + "}"
     return repr(value)
+
+
+def unrecordable(value) -> Optional[str]:
+    """The type name of the first part of ``value`` that :func:`format_value` cannot write as a
+    Python literal (an object, a callback, an object array ...), or ``None`` if all of it can."""
+    if value is None or isinstance(value, (bool, int, float, str, os.PathLike)):
+        return None
+    if isinstance(value, np.generic):
+        return None if isinstance(value, (np.number, np.bool_)) else type(value).__name__
+    if isinstance(value, np.ndarray):
+        return None if value.dtype.kind in "biuf" else f"ndarray[{value.dtype}]"
+    if isinstance(value, (list, tuple)):
+        return next((bad for bad in map(unrecordable, value) if bad), None)
+    if isinstance(value, dict):
+        return next((bad for item in value.items() for bad in map(unrecordable, item) if bad), None)
+    return type(value).__name__
 
 
 def format_call(target: str, name: str, args=(), kwargs=None) -> str:
@@ -105,7 +125,15 @@ class Recorder:
 
     def record_call(self, target: str, name: str, args=(), kwargs=None, *, coalesce: bool = False) -> None:
         """Record ``target.name(*args, **kwargs)``. With ``coalesce``, an immediately preceding
-        call of the same command is replaced instead of followed."""
+        call of the same command is replaced instead of followed.
+
+        An argument that cannot be written as a Python literal is recorded as a comment that
+        says so, never as code that would fail or do something else on replay."""
+        bad = unrecordable([list(args), dict(kwargs or {})])
+        if bad is not None:
+            call = format_call(target, name, args, kwargs).splitlines()[0]
+            self.record_comment(f"Not replayable (an argument is a {bad}): {call}")
+            return
         text = format_call(target, name, args, kwargs)
         key = (target, name) if coalesce else None
         self._targets.add(target)

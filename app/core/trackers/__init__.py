@@ -1,0 +1,34 @@
+"""Hot-swappable point-tracking algorithms (see :mod:`app.core.trackers.base`).
+
+``get(method)`` returns a registered :class:`TrackingAlgorithm`; :func:`register` adds one,
+which makes it selectable in the Tracker dialog and via ``session.set_tracking_method(id)``.
+Built in: pyramidal Lucas-Kanade (``"lk"``, the default) and subset-based digital image
+correlation (``"dic"``).
+"""
+from app.core.trackers.base import (
+    DEFAULT_METHOD,
+    ERROR_KINDS,
+    Param,
+    Step,
+    TrackingAlgorithm,
+    available,
+    get,
+    is_registered,
+    register,
+    unregister,
+)
+from app.core.trackers import lk  # noqa: F401  (registers the built-in default first)
+from app.core.trackers import dic  # noqa: F401
+
+__all__ = [
+    "DEFAULT_METHOD",
+    "ERROR_KINDS",
+    "Param",
+    "Step",
+    "TrackingAlgorithm",
+    "available",
+    "get",
+    "is_registered",
+    "register",
+    "unregister",
+]

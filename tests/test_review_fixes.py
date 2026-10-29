@@ -19,6 +19,7 @@ from app.core.kinematics import compute_series
 from app.core.roi import ROI
 from app.models.tracker_result import TrackerResult
 from app.plugins import PluginContext, TrackerPlugin
+from app.plugins import loader
 from app.plugins.manager import PluginManager, PluginRecord
 from plugins.mts_uniaxial import parsers, project_io
 from plugins.mts_uniaxial.state import MtsProjectState, Step
@@ -130,7 +131,7 @@ class ReviewFixes(unittest.TestCase):
 
     def test_stale_tracking_is_not_installed(self):
         host = self.host()
-        def track_with_change(*args):
+        def track_with_change(*args, **kwargs):
             host.set_frame_range(1, 2)
             return result()
         with patch("app.scripting.session.track", side_effect=track_with_change):
@@ -171,7 +172,7 @@ class ReviewFixes(unittest.TestCase):
             pass
         Good.__module__ = Bad.__module__ = "temporary"
         with self.assertRaises(ValueError):
-            PluginManager._find_plugin_class(types.SimpleNamespace(__name__="temporary", a=Good, b=Bad))
+            loader.find_plugin_class(types.SimpleNamespace(__name__="temporary", a=Good, b=Bad))
 
     def test_deleted_plugin_window_relaunch(self):
         host = self.host()
@@ -272,27 +273,27 @@ class ReviewFixes(unittest.TestCase):
                             (self.root / "two.sequence.txt").read_text())
 
     def test_mts_same_reference_preserves_tracking_and_crop_clears_cache(self):
-        from plugins.mts_uniaxial.window import MtsUniaxialWindow
+        from app.scripting.session import RESULT
         host = self.host()
         st = self.mts_state()
-        window = MtsUniaxialWindow(PluginContext(host))
-        self.addCleanup(window.dispose)
-        self.addCleanup(window.close)
-        window._adopt_state(st)
+        engine = host.session.plugin("mts_uniaxial")
+        engine._adopt_state(st)  # what resuming the project does: sequence + tracked range
         host.state.features = result().coords_fw[0].copy()
         host.state.result = result()
         host.state.active_mask = np.ones(4, bool)
         host.state.touch()
-        host.signals.result_changed.emit()
+        with host.session._change(RESULT):  # announce the installed result, as a command would
+            pass
         old = host.state.result
-        self.assertIsNotNone(window.kinematics())
-        window._apply_reference(0, 2, "manual override", None)
+        self.assertTrue(engine.state.done(Step.TRACK))  # the engine persisted the new result
+        self.assertIsNotNone(engine.kinematics())
+        engine.set_reference(0)  # same reference and range: tracking is preserved
         self.assertIs(host.state.result, old)
-        self.assertTrue(window.pstate.done(Step.TRACK))
+        self.assertTrue(engine.state.done(Step.TRACK))
         self.assertTrue((Path(project_io.project_dir(st.root)) / "trackers.npz").is_file())
-        window._on_crop_changed()
-        self.assertIsNone(window.kinematics())
-        self.assertIsNone(window._kin_cache)
+        engine.set_crop(0, st.sensor.n_samples - 2)
+        self.assertIsNone(engine.kinematics())
+        self.assertIsNone(engine._kin_cache)
 
     def test_relocated_project_uses_new_root(self):
         import shutil

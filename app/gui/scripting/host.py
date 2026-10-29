@@ -51,11 +51,12 @@ class ScriptApp:
         return self._window.session
 
     def plugins(self):
-        """Ids of the enabled, loadable plugins."""
+        """Ids of the enabled, loadable plugins (``session.plugins.ids()``: the scriptable ones)."""
         return [r.plugin_id for r in self._window.plugin_manager.records() if r.cls is not None]
 
     def launch_plugin(self, plugin_id: str):
-        """Open a plugin (like its side-pane button); returns its window, if it has one."""
+        """Open a plugin's window (like its side-pane button); returns the window, if it has one.
+        Script the plugin's actions through ``session.plugin(plugin_id)`` instead."""
         manager = self._window.plugin_manager
         record = manager._records.get(plugin_id)
         if record is None:
@@ -68,7 +69,8 @@ class ScriptApp:
         return record.window
 
     def plugin(self, plugin_id: str):
-        """The running plugin instance (``None`` until launched) for scripting its internals."""
+        """The running plugin instance — its window side (``None`` until launched). The plugin's
+        commands and state are its engine: ``session.plugin(plugin_id)``."""
         record = self._window.plugin_manager._records.get(plugin_id)
         return record.instance if record is not None else None
 
@@ -182,9 +184,8 @@ class ScriptingHost(QObject):
 
         return str(PROJECT_ROOT / "examples" / "scripts")
 
-    @staticmethod
-    def api_reference() -> str:
-        return api_reference()
+    def api_reference(self) -> str:
+        return api_reference(self.session)
 
     # ---- execution ----------------------------------------------------------------
     @property

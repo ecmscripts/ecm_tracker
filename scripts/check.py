@@ -40,8 +40,15 @@ def main() -> int:
                 timeout=180,
             )
 
-        subprocess.run([sys.executable, "run.py", "--check-plugin", "plugins/_sdk/example"], cwd=ROOT, env=env, check=True, timeout=60)
-        subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "plugins/_sdk/example", "-p", "test_*.py"], cwd=ROOT, env=env, check=True, timeout=60)
+        # Every plugin (and the SDK template) must pass the author-facing conformance check.
+        plugin_dirs = ["plugins/_sdk/example"] + [
+            f"plugins/{path.name}" for path in sorted((ROOT / "plugins").iterdir())
+            if (path / "__init__.py").is_file() and not path.name.startswith(("_", "."))
+        ]
+        for plugin_dir in plugin_dirs:
+            print(f"\n== --check-plugin {plugin_dir} ==", flush=True)
+            subprocess.run([sys.executable, "run.py", "--check-plugin", plugin_dir], cwd=ROOT, env=env, check=True, timeout=120)
+        subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "plugins/_sdk/example", "-p", "test_*.py"], cwd=ROOT, env=env, check=True, timeout=120)
 
     files = sorted(
         path

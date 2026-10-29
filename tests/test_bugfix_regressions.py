@@ -136,13 +136,12 @@ class BugfixRegressions(unittest.TestCase):
 
     # ---- plugins --------------------------------------------------------------------------
     def test_relaunch_after_close_keeps_plugin_state(self):
-        from plugins.affine_zones.zones import Zone
         host = self.host()
         manager = host.plugin_manager
         self.addCleanup(manager.shutdown)
         manager.launch("affine_zones")
         first = manager._records["affine_zones"].window
-        first.zones.append(Zone([(0, 0), (10, 0), (10, 10)], "#2563eb"))
+        first.engine.add_zone([(0, 0), (10, 0), (10, 10)], "#2563eb")
         first.close()
         manager.launch("affine_zones")
         again = manager._records["affine_zones"].window
@@ -174,15 +173,14 @@ class BugfixRegressions(unittest.TestCase):
         self.assertTrue(rec.window.isVisible())
 
     def test_ransac_escape_tears_down_preview(self):
-        from plugins.affine_zones.zones import AffineZonesWindow, Zone
+        from plugins.affine_zones.zones import AffineZonesWindow
         host = self.tracked_host()
         ctx = PluginContext(host, "affine_zones")
         self.addCleanup(ctx.dispose)
-        window = AffineZonesWindow(ctx)
+        window = AffineZonesWindow(ctx, host.session.plugin("affine_zones"))
         self.addCleanup(window.close)
         window.show()
-        window.zones.append(Zone([(30, 30), (290, 30), (290, 210), (30, 210)], "#2563eb"))
-        window._refresh()
+        window.engine.add_zone([(30, 30), (290, 30), (290, 210), (30, 210)], "#2563eb")
         window.table.selectRow(0)
         window._open_ransac()
         self.assertIsNotNone(window._ransac_preview)
@@ -195,7 +193,7 @@ class BugfixRegressions(unittest.TestCase):
         host = self.host()
         ctx = PluginContext(host, "affine_zones")
         self.addCleanup(ctx.dispose)
-        window = AffineZonesWindow(ctx)
+        window = AffineZonesWindow(ctx, host.session.plugin("affine_zones"))
         self.addCleanup(window.close)
         window.show()
         window._start_zone()
@@ -210,7 +208,7 @@ class BugfixRegressions(unittest.TestCase):
         host = self.host()
         ctx = PluginContext(host, "mts_uniaxial")
         self.addCleanup(ctx.dispose)
-        window = MtsUniaxialWindow(ctx)
+        window = MtsUniaxialWindow(ctx, host.session.plugin("mts_uniaxial"))
         self.addCleanup(window.dispose)
         self.assertFalse(window.ref_spin.keyboardTracking())
         self.assertFalse(window.offset_spin.keyboardTracking())
@@ -301,12 +299,12 @@ class BugfixRegressions(unittest.TestCase):
         host.session.add_listener(lambda kinds: seen.append(set(kinds)))
         recorder = host.session.start_recording()
         for opener, cls, field, value in (
-            (host._open_tracker_dialog, TrackerDialog, "win_size", 31),
-            (host._open_corner_dialog, CornerDetectionDialog, "max_corners", 123),
-            (host._open_grid_dialog, GridDialog, "spacing_x", 33),
+            (host._open_tracker_dialog, TrackerDialog, lambda d: d.field("win_size"), 31),
+            (host._open_corner_dialog, CornerDetectionDialog, lambda d: d.max_corners, 123),
+            (host._open_grid_dialog, GridDialog, lambda d: d.spacing_x, 33),
         ):
             def exec_(dialog, field=field, value=value):
-                getattr(dialog, field).setValue(value)
+                field(dialog).setValue(value)
                 return 1
             with patch.object(cls, "exec", new=exec_):  # a plain function binds `dialog` as self
                 opener()
@@ -315,7 +313,7 @@ class BugfixRegressions(unittest.TestCase):
         self.assertEqual(host.state.grid_params["spacing_x"], 33)
         self.assertEqual([k for k in seen if PARAMS in k], [{PARAMS}] * 3)
         script = host.session.stop_recording().script()
-        self.assertIn("session.set_lk_params(", script)
+        self.assertIn("session.set_tracking_method(\n    'lk',", script)
         self.assertIn("win_size=31", script)
         self.assertIsNot(recorder, None)
 
@@ -342,15 +340,14 @@ class BugfixRegressions(unittest.TestCase):
         self.assertIsNone(host.canvas._interaction)
 
     def _zones_window(self, host):
-        from plugins.affine_zones.zones import AffineZonesWindow, Zone
+        from plugins.affine_zones.zones import AffineZonesWindow
         ctx = PluginContext(host, "affine_zones")
         self.addCleanup(ctx.dispose)
-        window = AffineZonesWindow(ctx)
+        window = AffineZonesWindow(ctx, host.session.plugin("affine_zones"))
         self.addCleanup(window.close)
         window.show()
-        window.zones.append(Zone([(30, 30), (290, 30), (290, 210), (30, 210)], "#2563eb"))
-        window.zones.append(Zone([(60, 60), (200, 60), (200, 180), (60, 180)], "#16a34a"))
-        window._refresh()
+        window.engine.add_zone([(30, 30), (290, 30), (290, 210), (30, 210)], "#2563eb")
+        window.engine.add_zone([(60, 60), (200, 60), (200, 180), (60, 180)], "#16a34a")
         return window
 
     def test_frame_scrub_does_not_replot_or_refresh_gauge(self):
@@ -358,9 +355,10 @@ class BugfixRegressions(unittest.TestCase):
         window = self._zones_window(host)
         window._open_plot()
         window._open_gauge()
+        engine = window.engine
         with patch.object(window, "_refresh_plot") as replot, \
                 patch.object(window._gauge_window, "refresh") as gauge, \
-                patch.object(window, "fit_zone", wraps=window.fit_zone) as fits:
+                patch.object(engine, "fit_zone", wraps=engine.fit_zone) as fits:
             host._go_to_frame(2)
         self.assertFalse(replot.called)
         self.assertFalse(gauge.called)
@@ -444,7 +442,7 @@ class BugfixRegressions(unittest.TestCase):
         host = self.host()
         ctx = PluginContext(host, "pressure_strain")
         self.addCleanup(ctx.dispose)
-        window = PressureStrainWindow(ctx)
+        window = PressureStrainWindow(ctx, host.session.plugin("pressure_strain"))
         self.addCleanup(window.close)
         before = len(window.findChildren(QWidget))
         with patch("plugins.pressure_strain.plot._load_matplotlib", side_effect=ImportError("no backend")), \

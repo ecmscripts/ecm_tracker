@@ -1,13 +1,19 @@
 # Writing ECM Tracker plugins
 
 Start with [PLUGIN_CONTRACT.md](PLUGIN_CONTRACT.md). It defines the complete supported
-workflow: data shapes and validity, frame/point identity, mutations, events, Qt ownership,
-math conventions, installation, and tests.
+workflow: the scriptable engine, data shapes and validity, frame/point identity, mutations,
+events, Qt ownership, math conventions, installation, and tests.
 
 This folder is the app's one plugin folder: every subfolder with an `__init__.py` is a plugin
 (folders starting with `_` or `.` are not). Copy [_sdk/example](_sdk/example/__init__.py) here
 under a new name (**Plugins → Open Plugins Folder**), then **Reload Plugins**.
 The example uses only the public SDK; you do not need to read the host source.
+
+Every plugin has two halves: a Qt-free **engine** (`engine.py`) holding its state and its
+actions as `@command` methods, and a **window** (`window.py`) that is only a view over it. That
+is what makes a plugin scriptable — `session.plugin("<folder name>")` in the Python console,
+the Script Editor and headless runs (`tracker --run`) — and makes every click land in a
+recorded macro as `session.plugin('<folder name>').<command>(...)`.
 
 **Plugins → Manage Plugins…** lists every plugin: check/uncheck to enable or disable it
 (disabled plugins are not loaded and have no side-pane button), **Install from Zip…** to add

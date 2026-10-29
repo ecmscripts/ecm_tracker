@@ -144,7 +144,7 @@ class DirectionGaugeWindow(QWidget):
         self._update_display()
 
     def _update_display(self):
-        series = self.owner.kinematics()
+        series = self.owner.engine.kinematics()
         if series is None or not self.ctx.has_sequence or self.ctx.frame_count == 0:
             self.canvas.set_frame(None, None, None, None)
             self.info.setText("No tracking result.")

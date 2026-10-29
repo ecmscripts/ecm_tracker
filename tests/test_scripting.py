@@ -532,12 +532,28 @@ def test_editor_save_open_run_and_error_marking():
         w.close()
 
 
-def test_plugin_launch_is_recorded_as_gui_command():
+def test_plugin_launch_is_recorded_only_without_an_engine():
+    from PySide6.QtWidgets import QWidget
+
+    from app.plugins import TrackerPlugin
+    from app.plugins.manager import PluginRecord
+
+    class WindowOnly(TrackerPlugin):  # an API-1 style plugin: no scripting engine
+        NAME = "Window only"
+
+        def launch(self):
+            return QWidget()
+
     w = _window()
     w._load_paths(discover(_sequence_dir(6)), None)
+    w.plugin_manager._records["window_only"] = PluginRecord("window_only", "Window only", cls=WindowOnly)
     recorder = w.session.start_recording(Recorder())
+    # Opening a scriptable plugin is a view action: its engine commands are what gets recorded.
     w.plugin_manager.launch("affine_zones")
-    assert recorder.entries[-1] == "app.launch_plugin('affine_zones')"
+    assert recorder.entries == []
+    # Without an engine, the macro can only replay opening the window, in the GUI.
+    w.plugin_manager.launch("window_only")
+    assert recorder.entries == ["app.launch_plugin('window_only')"]
     script = recorder.script()
     assert "app = get_app()" in script and "from ecm_tracker import get_app, get_session" in script
     w.session.stop_recording()

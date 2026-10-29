@@ -1,17 +1,14 @@
-"""Zone drawing, per-zone homogeneous-motion (principal-stretch) analysis, RANSAC cleaning.
+"""Affine Zone Tool window: zone drawing, the zone table, RANSAC cleaning dialog and stretch plot.
 
-For each polygon zone the tracked points inside it are fit (least squares, reference → current
-frame) with an affine map ``x' = F x + b``. The linear part ``F`` is the homogenized
-**deformation gradient** of the zone; its left Cauchy–Green tensor ``B = F Fᵀ`` yields the two
-**principal stretches** ``λ1 ≥ λ2`` (square roots of the eigenvalues) and their normalized
-eigenvectors (principal directions in the current/deformed configuration). The translation ``b`` is
-irrelevant for motion analysis and is discarded. A separate RANSAC tool cleans a zone's points; a
-plot window shows the stretches over frames.
+A view over :class:`~.engine.AffineZonesEngine` (``session.plugin("affine_zones")``): every action
+(add / clear zones, recolor, RANSAC, export) is an engine command, so it is scriptable and
+recorded in macros; the window only draws, collects mouse input and holds view choices (the
+"include alignment" checkbox, remembered as a preference and passed explicitly to the engine).
+The Qt-free math (``Zone``, ``fit_zone_deformation``, ``fit_zone_affine`` …) lives in
+:mod:`.engine` and is re-exported here.
 """
-import csv
 import os
 
-import cv2
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QPen, QPolygonF
@@ -36,116 +33,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.analysis import ROI
-from app.plugins.analysis import fit_affine, principal_stretches, ransac_affine
-from app.plugins.analysis import atomic_open, compose_alignment_affines
 from app.plugins import CanvasInteraction
+from app.plugins.analysis import principal_stretches  # noqa: F401 -- re-exported for the gauge/tests
 
-MIN_ZONE_POINTS = 3  # an affine fit needs at least 3 correspondences
+from .engine import (  # noqa: F401 -- re-exported: the Qt-free helpers used to live here
+    MIN_ZONE_POINTS,
+    PALETTE,
+    Zone,
+    _ransac_affine,
+    default_zone_color,
+    fit_zone_affine,
+    fit_zone_deformation,
+    points_in_polygon,
+)
 
-# Distinct, non-red palette — red is reserved for RANSAC-preview outliers.
-PALETTE = [
-    QColor("#2563eb"),  # blue
-    QColor("#16a34a"),  # green
-    QColor("#f59e0b"),  # amber
-    QColor("#9333ea"),  # purple
-    QColor("#0891b2"),  # teal
-    QColor("#db2777"),  # magenta
-    QColor("#65a30d"),  # olive
-    QColor("#92400e"),  # brown
-    QColor("#0ea5e9"),  # sky
-    QColor("#7c3aed"),  # violet
-]
 OUTLIER_COLOR = QColor(255, 60, 60)
 
 
-def default_zone_color(index):
-    """A distinct, non-red color for the zone at ``index`` (cycles through ``PALETTE``)."""
-    return QColor(PALETTE[index % len(PALETTE)])
-
-
-class Zone:
-    """A drawn polygon zone plus its display color."""
-
-    def __init__(self, polygon, color):
-        self.polygon = list(polygon)  # list of (x, y) in image coords
-        self.color = QColor(color)
-
-
-def points_in_polygon(polygon, pts):
-    """Boolean mask of which (x, y) rows of ``pts`` fall inside ``polygon``. Delegates to
-    ``ROI.contains_many`` so the point-in-polygon test lives in one place (``app.core.roi``)."""
-    return ROI(list(polygon)).contains_many(pts)
-
-
-def fit_zone_deformation(polygon, ref_pts, cur_pts, valid=None):
-    """Least-squares affine fit for the points inside ``polygon``.
-
-    Returns ``(local_idx, F, b)`` where ``local_idx`` indexes into the active-point arrays, ``F``
-    is the 2×2 deformation gradient (linear part of ``x' = F x + b``) and ``b`` is the translation
-    (discarded by callers). Returns ``None`` if the zone holds too few points.
-
-    ``valid`` (optional) is a bool mask over the active points; points that are False — e.g. a
-    track LK lost at this frame, whose last position was carried forward — are excluded so dead
-    tracks don't bias the deformation gradient.
-    """
-    inside = points_in_polygon(polygon, ref_pts)
-    if valid is not None:
-        inside &= np.asarray(valid, dtype=bool)
-    fit = fit_affine(ref_pts, cur_pts, inside)
-    if fit is not None and (np.linalg.det(fit[1]) <= 0 or np.linalg.cond(fit[1]) > 1e8):
-        return None
-    return fit
-
-
-def _ransac_affine(src, dst, sample_size, reproj, max_iters, confidence):
-    """Custom RANSAC affine fit of ``src`` → ``dst`` using ``sample_size`` points per hypothesis.
-
-    Generalizes OpenCV's minimal-sample (3-point) RANSAC: each hypothesis is a least-squares affine
-    fit over ``sample_size`` randomly drawn correspondences (exact when ``sample_size == 3``, an
-    averaging fit when larger — less sensitive to noise on any single inlier, at the cost of needing
-    more iterations to draw an all-inlier sample). Inliers are points whose reprojection error is
-    ``<= reproj`` px; the best consensus set wins and the model is refit on it. The iteration count
-    adapts to the running best inlier ratio (capped at ``max_iters``) so ``confidence`` keeps
-    OpenCV's meaning. Deterministic (fixed seed) so the live preview is stable across re-runs.
-
-    Returns ``(M, inliers)``: ``M`` is the 2×3 affine (``None`` if no 3+-point consensus is found),
-    ``inliers`` a bool array aligned to the input rows. If there are too few points to separate
-    signal from noise (``n <= sample_size``), every point is an inlier (nothing to clean).
-    """
-    return ransac_affine(
-        src,
-        dst,
-        sample_size=sample_size,
-        reproj=reproj,
-        max_iters=max_iters,
-        confidence=confidence,
-    )
-
-
-def fit_zone_affine(polygon, ref_pts, cur_pts, reproj=3.0, sample_size=3, max_iters=2000,
-                    confidence=0.99, valid=None):
-    """RANSAC affine fit for the points inside ``polygon`` (used by the cleaning dialog).
-
-    Uses a custom RANSAC (:func:`_ransac_affine`) with ``sample_size`` points per hypothesis fit
-    (3 = minimal exact sample, more = least-squares averaging). Returns ``(local_idx, M, inliers)``
-    where ``M`` is the 2×3 affine (or None) and ``inliers`` is a bool array aligned to ``local_idx``.
-    Returns ``None`` if the zone holds too few points. ``valid`` (optional) excludes lost tracks
-    before RANSAC, as in :func:`fit_zone_deformation`.
-    """
-    inside = points_in_polygon(polygon, ref_pts)
-    if valid is not None:
-        inside = inside & np.asarray(valid, dtype=bool)
-    local_idx = np.where(inside)[0]
-    if local_idx.size < MIN_ZONE_POINTS:
-        return None
-    src = ref_pts[local_idx].astype(np.float64)
-    dst = cur_pts[local_idx].astype(np.float64)
-    M, inliers = _ransac_affine(
-        src, dst, sample_size=sample_size, reproj=reproj,
-        max_iters=max_iters, confidence=confidence,
-    )
-    return local_idx, M, inliers
+def _snap(value: float) -> float:
+    """Round a mouse coordinate to 0.01 px *before* it is applied, so a recorded macro holds
+    exactly the value the window used."""
+    return round(float(value), 2)
 
 
 class ZoneDrawTool(CanvasInteraction):
@@ -178,13 +86,13 @@ COL_ZONE, COL_COLOR, COL_PTS, COL_L1, COL_L2, COL_V1, COL_V2 = range(7)
 
 
 class AffineZonesWindow(QWidget):
-    def __init__(self, ctx):
+    def __init__(self, ctx, engine):
         super().__init__(ctx.window)
         self.ctx = ctx
+        self.engine = engine
         self.setWindowFlags(Qt.WindowType.Window)
         self.setWindowTitle("Affine Zone Tool")
         self.setMinimumWidth(640)
-        self.zones = []  # list of Zone
         self._tool = None
         self._ransac_dialog = None
         self._ransac_preview = None  # (zone_idx, local_idx, inliers) while previewing
@@ -243,13 +151,26 @@ class AffineZonesWindow(QWidget):
         layout.addWidget(self.hint)
         layout.addWidget(self.table)
 
-        self._reference_owner = ctx.reference_index
-        ctx.subscribe(ctx.signals.sequence_changed, self._on_sequence_changed)
-        ctx.subscribe(ctx.signals.range_changed, self._on_range_changed)
-        ctx.signals.frame_changed.connect(self._on_frame_changed)
-        ctx.signals.result_changed.connect(self._refresh)
-        ctx.signals.mask_changed.connect(self._refresh)
+        signals = ctx.signals
+        self._unsubscribe = [
+            ctx.subscribe(engine, self._on_engine_changed),
+            ctx.subscribe(signals.frame_changed, self._on_frame_changed),
+            # A new sequence emits only sequence_changed (and the engine reports nothing when it
+            # had no zones to clear): the buttons and hint still need the new state.
+            ctx.subscribe(signals.sequence_changed, self._refresh),
+            ctx.subscribe(signals.range_changed, self._refresh),
+            ctx.subscribe(signals.result_changed, self._refresh),
+            ctx.subscribe(signals.mask_changed, self._refresh),
+        ]
         self._refresh()  # also refreshes button-enable state (see _refresh's tail)
+
+    @property
+    def zones(self):
+        """The engine's zones (read-only)."""
+        return self.engine.zones
+
+    def include_alignment_enabled(self) -> bool:
+        return self.include_alignment.isChecked()
 
     # ---- lifecycle ------------------------------------------------------
     def showEvent(self, event):
@@ -278,28 +199,21 @@ class AffineZonesWindow(QWidget):
         super().closeEvent(event)
 
     def dispose(self):
-        """Final signal teardown for plugin reload; ordinary closes keep the cached view current."""
-        for signal, slot in (
-            (self.ctx.signals.frame_changed, self._on_frame_changed),
-            (self.ctx.signals.result_changed, self._refresh),
-            (self.ctx.signals.mask_changed, self._refresh),
-        ):
-            try:
-                signal.disconnect(slot)
-            except (TypeError, RuntimeError):
-                pass
+        """Final teardown for plugin unload; ordinary closes keep the cached view current."""
+        for unsubscribe in self._unsubscribe:
+            unsubscribe()
+        self._unsubscribe = []
 
-    def _on_sequence_changed(self):
-        self.ctx.end_canvas_interaction()
-        self._tool = None
-        self._reference_owner = self.ctx.reference_index
-        self._clear_zones()
-
-    def _on_range_changed(self):
-        if self._reference_owner != self.ctx.reference_index:
-            self._on_sequence_changed()
-        else:
-            self._refresh()
+    def _on_engine_changed(self, kinds):
+        if self.engine.ZONES not in kinds:
+            return
+        self._ransac_preview = None  # its zone index may be gone or renumbered
+        self._refresh()
+        if self._ransac_dialog is not None:
+            if self.engine.zones:
+                self._ransac_dialog.preview()
+            else:
+                self._ransac_dialog.close()
 
     # ---- drawing zones --------------------------------------------------
     def _start_zone(self):
@@ -327,17 +241,22 @@ class AffineZonesWindow(QWidget):
     def _finish_zone(self, *, continue_drawing=False):
         if continue_drawing and self._tool is None:
             return
-        if self._tool is not None and len(self._tool.vertices) < MIN_ZONE_POINTS and (
-            continue_drawing or self._tool.vertices
+        tool = self._tool
+        if tool is not None and len(tool.vertices) < MIN_ZONE_POINTS and (
+            continue_drawing or tool.vertices
         ):
             # Too few vertices for a polygon: keep drawing rather than silently discarding them.
             # (The button with *no* vertices simply leaves drawing mode.)
             self.ctx.status("Add at least 3 vertices to finish the zone.")
             return
-        if self._tool is not None and len(self._tool.vertices) >= MIN_ZONE_POINTS:
-            self.zones.append(Zone(self._tool.vertices, default_zone_color(len(self.zones))))
+        if tool is not None and len(tool.vertices) >= MIN_ZONE_POINTS:
+            try:
+                self.engine.add_zone([(_snap(x), _snap(y)) for x, y in tool.vertices])
+            except (ValueError, IndexError) as exc:  # SessionError is a ValueError
+                self.ctx.status(str(exc))
+                return
         if continue_drawing:
-            self._tool.vertices.clear()
+            tool.vertices.clear()
         else:
             self.ctx.end_canvas_interaction()
             self._tool = None
@@ -348,34 +267,21 @@ class AffineZonesWindow(QWidget):
             )
 
     def _add_all_points_zone(self):
-        """Create one zone — the convex hull of all active reference-frame points — enclosing
-        every tracked point, then refresh like any other zone add."""
-        coords = self.ctx.coords(active_only=True)
-        if coords is None or coords.shape[1] < MIN_ZONE_POINTS:
-            self.ctx.status("Need at least 3 tracked points to make an all-points zone.")
-            return
-        ref_pts = coords[0].astype(np.float32)
-        hull = cv2.convexHull(ref_pts).reshape(-1, 2)
-        if len(hull) < MIN_ZONE_POINTS:  # collinear points -> degenerate hull
-            self.ctx.status("Tracked points are collinear — can't form an all-points zone.")
-            return
-        polygon = [(float(x), float(y)) for x, y in hull]
-        self.zones.append(Zone(polygon, default_zone_color(len(self.zones))))
-        self._refresh()
+        """Add one zone — the convex hull of all active reference-frame points."""
+        try:
+            self.engine.add_all_points_zone()
+        except ValueError as exc:  # SessionError: too few / collinear points
+            self.ctx.status(str(exc))
 
     def _clear_zones(self):
-        self.zones.clear()
-        self._ransac_preview = None
-        if self._ransac_dialog is not None:
-            self._ransac_dialog.close()
-        self._refresh()  # also replots / refreshes the gauge
+        self.engine.clear_zones()
 
     def _update_buttons(self):
         drawing = self._tool is not None
         self.new_btn.setEnabled(not drawing and self.ctx.has_sequence)
         self.finish_btn.setEnabled(drawing)
         self.all_points_btn.setEnabled(not drawing and self.ctx.has_result)
-        has = bool(self.zones)
+        has = bool(self.engine.zones)
         self.clear_btn.setEnabled(has)
         self.export_btn.setEnabled(has and self.ctx.has_result)
         self.plot_btn.setEnabled(has and self.ctx.has_result)
@@ -392,59 +298,18 @@ class AffineZonesWindow(QWidget):
         self._refresh()
 
     def correction_at(self, cut):
-        if not self.include_alignment.isChecked():
-            return np.eye(2)
-        return self.ctx.alignment_affine(self.ctx.cut_to_global(cut))
-
-    def fit_zone(self, zone, ref_pts, cur_pts, cut, valid=None):
-        """Shared reported (indices, F) for tables, plots, export and gauge.
-
-        Membership/validity are determined before restoring deformation. Translation is
-        deliberately omitted; RANSAC continues to use the uncorrected pixel-space fit.
-        """
-        fit = fit_zone_deformation(zone.polygon, ref_pts, cur_pts, valid=valid)
-        if fit is None:
-            return None
-        indices, F, _b = fit
-        if self.include_alignment.isChecked():
-            F = compose_alignment_affines(F, self.correction_at(cut), self.correction_at(0))
-        if not np.isfinite(F).all() or np.linalg.det(F) <= 0 or np.linalg.cond(F) > 1e8:
-            return None
-        return indices, F
+        return self.engine.correction_at(cut, self.include_alignment_enabled())
 
     def analysis_label(self):
-        return ("Alignment scale/shear included; axes in restored, rotation-aligned coordinates."
-                if self.include_alignment.isChecked() else "Residual deformation in aligned image coordinates.")
-
-    def _valid_at(self, cut):
-        """Per-active-point bool mask: True where the track is valid at frame ``cut`` (LK didn't
-        lose it). ``None`` if no result, which the fit functions treat as 'all points valid'."""
-        status = self.ctx.track_status(active_only=True)
-        if status is None or cut is None:
-            return None
-        return status[cut] == 1
+        return self.engine.analysis_label(self.include_alignment_enabled())
 
     def _get_fits(self):
         """Per-zone fits for the current frame, cached so a refresh and the paint it triggers
         (plus incidental repaints from zoom/pan) don't each redo the least-squares fits. The
         cache is invalidated in _refresh, which every state-change signal funnels through."""
         if self._fits_cache is None:
-            self._fits_cache = self._compute_fits()
+            self._fits_cache = self.engine.fits(include_alignment=self.include_alignment_enabled())
         return self._fits_cache
-
-    def _compute_fits(self):
-        """Return a list aligned to self.zones of (local_idx, F) or None per zone."""
-        ctx = self.ctx
-        cut = ctx.current_cut
-        coords = ctx.coords(active_only=True)
-        if cut is None or coords is None or coords.shape[1] == 0:
-            return [None] * len(self.zones)
-        ref_pts, cur_pts = coords[0], coords[cut]
-        valid = self._valid_at(cut)
-        out = []
-        for zone in self.zones:
-            out.append(self.fit_zone(zone, ref_pts, cur_pts, cut, valid=valid))
-        return out
 
     def _on_frame_changed(self, _global_index=None):
         # Only the current-frame fits/table/overlay depend on the frame; the plot (all frames) and
@@ -455,12 +320,16 @@ class AffineZonesWindow(QWidget):
         self._fits_cache = None  # state changed: recompute fits once, then reuse in _paint
         if self._ransac_dialog is not None and not self.ctx.has_result:
             self._ransac_dialog.close()  # bound to the discarded result (its finished() clears us)
+        zones = self.engine.zones
         fits = self._get_fits()
-        self.table.setRowCount(len(self.zones))
-        for z, fit in enumerate(fits):
+        self.table.setRowCount(len(zones))
+        for z, (zone, fit) in enumerate(zip(zones, fits)):
             self._set_cell(z, COL_ZONE, str(z + 1))
-            if self.table.cellWidget(z, COL_COLOR) is None:
+            button = self.table.cellWidget(z, COL_COLOR)
+            if button is None:
                 self._install_color_button(z)  # only build it once per row, not every refresh
+            else:
+                self._style_color_button(button, zone.color)  # rows shift when a zone is removed
             if fit is None:
                 for col in (COL_PTS, COL_L1, COL_L2, COL_V1, COL_V2):
                     self._set_cell(z, col, "—")
@@ -478,7 +347,7 @@ class AffineZonesWindow(QWidget):
             self.hint.setText("On the reference frame F = I (λ1 = λ2 = 1); move the slider.")
         else:
             self.hint.setText(
-                f"{len(self.zones)} zone(s). Stretches map reference → current frame. {self.analysis_label()}"
+                f"{len(zones)} zone(s). Stretches map reference → current frame. {self.analysis_label()}"
             )
         self._update_buttons()
         if data_changed:
@@ -493,30 +362,28 @@ class AffineZonesWindow(QWidget):
     def _install_color_button(self, row):
         btn = QPushButton()
         btn.setFixedHeight(20)
-        self._style_color_button(btn, self.zones[row].color)
+        self._style_color_button(btn, self.engine.zones[row].color)
         btn.clicked.connect(lambda _=False, r=row: self._pick_color(r))
         self.table.setCellWidget(row, COL_COLOR, btn)
 
     @staticmethod
     def _style_color_button(btn, color):
         btn.setStyleSheet(
-            f"background-color: {color.name()}; border: 1px solid #888; border-radius: 3px;"
+            f"background-color: {QColor(color).name()}; border: 1px solid #888; border-radius: 3px;"
         )
 
     def _pick_color(self, row):
-        if not (0 <= row < len(self.zones)):
+        zones = self.engine.zones
+        if not (0 <= row < len(zones)):
             return
-        color = QColorDialog.getColor(self.zones[row].color, self, "Zone color")
+        color = QColorDialog.getColor(QColor(zones[row].color), self, "Zone color")
         if color.isValid():
-            self.zones[row].color = color
-            self._style_color_button(self.table.cellWidget(row, COL_COLOR), color)
-            self.ctx.request_redraw()
-            self._refresh_plot()
+            self.engine.set_zone_color(row, color.name())  # -> engine event -> _refresh
 
     # ---- RANSAC ---------------------------------------------------------
     def selected_zone_index(self):
         row = self.table.currentRow()
-        return row if 0 <= row < len(self.zones) else None
+        return row if 0 <= row < len(self.engine.zones) else None
 
     def _open_ransac(self):
         if self.selected_zone_index() is None:
@@ -539,7 +406,7 @@ class AffineZonesWindow(QWidget):
 
     # ---- plotting -------------------------------------------------------
     def _open_plot(self):
-        if not (self.zones and self.ctx.has_result):
+        if not (self.engine.zones and self.ctx.has_result):
             return
         if self._plot_window is None:
             try:
@@ -565,7 +432,7 @@ class AffineZonesWindow(QWidget):
 
     # ---- direction gauge ------------------------------------------------
     def _open_gauge(self):
-        if not (self.zones and self.ctx.has_result):
+        if not (self.engine.zones and self.ctx.has_result):
             return
         if self._gauge_window is None:
             from .gauge import ZoneDirectionGaugeWindow
@@ -579,7 +446,8 @@ class AffineZonesWindow(QWidget):
 
     # ---- export ---------------------------------------------------------
     def _export(self):
-        corrected = self.ctx.has_sequence and self.include_alignment.isChecked() and any(
+        include = self.include_alignment_enabled()
+        corrected = self.ctx.has_sequence and include and any(
             not np.array_equal(self.correction_at(cut), np.eye(2)) for cut in range(self.ctx.frame_count))
         filename = "zone_stretches_with_alignment.csv" if corrected else "zone_stretches.csv"
         default_path = os.path.join(self.ctx.source_dir, filename) if self.ctx.source_dir else filename
@@ -590,34 +458,10 @@ class AffineZonesWindow(QWidget):
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
-        coords = self.ctx.coords(active_only=True)
-        if coords is None:
-            return
-        ref_pts = coords[0]
-        ref_global = self.ctx.reference_index
-        status = self.ctx.track_status(active_only=True)
         try:
-            with atomic_open(path, newline="") as f:
-                w = csv.writer(f)
-                w.writerow(["zone", "frame_global", "n_points",
-                            "lambda1", "lambda2", "v1x", "v1y", "v2x", "v2y"])
-                for cut in range(self.ctx.frame_count):
-                    cur_pts = coords[cut]
-                    valid = None if status is None else (status[cut] == 1)
-                    for z, zone in enumerate(self.zones):
-                        fit = self.fit_zone(zone, ref_pts, cur_pts, cut, valid=valid)
-                        if fit is None:
-                            continue
-                        local_idx, F = fit
-                        lam1, lam2, v1, v2 = principal_stretches(F)
-                        w.writerow([z + 1, ref_global + cut, local_idx.size,
-                                    f"{lam1:.6f}", f"{lam2:.6f}",
-                                    f"{v1[0]:.6f}", f"{v1[1]:.6f}",
-                                    f"{v2[0]:.6f}", f"{v2[1]:.6f}"])
-        except Exception as exc:
+            self.engine.export_csv(path, include_alignment=include)
+        except (OSError, ValueError) as exc:  # SessionError is a ValueError
             QMessageBox.critical(self, "Export failed", str(exc))
-            return
-        self.ctx.status(f"Exported zone stretches to {path}")
 
     # ---- overlay --------------------------------------------------------
     def _paint(self, painter, ctx):
@@ -625,8 +469,8 @@ class AffineZonesWindow(QWidget):
         coords = ctx.coords(active_only=True)
         cut = ctx.current_cut
         cur_pts = coords[cut] if (coords is not None and cut is not None) else None
-        for z, (zone, fit) in enumerate(zip(self.zones, fits)):
-            color = zone.color
+        for z, (zone, fit) in enumerate(zip(self.engine.zones, fits)):
+            color = QColor(zone.color)
             screen = QPolygonF([ctx.image_to_screen(x, y) for x, y in zone.polygon])
             painter.setPen(QPen(color, 2))
             fill = QColor(color)
@@ -665,6 +509,7 @@ class RansacDialog(QDialog):
         super().__init__(owner)
         self.owner = owner
         self.ctx = owner.ctx
+        self.engine = owner.engine
         self.setWindowTitle("RANSAC zone cleaning")
         self.setWindowFlags(Qt.WindowType.Window)
 
@@ -719,19 +564,20 @@ class RansacDialog(QDialog):
         # for Esc, which would leave the preview and signal connections alive while hidden.
         self.finished.connect(self._on_finished)
 
+    def params(self) -> dict:
+        """The RANSAC parameters as the engine's keyword arguments."""
+        return dict(sample_size=self.sample_size.value(), reproj=self.reproj.value(),
+                    max_iters=self.max_iters.value(), confidence=self.confidence.value())
+
     def _fit(self):
+        """``(zone index, (local_idx, inliers) or None)`` at the current frame."""
         z = self.owner.selected_zone_index()
-        coords = self.ctx.coords(active_only=True)
-        cut = self.ctx.current_cut
-        if z is None or coords is None or cut is None or coords.shape[1] == 0:
-            return None, None
-        fit = fit_zone_affine(
-            self.owner.zones[z].polygon, coords[0], coords[cut],
-            reproj=self.reproj.value(), sample_size=self.sample_size.value(),
-            max_iters=self.max_iters.value(),
-            confidence=self.confidence.value(), valid=self.owner._valid_at(cut),
-        )
-        return z, fit
+        if z is None or self.ctx.current_cut is None:
+            return z, None
+        try:
+            return z, self.engine.ransac_preview(z, frame=self.ctx.current_index, **self.params())
+        except (ValueError, IndexError):
+            return z, None
 
     def _on_frame_spin(self, value):
         self.ctx.set_current_frame(value)  # → frame_changed → _on_frame_changed → preview
@@ -754,12 +600,12 @@ class RansacDialog(QDialog):
 
     def preview(self):
         z, fit = self._fit()
-        if fit is None or fit[1] is None:
+        if fit is None:
             self.count_label.setText("Selected zone has no valid fit at this frame.")
             self.apply_btn.setEnabled(False)
             self.owner.set_ransac_preview(None)
             return
-        local_idx, _M, inliers = fit
+        local_idx, inliers = fit
         n_out = int((~inliers).sum())
         self.count_label.setText(
             f"Zone {z + 1}: {int(inliers.sum())} inliers / {n_out} outliers (red)."
@@ -769,16 +615,14 @@ class RansacDialog(QDialog):
 
     def _apply(self):
         z, fit = self._fit()
-        if fit is None or fit[1] is None:
+        if fit is None:
             return
-        local_idx, _M, inliers = fit
-        keep = np.ones(self.ctx.n_active, dtype=bool)
-        keep[local_idx[~inliers]] = False
-        dropped = int((~inliers).sum())
-        if dropped == 0:
+        try:
+            # Every parameter explicitly, so the recorded macro judges exactly this frame.
+            self.engine.apply_ransac(z, frame=self.ctx.current_index, **self.params())
+        except (ValueError, IndexError) as exc:  # SessionError is a ValueError
+            QMessageBox.warning(self, "RANSAC", str(exc))
             return
-        self.ctx.apply_keep_mask(keep)
-        self.ctx.status(f"Zone {z + 1}: dropped {dropped} outlier(s). Undo in the Cleanup dialog.")
         self.preview()
 
     def _on_finished(self, _result=None):
@@ -839,27 +683,16 @@ class StretchPlotWindow(QWidget):
 
     def replot(self):
         self.ax.clear()
-        coords = self.ctx.coords(active_only=True)
-        if coords is not None and coords.shape[1] > 0:
-            ref_pts = coords[0]
-            status = self.ctx.track_status(active_only=True)
-            frames = np.array([self.ctx.cut_to_global(t) for t in range(self.ctx.frame_count)])
-            for z, zone in enumerate(self.owner.zones):
-                lam1 = np.full(self.ctx.frame_count, np.nan)
-                lam2 = np.full(self.ctx.frame_count, np.nan)
-                for t in range(self.ctx.frame_count):
-                    valid = None if status is None else (status[t] == 1)
-                    fit = self.owner.fit_zone(zone, ref_pts, coords[t], t, valid=valid)
-                    if fit is None:
-                        continue
-                    lam1[t], lam2[t], _v1, _v2 = principal_stretches(fit[1])
-                rgb = zone.color.getRgbF()[:3]
-                self.ax.plot(frames, lam1, "-", color=rgb, label=f"Zone {z + 1} λ1")
-                self.ax.plot(frames, lam2, "--", color=rgb, label=f"Zone {z + 1} λ2")
+        include = self.owner.include_alignment_enabled()
+        series = self.owner.engine.series(include_alignment=include)
+        if series is not None:
+            for z, zone in enumerate(self.owner.engine.zones):
+                self.ax.plot(series.frame_indices, series.lambda_1[z], "-", color=zone.color, label=f"Zone {z + 1} λ1")
+                self.ax.plot(series.frame_indices, series.lambda_2[z], "--", color=zone.color, label=f"Zone {z + 1} λ2")
         self.ax.set_xlabel("frame (global index)")
         self.ax.set_ylabel("principal stretch λ")
-        self.ax.set_title("Including alignment scale/shear" if self.owner.include_alignment.isChecked()
-                          else "Residual deformation", fontsize="small")
+        self.ax.set_title("Including alignment scale/shear" if include else "Residual deformation",
+                          fontsize="small")
         self.ax.grid(True, alpha=0.3)
         if self.ax.lines:  # a legend without artists only produces a matplotlib warning
             self.ax.legend(fontsize="small", ncol=2)

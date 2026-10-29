@@ -10,8 +10,8 @@ kept short so several zones don't crowd each other.
 
 Like the mts_uniaxial gauge it does **not** use ``ctx.add_overlay`` (that overlay tracks the global
 current frame); it renders the frame itself into a small widget with a plain fit-to-widget scale and
-paints the axes on top. It computes each zone's deformation gradient live (reusing
-``zones.fit_zone_deformation`` / ``zones.principal_stretches``) for the local slider frame.
+paints the axes on top. It computes each zone's deformation gradient live through the plugin's
+engine (``engine.fit_zone`` with the window's "include alignment" choice) for the local slider frame.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
-from .zones import principal_stretches
+from app.plugins.analysis import principal_stretches
 
 # Fraction of the displayed frame's short side used as the (half) arrow length. Kept short so the
 # per-zone arrows don't overlap when several zones are close together.
@@ -111,6 +111,7 @@ class ZoneDirectionGaugeWindow(QWidget):
         super().__init__(owner)
         self.owner = owner
         self.ctx = owner.ctx
+        self.engine = owner.engine
         self.setWindowFlags(Qt.WindowType.Window)
         self.setWindowTitle("Direction gauge — per-zone principal strain axes")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)  # owner drops its reference on close
@@ -172,8 +173,10 @@ class ZoneDirectionGaugeWindow(QWidget):
         status = self.ctx.track_status(active_only=True)
         valid = None if status is None else (status[cut] == 1)
         entries = []
-        for zone in self.owner.zones:
-            fit = self.owner.fit_zone(zone, ref_pts, cur_pts, cut, valid=valid)
+        include = self.owner.include_alignment_enabled()
+        zones = self.engine.zones
+        for zone in zones:
+            fit = self.engine.fit_zone(zone, ref_pts, cur_pts, cut, valid, include_alignment=include)
             if fit is None:
                 continue
             local_idx, F = fit
@@ -185,13 +188,13 @@ class ZoneDirectionGaugeWindow(QWidget):
             centroid = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
             # Reported axes belong to restored coordinates, but the background is aligned.
             # _draw_axis normalizes these mapped directions; lengths remain the reported λ.
-            inverse = np.linalg.inv(self.owner.correction_at(cut))
+            inverse = np.linalg.inv(self.engine.correction_at(cut, include))
             v1, v2 = inverse @ v1, inverse @ v2
             entries.append((centroid, v1, v2, lam1, lam2, zone.color))
         self.canvas.set_frame(qimg, entries)
         self.info.setText(
             f"frame {g} (cut {cut}/{self.ctx.frame_count - 1}) — "
-            f"{len(entries)}/{len(self.owner.zones)} zone(s) with a valid fit. {self.owner.analysis_label()}"
+            f"{len(entries)}/{len(zones)} zone(s) with a valid fit. {self.engine.analysis_label(include)}"
         )
 
     def closeEvent(self, event):

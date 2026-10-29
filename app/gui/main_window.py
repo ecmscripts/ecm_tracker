@@ -1,4 +1,6 @@
+import functools
 import os
+import sys
 from contextlib import contextmanager
 
 import cv2
@@ -24,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core import settings
+from app.core import settings, trackers
 from app.gui.icon_loader import ACCENT, load_icon
 from app.core.cleanup import build_mask, filters_from_thresholds, thresholds_from_dict
 from app.core.image_sequence import discover
@@ -146,6 +148,11 @@ class MainWindow(QMainWindow):
         self.session = Session(self.state)
         self.session.progress_handler = self._progress_dialog
         self.session.add_listener(self._on_session_changed, before=self._on_session_changing)
+        # Plugin engines (session.plugin("id")) report through the status bar / a warning box.
+        self.session.plugins.set_handlers(
+            status=lambda message, timeout: self.statusBar().showMessage(message, timeout),
+            warning=self._plugin_warning,
+        )
         self.canvas = CanvasView(self.state)
         self.signals = PluginSignals()  # state-change hub broadcast to plugins
         self._status_label = QLabel()
@@ -670,13 +677,27 @@ class MainWindow(QMainWindow):
             self._cleanup_preview()  # keep an open Cleanup dialog's counts current
 
     def set_scripts_running(self, running: bool) -> None:
-        """Lock the window's controls while console/editor code runs (it pumps events)."""
+        """Lock the window's controls — and the plugin windows — while console/editor code runs
+        (it pumps events, and a click must not change state under the script)."""
         if running:
             self._deactivate_point_tools()
         for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas):
             widget.setEnabled(not running)
         for shortcut in (self._roi_escape, *self._roi_shape_shortcuts):
             shortcut.setEnabled(not running)
+        self.plugin_manager.set_windows_enabled(not running)
+
+    def _plugin_warning(self, plugin_id: str, message: str) -> None:
+        """A plugin engine reports a problem that did not stop its command."""
+        record = next((r for r in self.plugin_manager.records() if r.plugin_id == plugin_id), None)
+        title = record.name if record is not None else plugin_id
+        if self.scripting.busy:  # never block a running script with a dialog: print to its output
+            print(f"Warning ({title}): {message}", file=sys.stderr)
+            return
+        box = QMessageBox(QMessageBox.Icon.Warning, title, message, QMessageBox.StandardButton.Ok, self)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.setModal(False)
+        box.show()
 
     def _open_image_pair(self) -> None:
         chooser = ImagePairDialog(self.state.source_dir or "", self)
@@ -1066,9 +1087,11 @@ class MainWindow(QMainWindow):
         dialog.deleteLater()
 
     def _open_tracker_dialog(self) -> None:
-        dialog = TrackerDialog(self.state.lk_params, self)
+        param_sets = {a.id: self.state.tracking_params_for(a.id) for a in trackers.available()}
+        dialog = TrackerDialog(self.state.tracking_method, param_sets, self)
         if dialog.exec():
-            self._apply_params(self.session.set_lk_params, dialog.values())
+            method, values = dialog.values()
+            self._apply_params(functools.partial(self.session.set_tracking_method, method), values)
         dialog.deleteLater()
 
     def _open_display_dialog(self) -> None:
@@ -1137,7 +1160,7 @@ class MainWindow(QMainWindow):
         # The session discards a result whose inputs changed during tracking, and its RESULT
         # change closes a Cleanup dialog / undo history bound to the previous result.
         try:
-            result = self.session.track(**self.state.lk_params)
+            result = self.session.track(method=self.state.tracking_method, **self.state.tracking_params)
         except StaleResultError:
             self.statusBar().showMessage("Tracking inputs changed; discarded the stale result.", 5000)
             return

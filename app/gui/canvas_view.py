@@ -404,8 +404,11 @@ class CanvasView(QWidget):
         box_pen = None
         if show_box:
             # Use the win_size tracking actually used (recorded on the result), not the live
-            # param, which the user may have edited after tracking without re-running.
-            half = (result.win_size or state.lk_params["win_size"]) / 2.0
+            # param, which the user may have edited after tracking without re-running. Legacy LK
+            # results without one fall back to the live LK window; other algorithms may have none.
+            fallback = state.lk_params["win_size"] if result.tracking_method == "lk" else 0
+            half = (result.win_size or fallback) / 2.0
+            show_box = half > 0
             box_color = QColor(0, 220, 0)
             box_color.setAlpha(alpha)
             box_pen = QPen(box_color, 1)

@@ -24,3 +24,19 @@ uses the corresponding later pressure value.
 The strain selector offers ε₁, ε₂, and their arithmetic mean. The optional zero-pressure setting
 subtracts pressure at the current reference frame. Export writes one row per tracked frame and
 always reflects the selected strain and zero-pressure setting shown by the current plot.
+
+## Scripting and macros
+
+The plugin's state lives in its engine (`engine.py`, Qt-free); the window is a view over it.
+`session.plugin("pressure_strain")` exposes the same actions to the Python console, scripts and
+headless runs, and the window's actions are recorded in macros as these commands:
+
+| Window | Command |
+|---|---|
+| Load CSV… | `load_pressure(path)` (returns the number of frames inside the log) |
+| Export CSV… (with the strain and zero-pressure choices) | `export_csv(path, strain_mode="epsilon_1", zero_pressure=False)` |
+
+`clear_pressure()` drops the data. Reads (not recorded): `plot_series(strain_mode, zero_pressure)`
+(exactly the plotted and exported rows), `strains()`, `pressure`, `aligned`, `summary()`.
+The strain selector and the zero-pressure checkbox are view choices remembered by the window;
+they reach the engine as explicit arguments, so a recorded export replays identically anywhere.

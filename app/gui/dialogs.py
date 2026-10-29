@@ -14,11 +14,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core import settings
+from app.core import settings, trackers
+from app.core.trackers import Param
 
 
-def _add_buttons(dialog, form, section_getter, section_name):
+def _add_buttons(dialog, form, section_getter=None, section_name=None, *, save=None):
     """Add OK / Cancel plus a 'Save as defaults' action that persists the dialog's values
+    (``section_getter()`` into settings section ``section_name``, or by calling ``save()``)
     with a brief non-blocking confirmation on the button itself."""
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dialog.accept)
@@ -27,7 +29,10 @@ def _add_buttons(dialog, form, section_getter, section_name):
 
     def _save():
         try:
-            settings.update_section(section_name, section_getter())
+            if save is not None:
+                save()
+            else:
+                settings.update_section(section_name, section_getter())
         except OSError as exc:
             QMessageBox.critical(dialog, "Save failed", str(exc))
             return
@@ -95,63 +100,110 @@ class CornerDetectionDialog(QDialog):
         )
 
 
-class TrackerDialog(QDialog):
-    """Edit pyramidal Lucas-Kanade parameters for cv2.calcOpticalFlowPyrLK."""
+def _param_widget(param: Param, value) -> QWidget:
+    """An editor for one tracking-algorithm parameter, showing ``value``."""
+    if param.choices:
+        widget = QComboBox()
+        for label, choice in param.choices:
+            widget.addItem(label, choice)
+        widget.setCurrentIndex(max(0, widget.findData(value)))
+    elif isinstance(param.default, bool):
+        widget = QCheckBox()
+        widget.setChecked(bool(value))
+    elif isinstance(param.default, int):
+        widget = QSpinBox()
+        widget.setRange(
+            int(param.low) if param.low is not None else -1_000_000_000,
+            int(param.high) if param.high is not None else 1_000_000_000,
+        )
+        if param.step is not None:
+            widget.setSingleStep(int(param.step))
+        widget.setValue(int(value))
+    else:
+        widget = QDoubleSpinBox()
+        if param.decimals is not None:
+            widget.setDecimals(param.decimals)
+        widget.setRange(
+            param.low if param.low is not None else -1e12,
+            param.high if param.high is not None else 1e12,
+        )
+        if param.step is not None:
+            widget.setSingleStep(param.step)
+        widget.setValue(float(value))
+    if param.help:
+        widget.setToolTip(param.help)
+    return widget
 
-    def __init__(self, params: dict, parent=None):
+
+def _param_value(param: Param, widget: QWidget):
+    if param.choices:
+        return widget.currentData()
+    if isinstance(param.default, bool):
+        return widget.isChecked()
+    return widget.value()
+
+
+class TrackerDialog(QDialog):
+    """Choose the tracking algorithm and edit its parameters.
+
+    Every registered algorithm (:mod:`app.core.trackers`) gets form rows generated from its
+    parameter schema; only the selected algorithm's rows are shown. OK applies the selected
+    algorithm with its values.
+    """
+
+    def __init__(self, method: str, param_sets: dict, parent=None):
+        """``param_sets`` maps each algorithm id to its current parameters."""
         super().__init__(parent)
         self.setWindowTitle("Tracker")
+        self._fields = {}  # algorithm id -> {param name: widget}
+        self._rows = {}  # algorithm id -> its form row widgets (shown only while selected)
 
-        self.win_size = QSpinBox()
-        self.win_size.setRange(3, 201)
-        self.win_size.setSingleStep(2)
-        self.win_size.setValue(int(params["win_size"]))
+        self.method = QComboBox()
+        self._form = form = QFormLayout(self)
+        form.addRow("Algorithm", self.method)
+        for algorithm in trackers.available():
+            rows, fields = [], {}
+            if algorithm.description:
+                description = QLabel(algorithm.description)
+                description.setWordWrap(True)
+                form.addRow(description)
+                rows.append(description)
+            values = param_sets.get(algorithm.id, {})
+            for param in algorithm.params:
+                fields[param.name] = _param_widget(param, values.get(param.name, param.default))
+                form.addRow(param.label or param.name, fields[param.name])
+                rows.append(fields[param.name])
+            self._fields[algorithm.id] = fields
+            self._rows[algorithm.id] = rows
+            self.method.addItem(algorithm.label or algorithm.id, algorithm.id)
+        self.method.setCurrentIndex(max(0, self.method.findData(method)))
+        self.method.currentIndexChanged.connect(self._show_selected)
+        self._show_selected()
 
-        self.max_level = QSpinBox()
-        self.max_level.setRange(0, 10)
-        self.max_level.setValue(int(params["max_level"]))
+        _add_buttons(self, form, save=self._save_defaults)
 
-        self.max_iter = QSpinBox()
-        self.max_iter.setRange(1, 1000)
-        self.max_iter.setValue(int(params["max_iter"]))
+    def _show_selected(self) -> None:
+        selected = self.method.currentData()
+        for method, rows in self._rows.items():
+            for widget in rows:
+                self._form.setRowVisible(widget, method == selected)
+        self.adjustSize()
 
-        self.epsilon = QDoubleSpinBox()
-        self.epsilon.setDecimals(4)
-        self.epsilon.setRange(0.0001, 10.0)
-        self.epsilon.setSingleStep(0.001)
-        self.epsilon.setValue(float(params["epsilon"]))
+    def field(self, name: str, method: str = None) -> QWidget:
+        """The editor of parameter ``name`` (of ``method``, default: the selected algorithm)."""
+        return self._fields[method or self.method.currentData()][name]
 
-        self.flags = QComboBox()
-        self.flags.addItem("Standard LK error", 0)
-        self.flags.addItem("Minimum eigenvalue", 8)
-        selected_flag = self.flags.findData(int(params["flags"]))
-        self.flags.setCurrentIndex(max(0, selected_flag))
+    def values(self):
+        """``(method, params)`` of the selected algorithm."""
+        method = self.method.currentData()
+        algorithm = trackers.get(method)
+        fields = self._fields[method]
+        return method, {param.name: _param_value(param, fields[param.name]) for param in algorithm.params}
 
-        self.min_eig = QDoubleSpinBox()
-        self.min_eig.setDecimals(6)
-        self.min_eig.setRange(0.0, 1.0)
-        self.min_eig.setSingleStep(0.0001)
-        self.min_eig.setValue(float(params["min_eig_threshold"]))
-
-        form = QFormLayout(self)
-        form.addRow("winSize (square)", self.win_size)
-        form.addRow("maxLevel", self.max_level)
-        form.addRow("criteria max iter", self.max_iter)
-        form.addRow("criteria epsilon", self.epsilon)
-        form.addRow("error measure", self.flags)
-        form.addRow("minEigThreshold", self.min_eig)
-
-        _add_buttons(self, form, self.values, "lk")
-
-    def values(self) -> dict:
-        return dict(
-            win_size=self.win_size.value(),
-            max_level=self.max_level.value(),
-            max_iter=self.max_iter.value(),
-            epsilon=self.epsilon.value(),
-            flags=int(self.flags.currentData()),
-            min_eig_threshold=self.min_eig.value(),
-        )
+    def _save_defaults(self) -> None:
+        method, params = self.values()
+        settings.update_section(trackers.get(method).settings_section, params)
+        settings.update_section("tracking", {"method": method})
 
 
 class DisplayDialog(QDialog):

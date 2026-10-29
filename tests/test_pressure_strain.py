@@ -265,7 +265,8 @@ def test_plugin_window_load_plot_and_sequence_invalidation():
     _write_pressure(pressure_path, _logger_rows(start_ms / 1000.0 - 1.0, [0, 1000, 2000, 3000, 4500],
                                                 [90.0, 100.0, 120.0, 160.0, 160.0]))
 
-    plugin_window = PressureStrainWindow(PluginContext(main, "pressure_strain_test"))
+    engine = main.session.plugin("pressure_strain")
+    plugin_window = PressureStrainWindow(PluginContext(main, "pressure_strain"), engine)
     plugin_window.show()
     assert plugin_window._picker_start_directory() == os.path.dirname(image_dir)
     assert plugin_window.load_pressure_file(pressure_path)
@@ -292,11 +293,149 @@ def test_plugin_window_load_plot_and_sequence_invalidation():
     new_dir = tempfile.mkdtemp(prefix="pressure_ui_new_images_")
     _name_frames_by_capture_time(make_sequence(new_dir, n_frames=3), 1_800_000_000_000, 1000)
     main._load_paths(discover(new_dir), new_dir)
-    assert plugin_window._aligned is None and plugin_window.path_edit.text() == ""
+    assert engine.aligned is None and plugin_window.path_edit.text() == ""
     assert plugin_window._plot_window is None
 
     plugin_window.dispose()
     plugin_window.close()
+    main.close()
+
+
+# ---------------------------------------------------------------------- scripting engine
+def _capture_named_sequence(start_ms, n_frames=6):
+    directory = tempfile.mkdtemp(prefix="pressure_engine_images_")
+    _name_frames_by_capture_time(make_sequence(directory, n_frames=n_frames, dx=2.0, dy=1.0), start_ms, 500)
+    return directory
+
+
+def _pressure_csv(start_ms):
+    path = os.path.join(tempfile.mkdtemp(prefix="pressure_engine_csv_"), "pressure.csv")
+    _write_pressure(path, _logger_rows(start_ms / 1000.0 - 1.0, [0, 1000, 2000, 3000, 4500],
+                                       [90.0, 100.0, 120.0, 160.0, 160.0]))
+    return path
+
+
+def test_engine_commands_headless():
+    from app.scripting import Session, SessionError
+
+    start_ms = 1_700_000_000_000
+    session = Session()
+    engine = session.plugin("pressure_strain")
+    assert session.plugin("pressure_strain") is engine  # one engine per session
+    pressure_path = _pressure_csv(start_ms)
+    try:
+        engine.load_pressure(pressure_path)
+        raise AssertionError("loading pressure without images must fail")
+    except SessionError:
+        pass
+
+    events = []
+    engine.add_listener(events.append)
+    session.open_directory(_capture_named_sequence(start_ms))
+    assert engine.load_pressure(pressure_path) == session.n_images
+    assert events == [frozenset({engine.PRESSURE})]
+    assert "CSV rows" in engine.summary()
+    series, reason = engine.plot_series_or_reason()
+    assert series is None and "tracking" in reason  # no tracking result yet
+    try:
+        engine.plot_series(strain_mode="nope")
+        raise AssertionError("an unknown strain mode must be rejected")
+    except ValueError:
+        pass
+
+    bad = os.path.join(os.path.dirname(pressure_path), "bad.csv")
+    _write_pressure(bad, [("x", 0, 0, 1, 1, 0)])
+    try:
+        engine.load_pressure(bad)
+        raise AssertionError("a malformed CSV must raise")
+    except ValueError:
+        pass
+    assert engine.pressure.source_path == os.path.abspath(pressure_path)  # previous data kept
+
+    session.set_roi_rectangle(60, 50, 240, 180)
+    session.detect_corners(maxCorners=60)
+    session.track()
+    out = os.path.join(tempfile.mkdtemp(prefix="pressure_engine_out_"), "ps.csv")
+    assert engine.export_csv(out, strain_mode="mean", zero_pressure=True) == out
+    with open(out, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == session.n_range_frames and rows[0]["strain_mode"] == "mean"
+
+    session.open_directory(_capture_named_sequence(start_ms + 60_000, n_frames=3))
+    assert engine.pressure is None and events[-1] == frozenset({engine.PRESSURE})
+
+
+def test_engine_imports_without_qt():
+    import subprocess
+    import sys
+
+    code = "\n".join([
+        "import sys",
+        "from ecm_tracker import Session",
+        "s = Session()",
+        "assert 'pressure_strain' in s.plugins.ids(), s.plugins.ids()",
+        "s.plugin('pressure_strain')",
+        "assert 'PySide6' not in sys.modules, 'the engine imported Qt'",
+    ])
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_gui_actions_record_a_macro_that_replays_headless():
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QFileDialog
+
+    from app.gui.main_window import MainWindow
+
+    _app()
+    start_ms = 1_700_000_000_000
+    directory = _capture_named_sequence(start_ms)
+    pressure_path = _pressure_csv(start_ms)
+    out = tempfile.mkdtemp(prefix="pressure_macro_")
+    main = MainWindow()
+    main.resize(900, 600)
+    main.show()
+    main.session.start_recording()
+    main._load_paths(discover(directory), directory)
+    main._begin_roi_definition("ngon")
+    tool = main.canvas._interaction
+    for corner in [(60, 50), (240, 50), (240, 180), (60, 180)]:
+        tool.on_press(QPointF(*corner), None)
+    tool.on_right_press(QPointF(60, 180), None)
+    main._detect_shi_tomasi()
+    main._run_tracking()
+
+    main.plugin_manager.launch("pressure_strain")
+    window = main.plugin_manager._records["pressure_strain"].window
+    assert window.engine is main.session.plugin("pressure_strain")
+    assert window.load_pressure_file(pressure_path)
+    window.strain_combo.setCurrentIndex(2)  # mean
+    window.zero_check.setChecked(True)
+    with patch.object(QFileDialog, "getSaveFileName", return_value=(os.path.join(out, "gui.csv"), "")):
+        window._export()
+    script = main.session.stop_recording().script()
+    assert "app.launch_plugin" not in script  # opening the window is a view action
+    assert "session.plugin('pressure_strain').load_pressure(" in script, script
+    assert "strain_mode='mean'" in script and "zero_pressure=True" in script, script
+
+    macro = os.path.join(out, "macro.py")
+    with open(macro, "w", encoding="utf-8") as handle:
+        handle.write(script.replace("gui.csv", "headless.csv"))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.run([sys.executable, "-m", "app.main", "--run", macro], cwd=root,
+                          capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, proc.stderr
+    with open(os.path.join(out, "gui.csv"), encoding="utf-8") as a:
+        with open(os.path.join(out, "headless.csv"), encoding="utf-8") as b:
+            assert a.read() == b.read()
+
+    # A script typed in the console drives the same engine and updates the open window.
+    main.session.plugin("pressure_strain").clear_pressure()
+    assert window.path_edit.text() == "" and not window.export_button.isEnabled()
     main.close()
 
 

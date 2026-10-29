@@ -116,7 +116,7 @@ def make_mts_experiment(root, n_frames=10, reverse_log=False):
 def _plugin_window(w):
     from plugins.mts_uniaxial.window import MtsUniaxialWindow
 
-    win = MtsUniaxialWindow(PluginContext(w, "mts_uniaxial"))
+    win = MtsUniaxialWindow(PluginContext(w, "mts_uniaxial"), w.session.plugin("mts_uniaxial"))
     win.show()  # showEvent connects the signal handlers
     return win
 
@@ -364,10 +364,10 @@ def test_sets_reference_and_last():
     exp = make_mts_experiment(d, n_frames=10)
     win._set_root_candidate(exp["root"])
     win._on_load()
-    assert win.pstate.done(Step.CROP)  # channel + crop defaulted on load
+    assert win.engine.state.done(Step.CROP)  # channel + crop defaulted on load
 
     win._on_detect_reference()
-    st = win.pstate
+    st = win.engine.state
     assert st.done(Step.REFERENCE)
     assert w.state.reference_index == st.ref_image_global
     assert w.state.last_index == st.last_image_global
@@ -379,8 +379,8 @@ def test_sets_reference_and_last():
     win.ref_lo.setValue(30)
     win.ref_hi.setValue(60)
     win._on_detect_reference()
-    assert win.pstate.ref_sensor_index is not None
-    assert 30 <= win.pstate.ref_sensor_index <= 60
+    assert win.engine.state.ref_sensor_index is not None
+    assert 30 <= win.engine.state.ref_sensor_index <= 60
     win.close()
 
 
@@ -402,12 +402,12 @@ def test_export_after_tracking():
     w._detect_shi_tomasi()
     w._run_tracking()
     assert w.state.result is not None
-    assert win.pstate.done(Step.TRACK)  # result_changed bumped progress
+    assert win.engine.state.done(Step.TRACK)  # result_changed bumped progress
 
     win._on_export()
-    assert win.pstate.completed_through == int(Step.EXPORT)
+    assert win.engine.state.completed_through == int(Step.EXPORT)
     pdir = project_io.project_dir(exp["root"])
-    pdir = os.path.dirname(project_io.export_paths(win.pstate)[0])
+    pdir = os.path.dirname(project_io.export_paths(win.engine.state)[0])
     for name in ("tracked_coords.npy", "point_indices.npy", "aligned_data.csv"):
         assert os.path.isfile(os.path.join(pdir, name)), name
 
@@ -437,7 +437,7 @@ def test_resume_restores_trackers():
     win._on_detect_reference()
     _track_in_app(w)
     assert w.state.result is not None
-    assert win.pstate.done(Step.TRACK)
+    assert win.engine.state.done(Step.TRACK)
     pdir = project_io.project_dir(exp["root"])
     assert os.path.isfile(os.path.join(pdir, "trackers.npz"))  # persisted on track
 
@@ -453,16 +453,16 @@ def test_resume_restores_trackers():
     # A fresh window + plugin adopts the saved project and restores the in-app tracking result.
     w2 = _main_window()
     win2 = _plugin_window(w2)
-    win2._adopt_state(loaded)
+    assert win2.engine.load_experiment(exp["root"], resume=True)  # True: resumed
     assert w2.state.result is not None
     assert w2.state.result.n_points == n_pts
     assert (w2.state.reference_index, w2.state.last_index) == (exp_ref, exp_last)
     assert np.allclose(w2.state.result.coords_fw, exp_coords)
-    assert win2.ctx.has_result and win2.pstate.done(Step.TRACK)
+    assert win2.ctx.has_result and win2.engine.state.done(Step.TRACK)
 
     # Export works immediately — no re-tracking needed — and the prior export wasn't wiped.
     win2._on_export()
-    assert win2.pstate.completed_through == int(Step.EXPORT)
+    assert win2.engine.state.completed_through == int(Step.EXPORT)
     assert os.path.isfile(os.path.join(pdir, "trackers.npz"))  # still present after export
     win2.close()
 
@@ -475,15 +475,15 @@ def test_channel_change_invalidates_reference():
     win._set_root_candidate(exp["root"])
     win._on_load()
     win._on_detect_reference()
-    assert win.pstate.done(Step.REFERENCE)
+    assert win.engine.state.done(Step.REFERENCE)
     pdir = project_io.project_dir(exp["root"])
     assert os.path.isfile(os.path.join(pdir, "reference.json"))
 
     # Changing the force channel must wipe the reference (downstream) but keep the crop.
     idx = win.force_box.findData("A")
     win.force_box.setCurrentIndex(idx)
-    assert win.pstate.ref_image_global is None
-    assert win.pstate.completed_through == int(Step.CROP)
+    assert win.engine.state.ref_image_global is None
+    assert win.engine.state.completed_through == int(Step.CROP)
     assert not os.path.isfile(os.path.join(pdir, "reference.json"))
     win.close()
 
@@ -733,7 +733,7 @@ def test_measures_export():
     _track_in_app(w)
     assert w.state.result is not None
 
-    series = win.kinematics()
+    series = win.engine.kinematics()
     assert series is not None and series.lambda_1[0] == 1.0
 
     win._on_export_measures()
@@ -792,10 +792,10 @@ def test_failed_resume_never_wipes_saved_tracking():
     assert asked.call_count == 2
     assert os.path.isfile(os.path.join(pdir, "trackers.npz"))
     assert os.path.isfile(os.path.join(pdir, "reference.json"))
-    assert not win2.pstate.done(Step.LOAD)
+    assert not win2.engine.state.done(Step.LOAD)
     with patch("plugins.mts_uniaxial.window.QMessageBox.question", side_effect=[yes, yes]):
         win2._on_load()  # explicit consent: now the fresh load may overwrite
-    assert win2.pstate.done(Step.LOAD)
+    assert win2.engine.state.done(Step.LOAD)
     assert not os.path.exists(os.path.join(pdir, "trackers.npz"))
     win2.close()
 
@@ -813,15 +813,15 @@ def test_resume_tears_down_previous_experiment_views():
     win._on_load()
     win._on_detect_reference()
     _track_in_app(w)
-    assert win.kinematics() is not None
+    assert win.engine.kinematics() is not None
     win._open_kinematics_plot()
     assert win._kin_plot is not None
     win._outlier_mask = np.zeros(3, dtype=bool)
     loaded_b = project_io.load_project(exp_b["root"])
     assert loaded_b is not None and not loaded_b.done(Step.TRACK)
-    win._adopt_state(loaded_b)
-    assert win._kin_plot is None and win._kin_cache is None and win._outlier_mask is None
-    assert win.kinematics() is None  # B has no result; nothing of A's survives
+    assert win.engine.load_experiment(exp_b["root"], resume=True)
+    assert win._kin_plot is None and win.engine._kin_cache is None and win._outlier_mask is None
+    assert win.engine.kinematics() is None  # B has no result; nothing of A's survives
     win.close()
 
 
@@ -835,9 +835,9 @@ def test_crop_sliders_commit_on_release():
     assert not win.crop_lo.hasTracking() and not win.crop_hi.hasTracking()
     win.crop_lo.sliderMoved.emit(7)  # dragging only updates the read-out ...
     assert win.crop_lo_label.text().startswith("7 (")
-    assert win.pstate.crop_start == 0
+    assert win.engine.state.crop_start == 0
     win.crop_lo.setValue(7)  # ... the release commits the crop
-    assert win.pstate.crop_start == 7
+    assert win.engine.state.crop_start == 7
     win.close()
 
 
@@ -853,14 +853,15 @@ def test_panels_gate_and_refresh():
     _track_in_app(w)
     assert win.sec_ransac.isEnabled() and win.sec_plot.isEnabled()
     assert win.measures_btn.isEnabled()
-    assert win.kinematics() is not None and win._kin_cache is not None
+    series = win.engine.kinematics()
+    assert series is not None and win.engine.kinematics() is series  # cached
 
     # A mask change (here a trivial keep) must invalidate the cache via the mask_changed wiring.
     keep = np.ones(win.ctx.n_active, dtype=bool)
     if keep.size > kinematics.MIN_FIT_POINTS:
         keep[0] = False
         win.ctx.apply_keep_mask(keep)
-        assert win._kin_cache is None
+        assert win.engine.kinematics() is not series  # recomputed for the new active set
 
     # Exercise the gauge (no matplotlib needed) and, if available, the plot windows.
     from plugins.mts_uniaxial.crop_plot import matplotlib_available
@@ -892,7 +893,7 @@ def test_mask_changes_persist_and_invalidate_export_while_plugin_is_closed():
     _track_in_app(w)
     win._on_export()
     pdir = project_io.project_dir(exp["root"])
-    export_path = project_io.export_paths(win.pstate)[0]
+    export_path = project_io.export_paths(win.engine.state)[0]
     assert os.path.isfile(export_path)
 
     # Closing hides the UI but the cached plugin instance must continue protecting its project.
@@ -902,14 +903,221 @@ def test_mask_changes_persist_and_invalidate_export_while_plugin_is_closed():
     win.ctx.apply_keep_mask(keep)
     saved = load_trackers(os.path.join(pdir, "trackers.npz"))
     assert np.array_equal(saved["active_mask"], w.state.active_mask)
-    assert win.pstate.export_generation is None  # Old generation remains recoverable but uncommitted.
-    assert win.pstate.completed_through == int(Step.TRACK)
+    assert win.engine.state.export_generation is None  # Old generation remains recoverable but uncommitted.
+    assert win.engine.state.completed_through == int(Step.TRACK)
 
     # An external sequence change while hidden must detach the old MTS state immediately.
     other = tempfile.mkdtemp(prefix="other_sequence_")
     make_sequence(other, n_frames=3)
     w._load_paths(discover(other), other)
-    assert not win.pstate.done(Step.LOAD)
+    assert not win.engine.state.done(Step.LOAD)
+
+
+# --------------------------------------------------------------------------- scripting engine
+
+
+def _raises(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type as exc:
+        return exc
+    raise AssertionError(f"{getattr(fn, '__name__', fn)} did not raise {exc_type.__name__}")
+
+
+def test_engine_full_workflow_headless():
+    """The whole MTS workflow as a script: no window, no Qt."""
+    from app.scripting import Session, SessionError
+    from plugins.mts_uniaxial.engine import ProjectExistsError
+
+    exp = make_mts_experiment(tempfile.mkdtemp(prefix="mts_engine_"), n_frames=10)
+    session = Session()
+    mts = session.plugin("mts_uniaxial")
+    events = []
+    mts.add_listener(events.append)
+    _raises(SessionError, mts.set_crop, 0, 10)  # nothing loaded yet
+    mts.set_specimen(12.0, 0.4)  # specimen parameters may precede the load and carry into it
+
+    assert mts.load_experiment(exp["root"]) is False  # no project yet: a fresh load
+    assert events[-1] == frozenset({mts.PROJECT})
+    st = mts.state
+    assert st.done(Step.CROP) and st.material_width == 12.0
+    assert session.frame_paths == tuple(os.path.join(exp["images_dir"], n) for n in exp["names"])
+    _raises(ProjectExistsError, mts.load_experiment, exp["root"])  # must choose resume or overwrite
+
+    _raises(IndexError, mts.set_crop, 5, 4)
+    mts.set_crop(10, st.sensor.n_samples - 1)
+    assert events[-1] == frozenset({mts.CROP, mts.REFERENCE})
+    _raises(ValueError, mts.detect_reference, "No such algorithm")
+    ref = mts.detect_reference(mts.ALGORITHMS[0], search=(20, 120))
+    assert (session.reference_index, session.last_index) == (ref, st.last_image_global)
+    assert st.reference_parameters["search_start"] == 20 and 20 <= st.ref_sensor_index <= 120
+    _raises(SessionError, mts.export_aligned)  # tracking comes first
+
+    session.set_roi_rectangle(60, 50, 240, 180)
+    session.detect_corners(maxCorners=150)
+    session.track()
+    assert st.done(Step.TRACK)  # the engine persisted the session's new result itself
+    assert os.path.isfile(os.path.join(project_io.project_dir(exp["root"]), "trackers.npz"))
+    assert mts.ready and mts.kinematics() is not None
+
+    dropped = mts.apply_ransac(reproj=0.05)
+    assert dropped == session.n_points - session.n_active
+    paths = mts.export_aligned()
+    assert st.completed_through == int(Step.EXPORT) and all(os.path.isfile(p) for p in paths)
+    measures = mts.export_measures(["eps_1", "pk_stress_MPa"])
+    with open(measures) as f:
+        header = next(csv.reader(f))
+    assert header[:5] == ["frame_global", "time_s", "eps_1", "pk_stress_MPa", "in_range"], header
+    _raises(ValueError, mts.export_measures, ["nope"])
+    mts.set_incompressible(False)
+    _raises(SessionError, mts.export_measures, ["cauchy_stress_MPa"])
+    assert not os.path.exists(measures)  # stale stresses are removed with the parameter change
+
+    # A cleanup in the core (not by the engine) re-persists tracking and voids the export.
+    session.remove_points([int(session.point_ids()[0])])
+    assert st.export_generation is None and st.completed_through == int(Step.TRACK)
+    # Moving the range in the core invalidates the reference (and tracking with it).
+    session.set_frame_range(st.ref_image_global, st.last_image_global - 1)
+    assert not st.done(Step.REFERENCE) and mts.kinematics() is None
+
+    # Resume restores the reference and the persisted tracking in a brand-new session.
+    mts.set_reference(ref)
+    session.track()
+    resumed = Session()
+    assert resumed.plugin("mts_uniaxial").load_experiment(exp["root"], resume=True) is True
+    assert resumed.has_result and resumed.plugin("mts_uniaxial").state.done(Step.TRACK)
+    assert (resumed.reference_index, resumed.last_index) == (session.reference_index, session.last_index)
+
+    # Another sequence opened in the core detaches the experiment (specimen parameters stay).
+    other = tempfile.mkdtemp(prefix="other_sequence_")
+    make_sequence(other, n_frames=3)
+    session.open_directory(other)
+    assert not mts.state.done(Step.LOAD) and mts.state.material_width == 12.0
+    assert events[-1] == frozenset({mts.PROJECT})
+
+
+def test_material_widgets_apply_every_pending_change():
+    """Two material widgets changed before one handler call (a width typed, then the checkbox
+    ticked without the line edit losing focus): the first command's re-sync of the widgets must
+    not drop the second change."""
+    w = _main_window()
+    win = _plugin_window(w)
+    assert win.engine.state.incompressible
+    win.width_edit.setText("11")
+    win.incompressible_chk.blockSignals(True)  # its toggle arrives in the same handler call
+    win.incompressible_chk.setChecked(False)
+    win.incompressible_chk.blockSignals(False)
+    win._on_material_param_changed()
+    st = win.engine.state
+    assert st.material_width == 11.0 and st.incompressible is False
+    assert not win.incompressible_chk.isChecked() and win.width_edit.text() == "11"
+    win.close()
+
+
+def test_engine_imports_without_qt():
+    import subprocess
+    import sys
+
+    code = "\n".join([
+        "import sys",
+        "from ecm_tracker import Session",
+        "s = Session()",
+        "assert set(s.plugins.ids()) >= {'mts_uniaxial', 'affine_zones', 'pressure_strain'}, s.plugins.ids()",
+        "s.plugin('mts_uniaxial')",
+        "assert 'PySide6' not in sys.modules, 'a plugin engine imported Qt'",
+    ])
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_batch_example_script_runs_headless():
+    import subprocess
+    import sys
+
+    base = tempfile.mkdtemp(prefix="mts_batch_")
+    for name in ("specimen_a", "specimen_b"):
+        make_mts_experiment(os.path.join(base, name), n_frames=8)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(root, "examples", "scripts", "mts_batch.py")
+    proc = subprocess.run([sys.executable, "-m", "app.main", "--run", script, base], cwd=root,
+                          capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    assert "skip" not in proc.stdout, proc.stdout
+    for name in ("specimen_a", "specimen_b"):
+        state = project_io.load_project(os.path.join(base, name))
+        assert state is not None and state.completed_through == int(Step.EXPORT), name
+        assert os.path.isfile(os.path.join(project_io.project_dir(os.path.join(base, name)), "measures.csv"))
+
+
+def test_gui_workflow_records_a_macro_that_replays_headless():
+    """Every MTS window action is recorded as an engine command; the macro reproduces the
+    project's exports bit for bit on a copy of the experiment."""
+    import shutil
+    import subprocess
+    import sys
+
+    base = tempfile.mkdtemp(prefix="mts_macro_")
+    exp = make_mts_experiment(os.path.join(base, "gui"), n_frames=10)
+    w = _main_window()
+    win = _plugin_window(w)
+    w.session.start_recording()
+    win.width_edit.setText("12.5")
+    win._on_material_param_changed()
+    win._set_root_candidate(exp["root"])
+    win._on_load()
+    win.crop_hi.setValue(win.crop_hi.value() - 5)  # slider release commits the crop
+    win.ref_lo.setValue(20)
+    win.ref_hi.setValue(150)
+    win._on_detect_reference()
+    _track_in_app(w)
+    win.ransac_reproj.setValue(0.5)
+    win._on_apply_ransac()
+    win._on_export()
+    win.measure_checks["angle_deg"].setChecked(False)
+    win._on_export_measures()
+    script = w.session.stop_recording().script()
+
+    import re
+
+    calls = re.compile(r"(session(?:\.plugin\('\w+'\))?\.\w+)\(")
+    lines = [calls.match(line).group(1) for line in script.splitlines() if line.startswith("session.")]
+    target = "session.plugin('mts_uniaxial')"
+    assert lines == [
+        f"{target}.set_specimen", f"{target}.load_experiment", f"{target}.set_crop",
+        f"{target}.detect_reference", "session.set_roi", "session.detect_corners", "session.track",
+        f"{target}.apply_ransac", f"{target}.export_aligned", f"{target}.export_measures",
+    ], script
+    assert "resume=False" in script and "search=(20, 150)" in script and "reproj=0.5" in script, script
+    assert "app.launch_plugin" not in script
+
+    replay_root = os.path.join(base, "replay")
+    shutil.copytree(exp["root"], replay_root, ignore=shutil.ignore_patterns(project_io.PROJECT_DIRNAME))
+    gui_paths = project_io.export_paths(win.engine.state)
+    gui_measures = os.path.join(project_io.project_dir(exp["root"]), "measures.csv")
+    images_dir = os.path.join(exp["root"], "veddac")
+    replay_images = os.path.join(replay_root, "veddac")
+    macro = os.path.join(base, "macro.py")
+    with open(macro, "w", encoding="utf-8") as handle:
+        # set_roi etc. are root-independent; the load command and the frame paths move to the copy.
+        handle.write(script.replace(images_dir, replay_images).replace(exp["root"], replay_root))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.run([sys.executable, "-m", "app.main", "--run", macro], cwd=root,
+                          capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+
+    replayed = project_io.load_project(replay_root)
+    assert replayed is not None and replayed.completed_through == int(Step.EXPORT)
+    for gui_file, replay_file in zip(gui_paths, project_io.export_paths(replayed)):
+        if gui_file.endswith(".npy"):
+            assert np.array_equal(np.load(gui_file), np.load(replay_file)), gui_file
+        else:
+            with open(gui_file) as a, open(replay_file) as b:
+                assert a.read() == b.read(), gui_file
+    with open(gui_measures) as a, open(os.path.join(project_io.project_dir(replay_root), "measures.csv")) as b:
+        assert a.read() == b.read()
+    win.close()
+    w.close()
 
 
 if __name__ == "__main__":

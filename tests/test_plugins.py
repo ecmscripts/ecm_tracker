@@ -398,13 +398,11 @@ def test_track_status_accessor():
 def test_stretch_plot_opens():
     """The matplotlib import is deferred + broadly guarded, and the plot window builds and
     replots. Closing the plugin window also tears the plot window down."""
-    from plugins.affine_zones.zones import Zone, default_zone_color
-
     w = _tracked_window()
     rec = w.plugin_manager._records["affine_zones"]
     plugin = rec.cls(PluginContext(w, "affine_zones"))
     win = plugin.launch()
-    win.zones.append(Zone([(60, 50), (240, 50), (240, 180), (60, 180)], default_zone_color(0)))
+    plugin.engine.add_zone([(60, 50), (240, 50), (240, 180), (60, 180)])
 
     win._open_plot()
     assert win._plot_window is not None and win._plot_window.isVisible()
@@ -418,16 +416,14 @@ def test_stretch_plot_opens():
 def test_ransac_dialog_follows_row_selection():
     """With the RANSAC dialog open, clicking a different zone row must immediately re-preview that
     zone (so params are tuned once and applied across zones without reopening)."""
-    from plugins.affine_zones.zones import Zone, default_zone_color
-
     w = _tracked_window()
     rec = w.plugin_manager._records["affine_zones"]
     plugin = rec.cls(PluginContext(w, "affine_zones"))
     win = plugin.launch()
     roi = [(60, 50), (240, 50), (240, 180), (60, 180)]
-    win.zones.append(Zone(roi, default_zone_color(0)))
-    win.zones.append(Zone(roi, default_zone_color(1)))
-    win._refresh()  # build table rows for the appended zones
+    plugin.engine.add_zone(roi)  # the engine event rebuilds the window's table rows
+    plugin.engine.add_zone(roi)
+    assert win.table.rowCount() == 2
 
     win.table.selectRow(0)
     win._open_ransac()
@@ -484,14 +480,11 @@ def test_set_reference_and_last_frame():
 def test_ransac_dialog_frame_defaults_to_last():
     """Opening RANSAC jumps the current frame to the last frame; the Frame spinbox mirrors it and,
     when edited, drives the app's current frame."""
-    from plugins.affine_zones.zones import Zone, default_zone_color
-
     w = _tracked_window()
     rec = w.plugin_manager._records["affine_zones"]
     plugin = rec.cls(PluginContext(w, "affine_zones"))
     win = plugin.launch()
-    win.zones.append(Zone([(60, 50), (240, 50), (240, 180), (60, 180)], default_zone_color(0)))
-    win._refresh()  # build the table row for the appended zone
+    plugin.engine.add_zone([(60, 50), (240, 50), (240, 180), (60, 180)])
     win.table.selectRow(0)
 
     last = w.state.last_index

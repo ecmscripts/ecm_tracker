@@ -6,16 +6,22 @@ the experiment window and pick a zero-stress reference frame, zeroes the channel
 core app's tracked range. After the user tracks in the main window, it exports per-frame tracked
 coordinates aligned with the interpolated, zeroed force & displacement.
 
-See ``plugins/mts_uniaxial/README.md`` for the workflow, the project-folder file set, and resume
+Scriptable: ``session.plugin("mts_uniaxial")`` is the plugin's engine
+(:class:`~plugins.mts_uniaxial.engine.MtsUniaxialEngine`); the window is a view over it. See
+``plugins/mts_uniaxial/README.md`` for the workflow, the project-folder file set, and resume
 behaviour.
 """
 from app.plugins import TrackerPlugin
 
+from .engine import MtsUniaxialEngine
+
 
 class MtsUniaxialPlugin(TrackerPlugin):
+    API_VERSION = 2
     NAME = "MTS Uniaxial"
     DESCRIPTION = "Sync MTS force/displacement with the image sequence and set the tracked range."
     ORDER = 10  # pinned first in the Plugins menu / side-pane
+    ENGINE = MtsUniaxialEngine
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -23,8 +29,8 @@ class MtsUniaxialPlugin(TrackerPlugin):
 
     def launch(self):
         if self._window is None:
-            from .window import MtsUniaxialWindow  # deferred so importing the package stays cheap
-            self._window = MtsUniaxialWindow(self.ctx)
+            from .window import MtsUniaxialWindow  # Qt: imported only when the window opens
+            self._window = MtsUniaxialWindow(self.ctx, self.engine)
         self._window.show()
         self._window.raise_()
         return self._window

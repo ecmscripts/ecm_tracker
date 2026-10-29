@@ -28,11 +28,13 @@ class TrackerResult:
     fb_mean_error: np.ndarray  # (P,) float32
     fb_max_error: np.ndarray  # (P,) float32
 
-    # LK window size (px) used to produce this result, so overlays can show the actual search
-    # window even if the user later edits the Tracker params without re-running.
+    # Local window size (px) of the producing algorithm (LK's win_size; 0 = none), so overlays can
+    # show the actual search window even if the user later edits the Tracker params.
     win_size: int = 0
     error_kind: str = "photometric"
     tracking_params: dict = field(default_factory=dict)
+    # Id of the producing app.core.trackers algorithm; results predating the registry are LK.
+    tracking_method: str = "lk"
 
     def __post_init__(self) -> None:
         """Validate all aligned-array invariants and enforce the immutability contract."""
@@ -77,6 +79,10 @@ class TrackerResult:
                 raise ValueError(f"{name} must be an integer")
         if self.error_kind not in {"photometric", "min_eigenvalue", "unknown"}:
             raise ValueError("Unknown LK error kind")
+        # Deliberately not checked against the registry: a saved result stays loadable after the
+        # algorithm that produced it is gone.
+        if not isinstance(self.tracking_method, str) or not self.tracking_method:
+            raise ValueError("tracking_method must be a non-empty algorithm id")
         object.__setattr__(self, "tracking_params", MappingProxyType(deepcopy(dict(self.tracking_params))))
         if self.win_size < 0:
             raise ValueError("TrackerResult win_size cannot be negative")

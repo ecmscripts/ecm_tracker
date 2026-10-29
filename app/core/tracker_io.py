@@ -18,6 +18,7 @@ from zipfile import BadZipFile
 import numpy as np
 
 from app.core.atomic_io import atomic_open
+from app.core.trackers.base import DEFAULT_METHOD
 
 FORMAT = "ecmtracker-trackers"
 VERSION = 3
@@ -58,6 +59,9 @@ def save_trackers(
     sequence_fingerprint=None,
     error_kind="unknown",
     tracking_params=None,
+    tracking_method=None,
+    selected_tracking_method=None,
+    tracking_param_sets=None,
 ):
     """Write a tracker session to ``path`` (a single ``.npz``); return the path written.
 
@@ -65,6 +69,9 @@ def save_trackers(
     is a dict of the eight :class:`TrackerResult` arrays, or ``None`` when tracking hasn't
     been run; ``active_mask`` is the ``(P,)`` keep mask, or ``None`` in that case.
     ``roi_corners`` is a list of ``(x, y)`` tuples or ``None``.
+    ``tracking_method``/``tracking_params`` describe the algorithm that produced the result;
+    ``selected_tracking_method``/``tracking_param_sets`` (``{method: params}``) are the
+    session's current tracker settings.
     ``sequence_fingerprint`` is the validated ordered image-content identity and is required for
     v2 files, preventing same-length sessions from being applied to a different experiment.
     """
@@ -108,6 +115,11 @@ def save_trackers(
         "sequence_fingerprint": sequence_fingerprint,
         "error_kind": error_kind,
         "tracking_params": dict(tracking_params or {}),
+        "tracking_method": tracking_method or DEFAULT_METHOD,
+        "selected_tracking_method": selected_tracking_method or DEFAULT_METHOD,
+        "tracking_param_sets": {
+            str(method): dict(params) for method, params in (tracking_param_sets or {}).items()
+        },
     }
 
     arrays = {"features": features, "meta": np.array(json.dumps(meta, allow_nan=False))}
@@ -132,7 +144,8 @@ def load_trackers(path):
     Returns a dict with keys: ``total_images``, ``reference_index``, ``last_index``,
     ``current_index``, ``has_result``, ``features``, ``roi_corners`` (or None),
     ``active_mask`` (or None), ``result_arrays`` (dict or None), ``win_size``,
-    ``lk_params``, ``shi_tomasi_params``, ``grid_params``.
+    ``lk_params``, ``shi_tomasi_params``, ``grid_params``, ``tracking_method``,
+    ``selected_tracking_method``, ``tracking_param_sets`` (files that predate them say LK).
 
     Raises :class:`ValueError` (with a human-readable message) if the file cannot be read,
     is not a tracker file, has an unknown version, or is internally inconsistent.
@@ -288,6 +301,16 @@ def _parse(meta, data):
 
     if meta.get("error_kind", "unknown") not in {"photometric", "min_eigenvalue", "unknown"}:
         raise ValueError("Unknown LK error kind.")
+    # Files written before tracking algorithms were selectable were all produced by LK.
+    methods = {}
+    for name in ("tracking_method", "selected_tracking_method"):
+        method = meta.get(name, DEFAULT_METHOD)
+        if not isinstance(method, str) or not method:
+            raise ValueError(f"Tracker {name} metadata is invalid.")
+        methods[name] = method
+    param_sets = meta.get("tracking_param_sets", {})
+    if not isinstance(param_sets, dict) or not all(isinstance(v, dict) for v in param_sets.values()):
+        raise ValueError("Tracker tracking_param_sets metadata must map methods to objects.")
     try:
         win_size = int(meta.get("win_size", 0))
     except (TypeError, ValueError) as exc:
@@ -313,6 +336,8 @@ def _parse(meta, data):
         "file_version": file_version,
         "error_kind": meta.get("error_kind", "unknown") if file_version >= 3 else "unknown",
         "tracking_params": parameter_dict("tracking_params"),
+        **methods,
+        "tracking_param_sets": {method: dict(params) for method, params in param_sets.items()},
     }
 
 

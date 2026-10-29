@@ -1,45 +1,42 @@
-"""Copy this folder into the plugins folder (Plugins → Open Plugins Folder) and rename it."""
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel
+"""Copy this folder into the plugins folder (Plugins → Open Plugins Folder), rename it, Reload.
+
+Three files, three roles (see plugins/PLUGIN_CONTRACT.md):
+
+* ``engine.py`` — Qt-free state + ``@command`` actions; scripts use ``session.plugin("<folder>")``.
+* ``window.py`` — the PySide6 view over the engine; imported lazily in ``launch()`` so the
+  package, and with it the engine, also imports in headless scripts.
+* ``__init__.py`` — metadata, ``ENGINE`` and ``launch()``.
+"""
 from app.plugins import TrackerPlugin
-from app.plugins.analysis import compute_series
 
-
-def mean_major_strain(snapshot):
-    """Pure calculation: ignore failed tracks; use only the documented SDK."""
-    if snapshot is None:
-        return None
-    import numpy as np
-    # These artificial monotonic times are ONLY for a time-independent strain summary.
-    # For time derivatives, supply independently calibrated acquisition timestamps.
-    series = compute_series(snapshot.coords, np.arange(len(snapshot.frame_indices)), snapshot.valid)
-    finite = series.eps_1[np.isfinite(series.eps_1)]
-    return float(finite.mean()) if finite.size else None
+from .engine import StrainSummaryEngine
 
 
 class StrainSummary(TrackerPlugin):
-    API_VERSION = 1
+    API_VERSION = 2
     NAME = "Strain summary"
-    DESCRIPTION = "Example: validity-aware analysis and managed subscriptions."
+    DESCRIPTION = "Example: a scriptable engine with a window over it."
     ORDER = 100
+    ENGINE = StrainSummaryEngine
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self._window = None
 
     def launch(self):
-        label = QLabel(parent=self.ctx.window)
-        label.setWindowFlags(Qt.WindowType.Window)
-        label.setWindowTitle(self.NAME)
+        if self._window is None:
+            from .window import StrainSummaryWindow  # Qt: imported only when the window opens
 
-        def refresh(*_):
-            value = mean_major_strain(self.ctx.tracks())
-            label.setText("Track points first." if value is None else f"Mean major strain: {value:.4g}")
+            self._window = StrainSummaryWindow(self.ctx, self.engine)
+        self._window.show()
+        self._window.raise_()
+        return self._window
 
-        # Automatic unload cleanup; window destruction also disconnects these closures.
-        unsub = [self.ctx.subscribe(signal, refresh) for signal in
-                 (self.ctx.signals.result_changed, self.ctx.signals.mask_changed,
-                  self.ctx.signals.sequence_changed)]
-        label.destroyed.connect(lambda *_: [disconnect() for disconnect in unsub])
-        refresh()
-        label.show()
-        return label
+    def on_unload(self):
+        if self._window is not None:
+            self._window.dispose()
+            self._window.close()
+            self._window = None
 
 
 PLUGIN = StrainSummary

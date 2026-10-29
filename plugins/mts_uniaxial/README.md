@@ -47,6 +47,29 @@ time and exports the result aligned with the mechanical state.
    writes one row per frame with a checkbox-selected subset of the derived columns (strains,
    stretches, PK/Cauchy stress, force, displacement, principal-direction angle, …).
 
+## Scripting and macros
+
+All of the workflow lives in the plugin's engine (`engine.py`, Qt-free); the window is a view
+over it. Every step is a command on `session.plugin("mts_uniaxial")`, so it can be typed in the
+Python console, run headless (`tracker --run`, see `examples/scripts/mts_batch.py`) and is
+recorded in macros exactly as clicked:
+
+| Window | Command |
+|---|---|
+| Width / thickness | `set_specimen(width_mm, thickness_mm)` |
+| Incompressible / force basis / loading axis | `set_incompressible(flag)` / `set_force_basis("reference_change" \| "absolute")` / `set_loading_axis(degrees or None)` |
+| Load (and the resume question) | `load_experiment(root, images="veddac", sensor="mts/specimen.dat", resume=True/False)` |
+| Force channel / temporal offset | `set_force_channel("A" \| "B" \| "average")` / `set_offset(ms)` |
+| Crop sliders | `set_crop(first_sample, last_sample)` |
+| Detect reference (search sliders, pre-force) | `detect_reference(algorithm, search=(first, last), preforce=0.1)` |
+| Reference override | `set_reference(frame)` |
+| Apply RANSAC | `apply_ransac(sample_size=6, reproj=3.0, max_iters=2000, confidence=0.99)` |
+| Export aligned data / measures | `export_aligned()` / `export_measures(columns=None)` |
+
+Reads (not recorded): `state` (the project), `summary()`, `kinematics()`, `per_frame_force_N()`,
+`aligned_force_displacement()`, `ransac_outliers(...)`, `ALGORITHMS`. Plots, the outlier preview
+and the direction gauge are views and are not recorded.
+
 ## Project folder (`<root>/mts_uniaxial_project/`)
 
 Individual, inspectable files, written after each step so work resumes on reopen:
@@ -73,8 +96,9 @@ is clamped to the nearest sensor endpoint).
 Steps form a strict dependency chain. Editing any step conservatively deletes everything
 downstream of it — in memory and on disk — so the project can never hold stale, mismatched data.
 Reopening restores the in-app result through the tracking step when `trackers.npz` is present.
-Cleanup/RANSAC mask changes rewrite that file immediately and invalidate prior exports, including
-while the plugin window is hidden.
+Cleanup/RANSAC mask changes rewrite that file immediately and invalidate prior exports — the
+engine enforces this for every change, whether the window is open, closed, or never opened (a
+script driving the core directly).
 
 ## Reference-finding algorithms
 
@@ -89,9 +113,9 @@ sample above a user-set pre-force threshold — the one algorithm the UI passes 
 Qt-free, unit-tested numpy: `fit_deformation_gradient` (rank-guarded homogeneous affine fit over
 the valid points), `principal_decomposition_B` (stretches + current-config directions from
 B = F Fᵀ), `ransac_affine` (the shared deterministic, rank-guarded outlier filter),
-`eps_2_incompressible`, and `compute_series` (the per-frame `KinematicsSeries`). The window caches
-its output and invalidates it on `result_changed` / `mask_changed` / a new reference, so the plots
-always reflect the current active set. The material parameters (width/thickness/incompressible)
+`eps_2_incompressible`, and `compute_series` (the per-frame `KinematicsSeries`). The engine caches
+its output keyed on the session's revision (any result, mask or range change) and the loading
+axis, so the plots always reflect the current active set. The material parameters (width/thickness/incompressible)
 are **not** a `Step` — they persist in the manifest, never wipe tracking, and invalidate only a
 previously exported `measures.csv` whose stresses used the old cross-section.
 
@@ -100,4 +124,5 @@ previously exported `measures.csv` whose stresses used the old cross-section.
 The project folder and `manifest.json` `stages` block, the `Step` enum, and the
 `MtsProjectState` dataclass are designed to grow — further post-processing slots in either as new
 steps after EXPORT (reusing the same `invalidate_from` wipe chain) or, like the kinematics, as a
-lazily-cached derivation gated on a result.
+lazily-cached derivation gated on a result. A new step is an engine command (scriptable and
+recorded) plus the window widgets that call it; see `plugins/PLUGIN_CONTRACT.md`.

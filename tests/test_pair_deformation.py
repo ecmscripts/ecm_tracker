@@ -559,7 +559,7 @@ class PairDeformationTests(unittest.TestCase):
         np.testing.assert_allclose(principal_stretches(corrected)[:2], principal_stretches(F)[:2], atol=.002)
 
     def test_plugin_outputs_and_readonly_api_agree(self):
-        from plugins.affine_zones.zones import AffineZonesWindow, Zone, default_zone_color
+        from plugins.affine_zones.zones import AffineZonesWindow
 
         a = PairAlignment(mode="affine", affine_stretch=((.85, .08), (.08, 1.1)),
                           rotation_enabled=True, angle_degrees=17)
@@ -585,11 +585,11 @@ class PairDeformationTests(unittest.TestCase):
                                           np.zeros(len(ref)), np.zeros(len(ref)))
         host.state.active_mask = np.ones(len(ref), bool)
         host.state.current_index = 1
-        win = AffineZonesWindow(ctx)
+        win = AffineZonesWindow(ctx, host.session.plugin("affine_zones"))
         self.addCleanup(win.deleteLater)
         self.addCleanup(win.dispose)
         self.addCleanup(win.close)
-        win.zones.append(Zone([(5, 5), (80, 5), (80, 60), (5, 60)], default_zone_color(0)))
+        win.engine.add_zone([(5, 5), (80, 5), (80, 60), (5, 60)])
         win._refresh()
         self.assertTrue(win.include_alignment.isChecked())
         win._open_plot()
@@ -623,7 +623,7 @@ class PairDeformationTests(unittest.TestCase):
         win.include_alignment.blockSignals(True)
         win.include_alignment.setChecked(True)
         win.include_alignment.blockSignals(False)
-        fit = win.fit_zone(win.zones[0], ref, ref, 0)
+        fit = win.engine.fit_zone(win.zones[0], ref, ref, 0, include_alignment=True)
         np.testing.assert_allclose(fit[1], np.eye(2), atol=1e-12)
 
 

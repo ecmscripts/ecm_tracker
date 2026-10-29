@@ -6,9 +6,9 @@ replot time, so RANSAC apply/undo (``mask_changed``) and new results (``result_c
 the plot reactively. matplotlib is imported lazily and broadly guarded — exactly like
 ``crop_plot.py`` — so the plugin's mere import never pulls it in at startup.
 
-The owner (``MtsUniaxialWindow``) supplies the data through ``owner.kinematics()`` (the cached
-series), ``owner.per_frame_force_N()`` (per-frame force in N, zeroed at the reference) and
-``owner.pstate`` (the reference cross-section and the incompressible flag).
+The owner (``MtsUniaxialWindow``) supplies the data through its engine: ``kinematics()`` (the cached
+series), ``per_frame_force_N()`` (per-frame force in N, zeroed at the reference) and
+``state`` (the reference cross-section and the incompressible flag).
 """
 from __future__ import annotations
 
@@ -61,17 +61,17 @@ class KinematicsPlotWindow(QWidget):
     def replot(self):
         self.ax_t.clear()
         self.ax_c.clear()
-        series = self.owner.kinematics()
+        series = self.owner.engine.kinematics()
         if series is not None:
             t = series.time_s
             self.ax_t.plot(t, series.eps_1, "-", color=_E1, label=r"$\varepsilon_1$ (major principal)")
             self.ax_t.plot(t, series.eps_2, "-", color=_E2, label=r"$\varepsilon_2$ (minor principal)")
             self.ax_c.plot(series.eps_1, series.eps_2, "-", color=_E2,
                            label=r"$\varepsilon_2$ measured")
-            if self.owner.pstate.incompressible:
+            if self.owner.engine.state.incompressible:
                 self.ax_t.plot(t, series.eps_2_ico, "--", color=_ICO,
                                label="equal-transverse uniaxial prediction")
-                if self.owner.pstate.loading_axis_deg is None:
+                if self.owner.engine.state.loading_axis_deg is None:
                     self.ax_c.plot(series.eps_1, series.eps_2_ico, "--", color=_ICO,
                                    label="uniaxial major-axis prediction")
         self.ax_t.set_xlabel("time (s)")
@@ -130,10 +130,10 @@ class StressPlotWindow(QWidget):
 
     def replot(self):
         self.ax.clear()
-        series = self.owner.kinematics()
-        self.ax.set_title("Force basis: " + self.owner.pstate.force_basis.replace("_", " "))
-        force_N = self.owner.per_frame_force_N()
-        a0 = self.owner.pstate.reference_area_mm2
+        series = self.owner.engine.kinematics()
+        self.ax.set_title("Force basis: " + self.owner.engine.state.force_basis.replace("_", " "))
+        force_N = self.owner.engine.per_frame_force_N()
+        a0 = self.owner.engine.state.reference_area_mm2
         if series is not None and force_N is not None and a0 > 0:
             pk = force_N / a0  # N/mm² = MPa
             y = pk if self.mode == "pk" else series.axial_lambda * pk

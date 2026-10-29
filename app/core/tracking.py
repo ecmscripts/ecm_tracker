@@ -1,69 +1,33 @@
+"""The tracking pipeline: forward + backward passes of a pluggable algorithm.
+
+The pipeline is algorithm-independent; the frame-to-frame step comes from the selected
+:mod:`app.core.trackers` algorithm (pyramidal Lucas-Kanade by default).
+"""
 from typing import Callable, Optional
 
-import cv2
 import numpy as np
 
+from app.core import trackers
 from app.core.image_sequence import ImageSequence
 from app.core.result import TrackerResult
-
-# Flat LK parameters (assembled into cv2 kwargs by _cv_lk_kwargs).
-DEFAULT_LK = dict(
-    win_size=21,
-    max_level=3,
-    max_iter=30,
-    epsilon=0.01,
-    flags=0,
-    min_eig_threshold=1e-4,
-)
+from app.core.trackers.lk import DEFAULT_LK  # noqa: F401  (re-exported for existing callers)
 
 ProgressCb = Callable[[int, int], bool]  # (done, total) -> cancel?
-
-
-def _cv_lk_kwargs(p: dict) -> dict:
-    required = set(DEFAULT_LK)
-    missing = sorted(required - set(p))
-    if missing:
-        raise ValueError(f"Missing LK parameter(s): {', '.join(missing)}")
-    try:
-        win_size = int(p["win_size"])
-        max_level = int(p["max_level"])
-        max_iter = int(p["max_iter"])
-        epsilon = float(p["epsilon"])
-        flags = int(p["flags"])
-        min_eig = float(p["min_eig_threshold"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("LK parameters must be numeric") from exc
-    if win_size < 3 or max_level < 0 or max_iter < 1 or epsilon <= 0 or min_eig < 0:
-        raise ValueError("LK parameters are outside their valid ranges")
-    if flags not in (0, cv2.OPTFLOW_LK_GET_MIN_EIGENVALS):
-        raise ValueError("LK flags must select standard error (0) or minimum-eigenvalue error (8)")
-    if not np.isfinite(epsilon) or not np.isfinite(min_eig):
-        raise ValueError("LK parameters must be finite")
-    return dict(
-        winSize=(win_size, win_size),
-        maxLevel=max_level,
-        criteria=(
-            cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
-            max_iter,
-            epsilon,
-        ),
-        flags=flags,
-        minEigThreshold=min_eig,
-    )
 
 
 def _track_pass(
     get_gray,
     frame_order,
     seed_pts,
-    lk_kwargs,
+    step,
     progress,
     total,
     done0,
     seed_valid=None,
 ):
-    """Run LK along `frame_order` (list of global indices). Results are stored at the
-    *position within frame_order* (index 0 = the seed frame)."""
+    """Run an algorithm's `step` (see trackers.Step) along `frame_order` (list of global
+    indices). Results are stored at the *position within frame_order* (index 0 = the seed
+    frame)."""
     n = len(frame_order)
     p = len(seed_pts)
     coords = np.zeros((n, p, 2), dtype=np.float32)
@@ -80,14 +44,12 @@ def _track_pass(
     err[0, ~alive] = np.inf
 
     prev_gray = get_gray(frame_order[0])
-    prev_pts = seed_pts.reshape(-1, 1, 2).astype(np.float32)
+    prev_pts = seed_pts.reshape(-1, 2).astype(np.float32)
     done = done0
     for i in range(1, n):
         cur_gray = get_gray(frame_order[i])
-        nxt, st, er = cv2.calcOpticalFlowPyrLK(
-            prev_gray, cur_gray, prev_pts, None, **lk_kwargs
-        )
-        # OpenCV's status describes only this one frame-to-frame transition. A point that has
+        nxt, st, er = step(prev_gray, cur_gray, prev_pts, alive.copy())
+        # A step's status describes only this one frame-to-frame transition. A point that has
         # already been lost must never become valid again: its returned location is undefined and
         # feeding that location into the next transition can create a plausible-looking "revived"
         # track. Keep validity cumulative and freeze dead points at their last valid coordinate.
@@ -96,18 +58,18 @@ def _track_pass(
             step_valid = np.zeros(p, dtype=bool)
             step_err = np.full(p, np.inf, dtype=np.float32)
         else:
-            next_pts = np.asarray(nxt, dtype=np.float32).reshape(-1, 2)
+            next_pts = np.array(nxt, dtype=np.float32).reshape(-1, 2)
             step_valid = np.asarray(st).reshape(-1).astype(bool)
             if next_pts.shape != (p, 2) or step_valid.shape != (p,):
-                raise ValueError("OpenCV returned an unexpected optical-flow result shape")
+                raise ValueError("The tracking algorithm returned an unexpected result shape")
             step_valid &= np.isfinite(next_pts).all(axis=1)
             step_err = (
-                np.asarray(er, dtype=np.float32).reshape(-1)
+                np.array(er, dtype=np.float32).reshape(-1)
                 if er is not None
                 else np.full(p, np.inf, dtype=np.float32)
             )
             if step_err.shape != (p,):
-                raise ValueError("OpenCV returned an unexpected optical-flow error shape")
+                raise ValueError("The tracking algorithm returned an unexpected error shape")
             step_err[~np.isfinite(step_err)] = np.inf
 
         alive &= step_valid
@@ -117,7 +79,7 @@ def _track_pass(
         status[i] = alive.astype(np.uint8)
         err[i] = step_err
         prev_gray = cur_gray
-        prev_pts = next_pts.reshape(-1, 1, 2)
+        prev_pts = next_pts
         done += 1
         if progress is not None and progress(done, total):
             return None
@@ -149,14 +111,18 @@ def track(
     reference_index: int,
     last_index: int,
     seed_pts: np.ndarray,
-    lk_params: dict,
+    params: dict,
     progress_cb: Optional[ProgressCb] = None,
+    *,
+    method: str = trackers.DEFAULT_METHOD,
 ) -> Optional[TrackerResult]:
     """Track seed_pts forward (reference->last) then backward (last->reference, seeded from
-    the forward result's last-frame positions). Returns None if cancelled via progress_cb.
+    the forward result's last-frame positions) with the registered algorithm `method`, using
+    its flat `params`. Returns None if cancelled via progress_cb.
 
     coords_bw is reindexed so coords_bw[t] aligns with coords_fw[t] (cut 0 = reference).
     """
+    algorithm = trackers.get(method)
     seed_pts = np.asarray(seed_pts, dtype=np.float32).reshape(-1, 2)
     if not 0 <= reference_index <= last_index < len(sequence):
         raise ValueError("Tracking range is outside the loaded image sequence")
@@ -166,14 +132,14 @@ def track(
     if np.any(seed_pts < 0) or np.any(seed_pts[:, 0] >= w) or np.any(seed_pts[:, 1] >= h):
         raise ValueError("Tracking seeds must be inside the reference image")
     n = last_index - reference_index + 1
-    lk_kwargs = _cv_lk_kwargs(lk_params)
+    forward_step = algorithm.start_pass(params)
     total = 2 * (n - 1)
 
     def get_gray(global_index):
         return sequence.load_gray(global_index)
 
     forward_order = list(range(reference_index, last_index + 1))
-    fw = _track_pass(get_gray, forward_order, seed_pts, lk_kwargs, progress_cb, total, 0)
+    fw = _track_pass(get_gray, forward_order, seed_pts, forward_step, progress_cb, total, 0)
     if fw is None:
         return None
     coords_fw, status_fw, err_fw, done = fw
@@ -188,7 +154,7 @@ def track(
         get_gray,
         backward_order,
         bw_seed,
-        lk_kwargs,
+        algorithm.start_pass(params),
         progress_cb,
         total,
         done,
@@ -216,7 +182,8 @@ def track(
         err_bw=err_bw,
         fb_mean_error=fb_mean,
         fb_max_error=fb_max,
-        win_size=int(lk_params["win_size"]),
-        error_kind="min_eigenvalue" if int(lk_params.get("flags", 0)) & 8 else "photometric",
-        tracking_params=dict(lk_params),
+        win_size=algorithm.window_size(params),
+        error_kind=algorithm.error_kind(params),
+        tracking_params=dict(params),
+        tracking_method=algorithm.id,
     )
