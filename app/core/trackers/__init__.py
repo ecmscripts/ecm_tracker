@@ -6,8 +6,11 @@ Built in: pyramidal Lucas-Kanade (``"lk"``, the default) and subset-based digita
 correlation (``"dic"``).
 """
 from app.core.trackers.base import (
+    AUTO,
     DEFAULT_METHOD,
     ERROR_KINDS,
+    FIXED,
+    INCREMENTAL,
     Param,
     Step,
     TrackingAlgorithm,
@@ -21,8 +24,11 @@ from app.core.trackers import lk  # noqa: F401  (registers the built-in default 
 from app.core.trackers import dic  # noqa: F401
 
 __all__ = [
+    "AUTO",
     "DEFAULT_METHOD",
     "ERROR_KINDS",
+    "FIXED",
+    "INCREMENTAL",
     "Param",
     "Step",
     "TrackingAlgorithm",

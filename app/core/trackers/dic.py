@@ -25,9 +25,7 @@ calculation without redundant computations", Experimental Mechanics 53, 1277-128
 import cv2
 import numpy as np
 
-from app.core.trackers.base import Param, TrackingAlgorithm, register
-
-FIXED, AUTO, INCREMENTAL = 0, 1, 2
+from app.core.trackers.base import AUTO, FIXED, INCREMENTAL, Param, TrackingAlgorithm, register
 
 # Fourth-order central difference, the usual DIC gradient operator (needs 2 px of margin).
 _DERIVATIVE = np.array([[1.0, -8.0, 0.0, 8.0, -1.0]], dtype=np.float32) / 12.0

@@ -24,6 +24,11 @@ DEFAULT_METHOD = "lk"
 # What an algorithm's per-step ``err`` values mean; selects the applicable cleanup filters.
 ERROR_KINDS = ("photometric", "min_eigenvalue", "unknown")
 
+# Values of the ``reference`` parameter, shared so a script means the same with every algorithm:
+# match against the pass's first frame, re-cut the reference when the match degrades, or match
+# against the previous frame.
+FIXED, AUTO, INCREMENTAL = 0, 1, 2
+
 # Parameter names reserved by Session.track(method=..., progress=..., **params).
 _RESERVED_PARAMS = {"method", "progress"}
 

@@ -89,6 +89,11 @@ def test_lk_is_the_registered_default():
     )
     assert lk.validate({"flags": 8.0, "max_iter": 3.5})["flags"] == 8
     assert lk.validate({"max_iter": 3.5})["max_iter"] == DEFAULT_LK["max_iter"]
+    # Incremental stays the default (old settings, trackers and macros track as before); LK has
+    # no "update when the match degrades" mode.
+    assert DEFAULT_LK["reference"] == trackers.INCREMENTAL
+    assert lk.validate({"reference": trackers.FIXED})["reference"] == trackers.FIXED
+    assert lk.validate({"reference": trackers.AUTO})["reference"] == trackers.INCREMENTAL
     assert lk.error_kind(DEFAULT_LK) == "photometric"
     assert lk.error_kind(dict(DEFAULT_LK, flags=8)) == "min_eigenvalue"
 
@@ -275,6 +280,40 @@ def test_dic_loses_points_it_cannot_match():
             raise AssertionError(f"accepted {bad}")
 
 
+def test_lk_fixed_reference_does_not_drift():
+    # Out and back: the last frame is the reference frame again, noise included.
+    out = [(0.37 * t, -0.23 * t) for t in range(10)]
+    steps = out + out[-2::-1]
+    clean = _translated_frames(steps)
+    rng = np.random.default_rng(1)
+    noise = [rng.normal(0, 4, clean[0].shape) for _ in steps]
+    noise[-1] = noise[0]
+    frames = _Frames(np.clip(f + e, 0, 255).astype(np.uint8) for f, e in zip(clean, noise))
+    seeds = _dic_seeds()
+    last = len(steps) - 1
+
+    def run(reference):
+        result = track(frames, 0, last, seeds, dict(DEFAULT_LK, reference=reference))
+        assert result.status_fw.all() and result.status_bw.all()
+        return result
+
+    incremental, fixed = run(trackers.INCREMENTAL), run(trackers.FIXED)
+    assert np.array_equal(incremental.coords_fw, track(frames, 0, last, seeds, DEFAULT_LK).coords_fw)
+    assert np.array_equal(fixed.coords_fw[1], incremental.coords_fw[1])  # same first transition
+    assert dict(fixed.tracking_params)["reference"] == trackers.FIXED
+    home = np.linalg.norm(fixed.coords_fw[-1] - seeds, axis=1)
+    drift = np.linalg.norm(incremental.coords_fw[-1] - seeds, axis=1)
+    # Incremental accumulates per-frame noise; the fixed reference finds the identical frame.
+    assert home.max() < 0.002 and drift.mean() > 0.005, (home.max(), drift.mean())
+    for bad in (trackers.AUTO, 5, "fixed"):
+        try:
+            track(frames, 0, 2, seeds, dict(DEFAULT_LK, reference=bad))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted reference={bad!r}")
+
+
 # ---------------------------------------------------------------------- session
 def test_session_selects_validates_and_records_the_method():
     folder = _sequence_dir()
@@ -387,6 +426,7 @@ def test_tracker_dialog_switches_algorithms():
         def exec_(dialog):
             assert dialog.method.count() == len(trackers.available())
             assert dialog.field("win_size").value() == DEFAULT_LK["win_size"]
+            assert dialog.field("reference").currentData() == trackers.INCREMENTAL
             dialog.method.setCurrentIndex(dialog.method.findData("test_drift"))
             assert not dialog.field("win_size", "lk").isVisibleTo(dialog)
             assert dialog.field("drop").isVisibleTo(dialog)

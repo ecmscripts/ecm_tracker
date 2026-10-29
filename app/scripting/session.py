@@ -910,8 +910,9 @@ class Session:
 
     @command
     def set_lk_params(self, **params) -> dict:
-        """Update Lucas-Kanade parameters (``win_size``, ``max_level``, ``max_iter``,
-        ``epsilon``, ``flags`` 0/8, ``min_eig_threshold``), whichever algorithm is selected."""
+        """Update Lucas-Kanade parameters (``reference`` 0 fixed / 2 incremental, ``win_size``,
+        ``max_level``, ``max_iter``, ``epsilon``, ``flags`` 0/8, ``min_eig_threshold``),
+        whichever algorithm is selected."""
         return self._update_tracking("lk", params, select=False)
 
     @command(record=False)

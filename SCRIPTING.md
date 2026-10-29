@@ -108,6 +108,8 @@ session.tracking_method / tracking_params # selected algorithm and its parameter
 session.set_tracking_method("lk", win_size=31)  # select + update its parameters
 session.set_tracking_params(win_size=31)  # update the selected algorithm's parameters
 session.track(method="lk", win_size=31)   # select, update and track in one call
+session.track(method="lk", reference=0)   # LK against the pass's first frame (no drift);
+                                          # 2 = previous frame (incremental, the default)
 
 # plugins
 session.plugin("mts_uniaxial")           # a plugin's commands (see "Plugins" below)
