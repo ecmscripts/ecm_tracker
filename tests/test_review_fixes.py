@@ -26,6 +26,7 @@ from plugins.mts_uniaxial.state import MtsProjectState, Step
 from plugins.pressure_strain.analysis import compute_principal_strains
 from tests.synthetic import make_sequence
 from tests.test_mts_uniaxial import make_mts_experiment
+from tests.windows import close_discarding
 
 
 def result(kind="photometric"):
@@ -54,7 +55,7 @@ class ReviewFixes(unittest.TestCase):
     def host(self):
         from app.gui.main_window import MainWindow
         host = MainWindow()
-        self.addCleanup(host.close)
+        self.addCleanup(close_discarding, host)
         self.addCleanup(host.deleteLater)
         folder = self.root / "images"
         folder.mkdir(exist_ok=True)

@@ -65,15 +65,15 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <h2><span class="num">01</span>Quick start &amp; workspace</h2>
 <p class="section-lead">A complete tracking run in five steps.</p>
 <ol class="steps">
-<li><strong>Open your images.</strong><p>Choose <strong>File → Open Directory…</strong> for a sequence, or <strong>Open Files…</strong> for selected images.</p></li>
-<li><strong>Choose the range.</strong><p>In the left <strong>Frame Range</strong> pane, set <strong>Reference</strong> and <strong>Last</strong>. Click the toolbar’s <strong>Reference</strong> button to show the starting image.</p></li>
+<li><strong>Open your images.</strong><p>Choose <strong>File → Open Directory…</strong> for a sequence, or <strong>Open Files…</strong> for selected images. You can also drop a folder or images onto the window.</p></li>
+<li><strong>Choose the range.</strong><p>On the <strong>timeline</strong> under the image, drag the blue brackets to set <strong>Reference</strong> and <strong>Last</strong> (or type them in the boxes above it). Click the toolbar’s <strong>Reference</strong> button to show the starting image.</p></li>
 <li><strong>Choose what to track.</strong><p>Use <strong>ROI → Define → Rectangle</strong> and drag around the specimen. Click <strong>Corners</strong> to find features, or <strong>Grid</strong> to seed regular points.</p></li>
-<li><strong>Run and inspect.</strong><p>Click the blue <strong>Run</strong> button. Move <strong>Current</strong> through the sequence and use <strong>Cleanup</strong> to preview and remove poor tracks.</p></li>
-<li><strong>Save your work, then export.</strong><p><strong>File → Save Trackers…</strong> preserves an editable tracking snapshot. The toolbar’s <strong>Export</strong> dropdown writes coordinates for analysis.</p></li>
+<li><strong>Run and inspect.</strong><p>Click the blue <strong>Run</strong> button. Scrub or play the timeline: its quality lanes show where tracking degrades. Use <strong>Cleanup</strong> to preview and remove poor tracks.</p></li>
+<li><strong>Save your work, then export.</strong><p><strong>File → Save Project</strong> (<kbd>Ctrl</kbd>+<kbd>S</kbd>) keeps everything in one file you can reopen later. The toolbar’s <strong>Export</strong> dropdown writes coordinates for analysis.</p></li>
 </ol>
 <div class="route-grid"><a class="route" href="#pairs"><strong>Two images?</strong>Align the pair before tracking.</a><a class="route" href="#mts"><strong>MTS experiment?</strong>Start in MTS Uniaxial.</a><a class="route" href="#pressure"><strong>Pressure logger?</strong>Add pressure after loading images.</a></div>
-<figure><a href="help-assets/workspace.png"><img src="help-assets/workspace.png" width="3200" height="1700" alt="ECM Tracker showing the toolbar, left Frame Range and Plugins pane, and a speckle image with an ROI and tracked points."></a><figcaption><strong>Your workspace.</strong> Tools are grouped across the top; frame controls and plugin launch buttons sit on the left. The status bar identifies the current image and tracked range.</figcaption></figure>
-<p>Drag the divider beside the image to resize or collapse the left pane; drag it back to reveal the controls. Its width is remembered. Launch analysis tools from the pane’s <strong>Plugins</strong> buttons. <strong>Manage plugins…</strong> under them (or the top <strong>Plugins</strong> menu) enables, disables, installs, and removes plugins.</p>
+<figure><a href="help-assets/workspace.png"><img src="help-assets/workspace.png" width="3200" height="1700" alt="ECM Tracker showing the toolbar, the left Plugins pane, a speckle image with an ROI and tracked points, and the frame timeline with its quality lanes underneath."></a><figcaption><strong>Your workspace.</strong> Tools are grouped across the top; plugin launch buttons sit on the left and the frame timeline under the image. The status bar identifies the current image and tracked range.</figcaption></figure>
+<p>Drag the divider beside the image to resize or collapse the left pane; drag it back to reveal it. Its width is remembered. Launch analysis tools from the pane’s <strong>Plugins</strong> buttons. <strong>Manage plugins…</strong> under them (or the top <strong>Plugins</strong> menu) enables, disables, installs, and removes plugins.</p>
 </section>
 
 <section id="loading">
@@ -81,14 +81,18 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <p><strong>Open Directory…</strong> reads supported images directly inside a folder; <strong>Open Files…</strong> uses your selection. Both sort names numerically, so <code>image_2</code> precedes <code>image_10</code>. Supported extensions are <strong>PNG, JPG/JPEG, BMP, and TIF/TIFF</strong>.</p>
 <p>Ordinary sequences must have matching image dimensions. Color and grayscale images are normalized internally; tracking uses grayscale. For two differently sized images, use <a href="#pairs">Open Image Pair…</a>. MTS uses acquisition-log order instead of filename sorting.</p>
 <h3 id="frames">Choose the tracking range</h3>
+<p>The <strong>timeline</strong> under the image shows every loaded frame. The shaded band between the two blue brackets is the tracked range; the dark playhead is the image you see.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Control</th><th scope="col">Purpose</th></tr></thead><tbody>
-<tr><td>Current</td><td>The displayed image. Browse freely, including outside the tracking range; tracked markers appear only inside that range.</td></tr>
-<tr><td>Reference</td><td>The first tracked image. Define the ROI and seed points here.</td></tr>
-<tr><td>Last</td><td>The final tracked image, included in the range.</td></tr>
+<tr><td>Playhead / Current</td><td>The displayed image. Click or drag anywhere on the timeline, turn the mouse wheel over it, or type the frame in <strong>Current</strong>. Browse freely, including outside the tracking range; tracked markers appear only inside that range.</td></tr>
+<tr><td>Left bracket / Reference</td><td>The first tracked image. Define the ROI and seed points here. Drag the bracket (the image follows it) or type the value.</td></tr>
+<tr><td>Right bracket / Last</td><td>The final tracked image, included in the range. <kbd>Esc</kbd> while dragging a bracket cancels the drag.</td></tr>
+<tr><td>Play, speed, loop</td><td><strong>Play</strong> (or <kbd>P</kbd>) steps through the tracked range when the current image is inside it, otherwise through the whole sequence, at the chosen frames per second. With loop on it starts over at the end. Scrubbing pauses.</td></tr>
 <tr><td>Reference / Prev / Next / Last</td><td>Toolbar buttons jump to a range endpoint or step one image. The left/right arrow keys step while the image canvas has focus.</td></tr>
 </tbody></table></div>
-<p>Use either a slider or its number field. Frame controls use <strong>zero-based indices</strong>: <code>0</code> is the first loaded image. In the status bar, <strong>Frame 1/N</strong> is a human-readable count; <strong>cut 0</strong> means the reference image within the tracked range.</p>
-<div class="callout warning"><span class="callout-label">Before changing the range</span>Reference and Last are locked while a tracking result exists. Use <strong>Track → Clear</strong> first. Changing Reference then clears the ROI and seed points; changing only Last keeps them.</div>
+<p>Frame controls use <strong>zero-based indices</strong>: <code>0</code> is the first loaded image. In the status bar, <strong>Frame 1/N</strong> is a human-readable count; <strong>cut 0</strong> means the reference image within the tracked range.</p>
+<div class="callout warning"><span class="callout-label">Changing the range</span>A tracking result belongs to its range, so changing Reference or Last discards it; moving Reference also clears the ROI and seed points (they are defined on the reference image). The app asks before either happens; changing only Last keeps the ROI and seeds.</div>
+<h3 id="quality-lanes">Per-frame quality lanes</h3>
+<p>After tracking, two lanes under the timeline summarize the tracked range frame by frame, each on its own scale. <strong>Valid points</strong> is the share of the active points still tracked validly (it can only fall: a lost point stays lost). <strong>Median FB error</strong> is the median distance between where the forward and the backward pass put the points in that frame; the last frame has no value because it seeds the backward pass. A sudden drop or spike shows where tracking degrades. Hover for exact values.</p>
 <details class="reference"><summary>Image validation and intensity conversion</summary><div class="detail-body"><p>Loading validates every image before replacing the sequence; you can cancel the progress dialog. Unreadable files or inconsistent dimensions prevent the new sequence from loading. Keep source images unchanged while working.</p><p>16-bit pixels are mapped to 8-bit by division by 257. Floating-point images in [0, 1] are scaled to [0, 255]; other floating values are clipped to that range. Alpha is discarded. This conversion is for display and tracking; originals are untouched.</p></div></details>
 </section>
 
@@ -211,23 +215,24 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 
 <section id="cleanup">
 <h2><span class="num">06</span>Cleanup &amp; undo</h2>
-<p>Open <strong>Track → Cleanup</strong>. Check a filter to enable it, then adjust its threshold while inspecting the live preview. A point must pass <strong>every enabled filter</strong> to survive.</p>
+<p>Open <strong>Track → Cleanup</strong>. Each filter shows a histogram of its metric over the <em>active</em> points. Click or drag in a histogram to set that filter’s threshold (this also turns the filter on), or type an exact value in the box beside it. Bars that would be removed turn red, and <strong>removes N</strong> tells how many points that filter alone would remove. A point must pass <strong>every enabled filter</strong> to survive; the count under the filters shows the combined result.</p>
 <div class="legend"><span><i class="dot green" aria-hidden="true"></i><strong>Green:</strong> would keep</span><span><i class="dot red" aria-hidden="true"></i><strong>Red:</strong> would drop</span></div>
-<figure><div class="figure-pair"><a href="help-assets/cleanup-controls.png"><img src="help-assets/cleanup-controls.png" width="1260" height="1044" loading="lazy" alt="Cleanup dialog with the maximum single-step distance filter enabled at 2.5 pixels and a count of 158 out of 160 points kept."></a><a href="help-assets/cleanup-preview.png"><img src="help-assets/cleanup-preview.png" width="600" height="996" loading="lazy" alt="Close-up of the image canvas with green retained tracks and red tracks rejected by the cleanup preview."></a></div><figcaption><strong>Preview before applying.</strong> The distance threshold keeps 158 of 160 points; the canvas crop shows the rejected tracks. Thresholds depend on the experiment; this is not a recommended universal value.</figcaption></figure>
+<figure><div class="figure-pair"><a href="help-assets/cleanup-controls.png"><img src="help-assets/cleanup-controls.png" width="1760" height="1138" loading="lazy" alt="Cleanup dialog with a histogram per filter; the maximum single-step filter is enabled at 2.5 pixels, its two rejected points shown as a red bar, and 158 of 160 points kept."></a><a href="help-assets/cleanup-preview.png"><img src="help-assets/cleanup-preview.png" width="600" height="996" loading="lazy" alt="Close-up of the image canvas with green retained tracks and red tracks rejected by the cleanup preview."></a></div><figcaption><strong>Preview before applying.</strong> The distance threshold keeps 158 of 160 points; the canvas crop shows the rejected tracks. Thresholds depend on the experiment; this is not a recommended universal value.</figcaption></figure>
+<p><strong>Suggest</strong> turns on the two forward–backward error filters at a robust outlier cutoff of the active points: the median plus three robust standard deviations (1.4826 × the median absolute deviation). It is a starting point to inspect, not a universal rule. <kbd>Enter</kbd> in a value box only commits the value; nothing is applied or reset until you click a button.</p>
 <p><strong>Apply cleanup</strong> removes previewed outliers from the active set. Closing the dialog only dismisses the preview; it does not apply it or reverse changes already applied. Excluded points stay in the underlying result.</p>
 <p><strong>Undo last cleanup</strong> restores the preceding active set, including exclusions made by Delete, Point Manager, or RANSAC. Loosening a threshold does not bring points back; undo the exclusion instead. Undo history ends when results are cleared, replaced, or reloaded.</p>
 <details class="reference"><summary>Every cleanup filter and control</summary><div class="detail-body">
 <div class="table-wrap"><table><thead><tr><th scope="col">Filter</th><th scope="col">Keeps points with…</th></tr></thead><tbody>
-<tr><td>Forward / Backward status failures</td><td>No more than the allowed number of invalid frames in the respective pass. Zero requires validity throughout that pass.</td></tr>
-<tr><td>Max / Mean OpenCV error</td><td>Forward photometric mismatch at or below the threshold. Available for standard LK error only.</td></tr>
-<tr><td>FB mean / FB max error</td><td>Forward–backward discrepancy at or below the threshold, in pixels.</td></tr>
-<tr><td>Distance (max single step)</td><td>Largest valid consecutive-frame displacement at or below the threshold, in pixels. This is not total displacement.</td></tr>
-<tr><td>Minimum LK eigenvalue (keep ≥)</td><td>Minimum valid forward quality at or above the threshold. Available in minimum-eigenvalue mode only.</td></tr>
-<tr><td>Drop points that leave image bounds</td><td>No valid forward position outside the image.</td></tr>
-<tr><td>Drop points that leave ROI bounds</td><td>No valid forward position outside the fixed reference ROI. Without a completed ROI, this excludes nothing.</td></tr>
+<tr><td>Forward / Backward failures (frames)</td><td>No more than the allowed number of invalid frames in the respective pass. Zero requires validity throughout that pass.</td></tr>
+<tr><td>Max / Mean photometric error</td><td>Forward photometric mismatch at or below the threshold. Shown for standard LK error only.</td></tr>
+<tr><td>FB mean / FB max error (px)</td><td>Forward–backward discrepancy at or below the threshold, in pixels.</td></tr>
+<tr><td>Max single step (px)</td><td>Largest valid consecutive-frame displacement at or below the threshold, in pixels. This is not total displacement.</td></tr>
+<tr><td>Min LK eigenvalue (keep ≥)</td><td>Minimum valid forward quality at or above the threshold. Shown in minimum-eigenvalue mode only.</td></tr>
+<tr><td>Drop points that leave the image</td><td>No valid forward position outside the image.</td></tr>
+<tr><td>Drop points that leave the ROI</td><td>No valid forward position outside the fixed reference ROI. Without a completed ROI, this excludes nothing.</td></tr>
 </tbody></table></div>
-<p><strong>Threshold</strong> is the cutoff. The <strong>max</strong> number box sets the slider’s scale, not a second filter; reducing it can clamp the threshold. Unchecked filters are ignored. Error-kind-incompatible filters are disabled.</p>
-<p><strong>Save parameters</strong> remembers the filters, thresholds, and scales for future cleanup dialogs. <strong>Reset thresholds</strong> returns to the dialog’s loaded defaults, or its most recently saved settings; without saved settings, filters start disabled. Reset does not undo applied exclusions.</p>
+<p>A histogram’s axis runs from 0 to the largest value, unless a few far outliers would squeeze everything else into the first bars; those (and points that never tracked) are then gathered in a separate bar at the right edge, marked <strong>+</strong> on the axis. Dragging past the axis keeps every finite value. Unchecked filters are ignored; filters that do not apply to the result’s error kind are not shown.</p>
+<p><strong>Save as defaults</strong> remembers the filters and thresholds for future cleanup dialogs. <strong>Reset</strong> returns to the dialog’s loaded defaults, or its most recently saved settings; without saved settings, filters start disabled. Reset does not undo applied exclusions. <strong>Undo last cleanup</strong> is available while there is something to undo.</p>
 </div></details>
 </section>
 
@@ -235,22 +240,30 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <h2><span class="num">07</span>Viewing &amp; display</h2>
 <p>The toolbar’s <strong>View</strong> group provides <strong>Zoom In</strong>, <strong>Zoom Out</strong>, <strong>Fit</strong>, <strong>Pan</strong>, and <strong>Display</strong>. A mouse wheel zooms around the pointer. Middle/right-drag pans; Pan mode or holding Space enables left-drag panning. Double-click fits the image.</p>
 <p>On a trackpad, two-finger scrolling pans; <kbd>Ctrl</kbd>+scroll (<kbd>⌘</kbd> on macOS) zooms. Native macOS pinch gestures also zoom. Right-click finishes a polygon or zone when its drawing tool is active, instead of panning.</p>
-<p>Open <strong>Display</strong> for <strong>Show trackers</strong>, marker size (radius, 1–15 screen pixels), opacity (0–100%), <strong>Show window-size box</strong>, and <strong>Show ROI</strong>. The green boxes around tracked points show the LK window used by the result. Built-in defaults show markers and ROI, with size 3 and opacity 100%; window boxes are off.</p>
-<p>Seeds are cyan; active, valid tracks are green, with short trails from their previous-frame positions. The ROI has a yellow outline. Red points indicate a cleanup/RANSAC preview; red rings indicate Point Manager selection.</p>
+<p>Open <strong>Display</strong> for <strong>Show trackers</strong>, marker size (radius, 1–15 screen pixels), opacity (0–100%), <strong>Color points by</strong>, <strong>Trails</strong>, <strong>Displacement arrows</strong> with their <strong>Arrow scale</strong>, <strong>Show window-size box</strong>, and <strong>Show ROI</strong>. The green boxes around tracked points show the tracking window used by the result. Built-in defaults show green markers with trails from the previous frame and the ROI, with size 3 and opacity 100%; arrows and window boxes are off.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Option</th><th scope="col">What it shows</th></tr></thead><tbody>
+<tr><td>Color points by: FB error</td><td>Each point’s mean forward–backward error, from light blue (small) to dark blue (large). Bad tracks stand out before you open Cleanup.</td></tr>
+<tr><td>Color points by: Displacement</td><td>Each point’s distance from its reference position in the shown frame.</td></tr>
+<tr><td>Trails</td><td>None, the step from the previous frame, or each point’s full trajectory from the reference frame.</td></tr>
+<tr><td>Displacement arrows</td><td>An arrow from each point’s reference position toward its current one, lengthened by <strong>Arrow scale</strong> (small motions are invisible at 1 ×).</td></tr>
+</tbody></table></div>
+<p>When points are colored, a key in the image’s lower-left corner gives the scale in pixels. The scale is fixed for the whole tracked range (so colors do not shift while you step through frames) and ends at a high percentile rather than the maximum, so one runaway point cannot wash out the rest; larger values take the darkest color (marked ≥ on the key).</p>
+<p>Seeds are cyan; active, valid tracks are green (or colored by the chosen quantity). The ROI has a yellow outline. During a cleanup or RANSAC preview, points are green (kept) or red (would drop), whatever the color option. Red rings indicate Point Manager selection.</p>
 <p>Changes preview live; Cancel restores the prior display. Save as defaults persists the displayed settings separately. These controls change appearance, not tracking data.</p>
 </section>
 
 <section id="export">
 <h2><span class="num">08</span>Save, reopen &amp; export</h2>
-<p class="section-lead">Save trackers to continue working. Export coordinates to use elsewhere.</p>
+<p class="section-lead">Save a project to continue working. Export coordinates to use elsewhere.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Action</th><th scope="col">What it preserves</th></tr></thead><tbody>
+<tr><td>Save Project / Save Project As…<br><code>.ecmproj</code></td><td>Everything needed to continue in one file: the image list (or the image pair and its alignment) with a content fingerprint, frame range and current frame, ROI, detection and tracker parameters, seeds and—when available—the full tracking result and active mask. Does not embed the images themselves or undo history.</td></tr>
 <tr><td>Save Trackers…<br><code>.npz</code></td><td>Seeds, ROI, frame range/current frame, detection and tracker parameters, and—when available—the full tracking result and active mask. Can save seeds before tracking. Does not embed source images or undo history.</td></tr>
 <tr><td>Save Pair Setup…<br><code>.ecmpair.json</code></td><td>The pair’s original source references and alignment, including pivot. Does not save points or tracking.</td></tr>
 <tr><td>Export → NumPy<br><code>.npy</code> + companions</td><td>Active, fully forward-valid coordinates, with accompanying frame-range and identity data.</td></tr>
 <tr><td>Export → CSV<br><code>.csv</code></td><td>One row per tracked frame, with its filename and interleaved x/y columns for retained points.</td></tr>
 </tbody></table></div>
-<p>To resume, open the same image sequence—or <strong>Open Pair Setup…</strong>—then choose <strong>File → Load Trackers…</strong>. Loading replaces current points/results after confirmation. The app checks frame count and, for current-format files, ordered image-content identity. A legacy file without identity information is explicitly reported.</p>
-<div class="callout warning"><span class="callout-label">Save before leaving</span>The core app does not automatically save your tracking session. Save before opening another sequence or quitting. Tracker snapshots do not save plugin-specific state such as affine zones. MTS has its own <a href="#mts-project">automatic project persistence</a>.</div>
+<p>To resume, choose <strong>File → Open Project…</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>), pick it from <strong>File → Open Recent</strong>, or drop the <code>.ecmproj</code> file onto the window. The images are reloaded and checked against the saved fingerprint, so a project is never applied to images that changed. A project stores image paths relative to itself, so keep it next to (or in a folder near) its images and move them together; if the project is moved on its own, the original absolute paths are tried. A tracker file can still be loaded onto an open sequence with <strong>File → Load Trackers…</strong> (or by dropping it); loading replaces current points/results after confirmation, and the app checks frame count and, for current-format files, ordered image-content identity. A legacy file without identity information is explicitly reported.</p>
+<div class="callout"><span class="callout-label">Your work is protected</span>An asterisk in the title bar marks unsaved seed points, tracking or cleanup. Before you quit or open other images, the app offers to save them. While there are unsaved changes, a recovery copy is written every minute; if ECM Tracker does not close normally, the next start offers to restore it. Projects and tracker files do not save plugin-specific state such as affine zones. MTS has its own <a href="#mts-project">automatic project persistence</a>.</div>
 <p>The toolbar <strong>Export</strong> dropdown offers NumPy and CSV. <strong>File → Export…</strong> and its shortcut export NumPy. Only active points valid in <em>every forward frame</em> are exported; the exported count can be lower than the active count. No fully valid points means Export is disabled.</p>
 <details class="reference"><summary>Coordinate formats, identities, and companion files</summary><div class="detail-body">
 <p>Coordinates are <strong>pixels</strong>, with origin at the upper-left pixel, x rightwards and y downwards. They are positions, not displacements or calibrated physical lengths. Frames run from Reference through Last inclusive; in pair mode they use the aligned crop’s coordinates.</p>
@@ -391,13 +404,16 @@ mts.export_measures()</code></pre>
 <p>Use <kbd>⌘</kbd> on macOS wherever <kbd>Ctrl</kbd> appears below. Navigation keys act on the focused control; click the image first for canvas shortcuts.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Shortcut</th><th scope="col">Action / context</th></tr></thead><tbody>
 <tr><td><kbd>Ctrl</kbd> + <kbd>O</kbd></td><td>Open directory.</td></tr>
-<tr><td><kbd>Ctrl</kbd> + <kbd>S</kbd> / <kbd>L</kbd></td><td>Save / load trackers.</td></tr>
+<tr><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd></td><td>Open project.</td></tr>
+<tr><td><kbd>Ctrl</kbd> + <kbd>S</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd></td><td>Save project / save project as.</td></tr>
+<tr><td><kbd>Ctrl</kbd> + <kbd>L</kbd></td><td>Load trackers onto the open images.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>E</kbd></td><td>Export NumPy coordinates.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>Q</kbd></td><td>Quit.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>+</kbd> / <kbd>−</kbd> / <kbd>0</kbd></td><td>Zoom in / out / fit the main image. Double-click also fits.</td></tr>
 <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Previous / next image when the main canvas has focus.</td></tr>
+<tr><td><kbd>P</kbd></td><td>Play / pause the sequence.</td></tr>
 <tr><td><kbd>N</kbd> / <kbd>R</kbd> / <kbd>C</kbd></td><td>Jump to Reference and begin polygon / rectangle / circle ROI.</td></tr>
-<tr><td><kbd>Esc</kbd></td><td>Cancel an unfinished ROI; in alignment, cancel pivot picking (otherwise cancel the dialog). Does not universally cancel plugin drawing.</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Cancel an unfinished ROI, or a timeline bracket drag; in alignment, cancel pivot picking (otherwise cancel the dialog). Does not universally cancel plugin drawing.</td></tr>
 <tr><td><kbd>Space</kbd> + drag</td><td>Temporary pan on the main or alignment canvas.</td></tr>
 <tr><td><kbd>Ctrl</kbd>-click / <kbd>Shift</kbd>-click</td><td>Toggle selection / extend a row range in Point Manager, including selection through the image.</td></tr>
 <tr><td>Arrow / <kbd>Shift</kbd> + arrow</td><td>Move destination 1 / 10 px on the alignment canvas.</td></tr>
@@ -405,7 +421,7 @@ mts.export_measures()</code></pre>
 <tr><td><kbd>F5</kbd> / <kbd>F9</kbd> / <kbd>Shift</kbd> + <kbd>F5</kbd></td><td>Script Editor: run script / run selection or line / stop.</td></tr>
 <tr><td><kbd>F1</kbd></td><td>Open help.</td></tr>
 </tbody></table></div>
-<p><strong>Mouse reminders:</strong> wheel to zoom; middle/right-drag to pan in the main view; right-drag or Space+drag in alignment. Right-click closes an ROI polygon; in Affine Zone Tool it closes the zone and continues drawing. Use Finish Zone to stop.</p>
+<p><strong>Mouse reminders:</strong> wheel to zoom (over the timeline: step frames); middle/right-drag to pan in the main view; right-drag or Space+drag in alignment. Right-click closes an ROI polygon; in Affine Zone Tool it closes the zone and continues drawing. Use Finish Zone to stop.</p>
 <p class="small">In this manual, Expand all references exposes technical details for your browser’s Find command (<kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>⌘</kbd>+<kbd>F</kbd>). Printing automatically includes reference panels.</p>
 </section>
 
@@ -414,7 +430,7 @@ mts.export_measures()</code></pre>
 <div class="table-wrap"><table><thead><tr><th scope="col">Symptom</th><th scope="col">What to check</th></tr></thead><tbody>
 <tr><td>Define, Corners, or Grid is unavailable</td><td>Load images. Define requires the reference image; Corners and Grid require a completed ROI and always detect on Reference. Add can seed manually without an ROI.</td></tr>
 <tr><td>Run or Export is unavailable</td><td>Run needs seeds. Export needs at least one active point valid throughout the forward pass. Undo excessive filtering or improve and rerun tracking.</td></tr>
-<tr><td>Reference / Last is locked</td><td>A tracking result exists. Save it, then use Track → Clear.</td></tr>
+<tr><td>Changing Reference / Last asks to discard work</td><td>A tracking result belongs to its range, and the ROI and seeds to the reference image. Save the project first if you may need them again, then confirm.</td></tr>
 <tr><td>Markers disappeared</td><td>Check Show trackers and opacity; display a frame within the tracked range. Seeds appear only at Reference. Failed/excluded points may be hidden.</td></tr>
 <tr><td>Image load fails</td><td>Check supported formats, readable files, and matching dimensions. Use pair mode for two differently sized images. If files changed on disk, reopen and retrack.</td></tr>
 <tr><td>Trackers or pair setup will not reopen</td><td>Open matching original images in the same order. Restore missing sources; ensure pair geometry matches. An identity mismatch prevents loading unrelated data.</td></tr>

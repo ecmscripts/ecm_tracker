@@ -97,6 +97,13 @@ session.exportable_mask() # active points valid on every frame (what exports wri
 session.export_npy(path) / session.export_csv(path)
 session.save_trackers(path) / session.load_trackers(path)
 
+# projects (.ecmproj: the image list + everything above, reopened and verified in one call)
+session.save_project(path)                # the session becomes that project
+session.open_project(path)                # reload the images, then restore range/ROI/seeds/result
+session.save_project_copy(path)           # a backup; not recorded, changes nothing
+session.project_path                      # the open project file (None: untitled)
+session.has_unsaved_changes               # seeds/result differ from the last save or load
+
 # parameters
 session.corner_params / grid_params / lk_params           # read (copies)
 session.set_corner_params(...) / set_grid_params(...) / set_lk_params(...)
@@ -112,6 +119,11 @@ session.set_tracking_params(win_size=31)  # update the selected algorithm's para
 session.track(method="lk", win_size=31)   # select, update and track in one call
 session.track(method="lk", reference=0)   # LK against the pass's first frame (no drift);
                                           # 2 = previous frame (incremental, the default)
+
+# display (cosmetic, never recorded)
+session.set_display_params(color_by="fb_error", trail="full", show_vectors=True, vector_scale=5)
+                                          # color_by: "uniform" / "fb_error" / "displacement"
+                                          # trail: "none" / "previous" / "full"
 
 # plugins
 session.plugin("mts_uniaxial")           # a plugin's commands (see "Plugins" below)

@@ -152,7 +152,16 @@ QPushButton:default {
     font-weight: 600;
 }
 QPushButton:default:hover { background: #1d4ed8; }
-QPushButton:disabled { background: #f0f1f3; color: #b3b9c0; border-color: #e3e6ea; }
+/* The main action of a dialog that deliberately has no default (Enter) button. */
+QPushButton#primaryButton {
+    background: #2563eb;
+    border-color: #2563eb;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#primaryButton:hover { background: #1d4ed8; }
+QPushButton:disabled,
+QPushButton#primaryButton:disabled { background: #f0f1f3; color: #b3b9c0; border-color: #e3e6ea; }
 
 /* Plugin launch buttons (side-pane card): read as a left-aligned list. */
 QPushButton#pluginButton { text-align: left; padding: 7px 12px; }

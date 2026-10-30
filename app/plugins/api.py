@@ -187,6 +187,14 @@ class PluginContext(EngineContext):
         """Show a transient message in the main-window status bar."""
         self._window.statusBar().showMessage(message, timeout)
 
+    def confirm_unsaved(self, action: str = "loading other images") -> bool:
+        """Before a window action replaces the session's images (an engine command that loads a
+        sequence): offer to save unsaved seed points, tracking and cleanup, like File -> Open
+        does. Asks Save / Discard / Cancel only when there is unsaved work; returns True to go
+        ahead, False if the user cancelled (or saving failed). ``action`` completes "Save the
+        changes before ...?"."""
+        return self._window._confirm_unsaved(action)
+
     def request_redraw(self) -> None:
         """Repaint the canvas (call after changing what your overlay draws)."""
         self._window.canvas.update()
@@ -229,8 +237,10 @@ class PluginContext(EngineContext):
         Order is preserved verbatim (no filename sort) — pass the paths in the exact order you
         want them indexed (e.g. acquisition-log order). Resets all downstream state (ROI, seed
         features, result, mask) and emits ``signals.sequence_changed``, just like File -> Open.
-        ``source_dir`` is remembered as the default save/open directory. Errors are shown in a
-        message box and return False. Engines use the raising ``ctx.session.load_sequence``.
+        ``source_dir`` is remembered as the default save/open directory. Like File -> Open, it
+        first offers to save unsaved work (False if the user cancels). Errors are shown in a
+        message box and return False. Engines use the raising ``ctx.session.load_sequence``
+        (a window calls :meth:`confirm_unsaved` before such a command).
         """
         return self._window.load_sequence_from_paths(list(paths), source_dir)
 

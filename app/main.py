@@ -65,6 +65,9 @@ def main() -> int:
     if startup_script:
         path, *args = startup_script
         QTimer.singleShot(0, lambda: window.scripting.run_file(path, args=args))
+    else:
+        # Offer the unsaved work of an instance that crashed (once the window is up).
+        QTimer.singleShot(0, window.offer_recovery)
     return app.exec()
 
 

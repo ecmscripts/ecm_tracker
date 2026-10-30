@@ -3,12 +3,39 @@ import logging
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPolygonF, QTransform
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QTransform,
+)
 from PySide6.QtWidgets import QWidget
 
+from app.core.quality import color_scale, displacement, max_displacement
+from app.gui.overlay_render import RAMP, LineLayer, arrow_polylines, ramp_bins, to_screen
 from app.models.project_state import ProjectState
 
 logger = logging.getLogger(__name__)
+
+KEPT_RGB = (0, 220, 0)  # tracked markers (and cleanup-preview keeps)
+DROP_RGB = (255, 60, 60)  # cleanup-preview drops
+TRAIL_OPACITY = 0.55  # trails recede behind the markers
+TRAIL_VERTICES = 96  # a full trajectory is drawn through at most this many frames
+EMPTY_HINT = ("Open a folder of images (Ctrl+O) or a project (Ctrl+Shift+O),\n"
+              "or drop a folder, images or a project file here.")
+
+
+def _trail_frames(cut: int) -> np.ndarray:
+    """Cut frames a full trajectory up to ``cut`` is drawn through (evenly thinned, both ends
+    kept), so a long sequence costs the same as a short one."""
+    if cut + 1 <= TRAIL_VERTICES:
+        return np.arange(cut + 1)
+    return np.unique(np.round(np.linspace(0, cut, TRAIL_VERTICES)).astype(int))
 
 
 def bgr_to_qimage(bgr: np.ndarray) -> QImage:
@@ -38,6 +65,7 @@ class CanvasView(QWidget):
         self._img_h = 0
         self._transform = QTransform()
         self._preview_keep_mask = None  # set by cleanup preview: bool (P,) over active points
+        self._scale_cache = (None, {})  # ((id(result), revision), {color mode: scale})
         # Plugin extension points (see app/plugins/api.py). Overlays are callables
         # fn(painter, canvas) drawn in screen space after the built-in overlays; the optional
         # interaction handler receives image-space mouse events while installed.
@@ -296,6 +324,8 @@ class CanvasView(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(30, 30, 30))
         if self._qimage.isNull():
+            painter.setPen(QColor(150, 154, 160))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, EMPTY_HINT)
             return
         self._transform = self._build_transform()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -365,10 +395,56 @@ class CanvasView(QWidget):
         for x, y in feats:
             painter.drawEllipse(self.image_to_screen(x, y), radius, radius)
 
+    def _color_values(self, mode: str, cut: int):
+        """``(per-point values, color scale)`` for a "color by" display mode. The scale is fixed
+        for the whole range (computed once per result and active set), so colors do not shift
+        while stepping through frames."""
+        state = self._state
+        result = state.result
+        # The revision advances whenever the result or the active set changes, so (id, revision)
+        # identifies them without keeping a discarded result alive.
+        key = (id(result), state.revision)
+        if self._scale_cache[0] != key:
+            self._scale_cache = (key, {})
+        scales = self._scale_cache[1]
+        active = state.active_mask if state.active_mask is not None else slice(None)
+        if mode == "fb_error":
+            values = result.fb_mean_error
+            if mode not in scales:
+                scales[mode] = color_scale(values[active])
+        else:  # displacement from the reference position
+            values = displacement(result, cut)
+            if mode not in scales:
+                scales[mode] = color_scale(max_displacement(result)[active])
+        return values, scales[mode]
+
+    def _point_groups(self, points: np.ndarray, cut: int):
+        """Split the drawn ``points`` into ``(rgb, point indices, ramp?)`` color groups: the
+        cleanup preview's kept/dropped, one uniform color, or bins of the color ramp."""
+        preview = self._preview_keep_mask
+        if preview is not None:
+            keep = np.asarray(preview, dtype=bool)[points]
+            return [(KEPT_RGB, points[keep], False), (DROP_RGB, points[~keep], False)]
+        mode = self._state.display_params["color_by"]
+        if mode == "uniform":
+            return [(KEPT_RGB, points, False)]
+        values, scale = self._color_values(mode, cut)
+        bins = ramp_bins(values[points], scale)
+        return [(RAMP[b], points[bins == b], True) for b in np.unique(bins)]
+
+    def _draw_layer(self, painter: QPainter, layer: LineLayer, opacity: float) -> None:
+        image = layer.image()
+        if image is not None:
+            painter.save()
+            painter.setOpacity(opacity)
+            painter.drawImage(QPointF(0, 0), image)
+            painter.restore()
+
     def _draw_tracked(self, painter: QPainter) -> None:
-        """Draw tracked positions for the current frame, with a motion trail from the previous
-        frame. Kept points are green; cleanup-preview drops are red; already-removed points are
-        not drawn."""
+        """Draw the current frame's tracked points: optional motion trails and displacement
+        arrows, then the markers. Markers are green, or colored by a per-point quantity (Display
+        dialog); during a cleanup preview kept points are green and points to drop red. Removed
+        points and points no longer validly tracked are not drawn."""
         state = self._state
         result = state.result
         if result is None or not state.current_in_range:
@@ -377,65 +453,98 @@ class CanvasView(QWidget):
         if not display["show_markers"]:
             return
         radius = display["marker_size"]
-        alpha = round(255 * display["marker_opacity"] / 100)
-        trail_alpha = round(140 * display["marker_opacity"] / 100)
-        show_box = display["show_window_box"]
-
+        opacity = display["marker_opacity"] / 100
         cut = state.global_to_cut(state.current_index)
-        coords = result.coords_fw[cut]
-        prev = result.coords_fw[cut - 1] if cut > 0 else None
-        valid = result.status_fw[cut].astype(bool)
-        prev_valid = result.status_fw[cut - 1].astype(bool) if cut > 0 else None
-        active = state.active_mask
-        preview = self._preview_keep_mask
+        coords = result.coords_fw
+        visible = result.status_fw[cut].astype(bool)
+        if state.active_mask is not None:
+            visible &= state.active_mask
+        groups = self._point_groups(np.flatnonzero(visible), cut)
+        transform = self._transform
 
-        # Marker/trail pens are constant per keep-state, so build them once rather than
-        # allocating a QColor/QPen/QBrush per point inside the loop.
-        def _pens(rgb):
-            c = QColor(*rgb)
-            c.setAlpha(alpha)
-            t = QColor(*rgb)
-            t.setAlpha(trail_alpha)
-            return QPen(c, 1), QBrush(c), QPen(t, 1)
+        # Validity is cumulative, so a point valid now was valid at every earlier frame too.
+        trail = display["trail"]
+        if trail != "none" and cut > 0:
+            frames = [cut - 1, cut] if trail == "previous" else _trail_frames(cut)
+            layer = LineLayer(self.width(), self.height(), self.devicePixelRatioF())
+            for rgb, points, _ in groups:
+                if points.size:
+                    path = coords[frames][:, points].transpose(1, 0, 2)  # (points, frames, 2)
+                    layer.polylines(to_screen(transform, path), rgb)
+            self._draw_layer(painter, layer, opacity * TRAIL_OPACITY)
+        if display["show_vectors"] and cut > 0:
+            layer = LineLayer(self.width(), self.height(), self.devicePixelRatioF())
+            for rgb, points, _ in groups:
+                if points.size:
+                    start = coords[0, points]
+                    tip = start + (coords[cut, points] - start) * display["vector_scale"]
+                    shafts, heads = arrow_polylines(to_screen(transform, start), to_screen(transform, tip))
+                    layer.polylines(shafts, rgb)
+                    layer.polylines(heads, rgb)
+            self._draw_layer(painter, layer, opacity)
 
-        kept_pen, kept_brush, kept_trail = _pens((0, 220, 0))
-        drop_pen, drop_brush, drop_trail = _pens((255, 60, 60))
-
-        box_pen = None
-        if show_box:
+        alpha = round(255 * opacity)
+        if display["show_window_box"]:
             # Use the win_size tracking actually used (recorded on the result), not the live
             # param, which the user may have edited after tracking without re-running. Legacy LK
             # results without one fall back to the live LK window; other algorithms may have none.
             fallback = state.lk_params["win_size"] if result.tracking_method == "lk" else 0
             half = (result.win_size or fallback) / 2.0
-            show_box = half > 0
-            box_color = QColor(0, 220, 0)
-            box_color.setAlpha(alpha)
-            box_pen = QPen(box_color, 1)
-
-        for p in range(result.n_points):
-            if active is not None and not active[p]:
-                continue
-            if not valid[p]:
-                continue
-            keep = True if preview is None else bool(preview[p])
-            pen, brush, trail_pen = (
-                (kept_pen, kept_brush, kept_trail) if keep
-                else (drop_pen, drop_brush, drop_trail)
-            )
-            x, y = coords[p][0], coords[p][1]
-            here = self.image_to_screen(x, y)
-            if show_box:
-                # The window box is an image-space region, so map its corners through the
-                # transform: it scales with zoom (unlike the constant-size markers).
-                tl = self.image_to_screen(x - half, y - half)
-                br = self.image_to_screen(x + half, y + half)
-                painter.setPen(box_pen)
+            if half > 0:
+                box_color = QColor(*KEPT_RGB)
+                box_color.setAlpha(alpha)
+                painter.setPen(QPen(box_color, 1))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(QRectF(tl, br))
-            if prev is not None and prev_valid[p]:
-                painter.setPen(trail_pen)
-                painter.drawLine(self.image_to_screen(prev[p][0], prev[p][1]), here)
-            painter.setPen(pen)
-            painter.setBrush(brush)
-            painter.drawEllipse(here, radius, radius)
+                for x, y in coords[cut, visible]:
+                    # The window box is an image-space region, so map its corners through the
+                    # transform: it scales with zoom (unlike the constant-size markers).
+                    painter.drawRect(QRectF(self.image_to_screen(x - half, y - half),
+                                            self.image_to_screen(x + half, y + half)))
+
+        ring = QColor(255, 255, 255, round(210 * opacity))
+        for rgb, points, on_ramp in groups:
+            if not points.size:
+                continue
+            color = QColor(*rgb)
+            color.setAlpha(alpha)
+            # A light ring keeps ramp colors legible on dark image regions.
+            painter.setPen(QPen(ring if on_ramp else color, 1))
+            painter.setBrush(QBrush(color))
+            for x, y in to_screen(transform, coords[cut, points]):
+                painter.drawEllipse(QPointF(float(x), float(y)), radius, radius)
+        if self._preview_keep_mask is None and display["color_by"] != "uniform":
+            self._draw_color_legend(painter, display["color_by"], cut)
+
+    def _draw_color_legend(self, painter: QPainter, mode: str, cut: int) -> None:
+        """A color-scale key in the lower-left corner for the "color by" display modes."""
+        _, scale = self._color_values(mode, cut)
+        title = "FB error (mean, px)" if mode == "fb_error" else "Displacement from reference (px)"
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        bar_w, bar_h, pad = 160, 9, 8
+        width = max(bar_w, metrics.horizontalAdvance(title)) + 2 * pad
+        height = pad + metrics.height() + 4 + bar_h + 2 + metrics.height() + pad - 2
+        box = QRectF(10, self.height() - height - 10, width, height)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 22, 26, 190))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QColor(240, 239, 236))
+        top = box.top() + pad
+        painter.drawText(QRectF(box.left() + pad, top, width - 2 * pad, metrics.height()),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        bar = QRectF(box.left() + pad, top + metrics.height() + 4, bar_w, bar_h)
+        gradient = QLinearGradient(bar.topLeft(), bar.topRight())
+        for i, rgb in enumerate(RAMP):
+            gradient.setColorAt(i / (len(RAMP) - 1), QColor(*rgb))
+        painter.setBrush(gradient)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRect(bar)
+        labels = QRectF(bar.left(), bar.bottom() + 2, bar_w, metrics.height())
+        painter.setPen(QColor(200, 200, 196))
+        painter.drawText(labels, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "0")
+        painter.drawText(labels, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"≥ {scale:.3g}")
+        painter.restore()

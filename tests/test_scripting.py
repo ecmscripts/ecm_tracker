@@ -28,6 +28,7 @@ from app.scripting import (
 )
 from app.scripting.executor import ScriptExecutor
 from tests.synthetic import make_sequence
+from tests.windows import close_discarding
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _APP = None
@@ -399,8 +400,8 @@ def test_gui_actions_record_a_replayable_macro():
 
     with patch.object(QFileDialog, "getExistingDirectory", return_value=folder):
         w._open_directory()
-    w._on_last_changed(9)  # slider drags coalesce; no change from 9 -> no-op
-    w._on_last_changed(8)
+    w._on_range_edited(0, 9)  # range edits coalesce; no change from 9 -> no-op
+    w._on_range_edited(0, 8)
     w._go_to_frame(0)
     w._begin_roi_definition("rectangle")
     tool = w.canvas._interaction
@@ -461,7 +462,7 @@ def test_console_drives_the_gui():
     seen = []
     w.signals.roi_changed.connect(lambda: seen.append("roi"))
     console.submit(f"session.open_directory({folder!r})")
-    assert w.state.has_sequence and w.current_slider.isEnabled()
+    assert w.state.has_sequence and w.timeline.isEnabled()
     assert not w.detect_corners_action.isEnabled()
     console.submit("session.set_roi_rectangle(60, 50, 240, 180)")
     assert seen == ["roi"] and w.detect_corners_action.isEnabled()
@@ -485,7 +486,7 @@ def test_console_drives_the_gui():
     console._set_input_text("")
     console.submit("a = 1\nb = a + 1")
     assert w.scripting.namespace["b"] == 2
-    w.close()
+    close_discarding(w)
 
 
 def test_editor_save_open_run_and_error_marking():

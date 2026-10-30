@@ -27,7 +27,8 @@ Kinds of session change, as passed to :meth:`PluginEngine.on_session_changed`.
 ``FRAME`` the displayed frame changed (navigation only); ``ROI``; ``SEEDS``; ``RESULT`` a
 tracking result was installed or discarded (resets the mask); ``MASK`` the active keep-mask
 changed; ``PARAMS`` detection/tracking parameters; ``DISPLAY`` marker display preferences;
-``PAIR`` image-pair editor settings.
+``PAIR`` image-pair editor settings; ``PROJECT`` the project file or the saved/unsaved state
+(a save, or a project opened).
 
 require_int(value, name: str)
 ``value`` as a Python ``int`` (numpy integers accepted); ``ValueError`` for anything else,
@@ -470,6 +471,13 @@ The :class:`PluginSignals` hub — connect to react to state changes.
   status(self, message: str, timeout: int=4000) -> None
 Show a transient message in the main-window status bar.
 
+  confirm_unsaved(self, action: str='loading other images') -> bool
+Before a window action replaces the session's images (an engine command that loads a
+sequence): offer to save unsaved seed points, tracking and cleanup, like File -> Open
+does. Asks Save / Discard / Cancel only when there is unsaved work; returns True to go
+ahead, False if the user cancelled (or saving failed). ``action`` completes "Save the
+changes before ...?".
+
   request_redraw(self) -> None
 Repaint the canvas (call after changing what your overlay draws).
 
@@ -503,8 +511,10 @@ Load an explicit, pre-ordered list of image paths as the active sequence.
 Order is preserved verbatim (no filename sort) — pass the paths in the exact order you
 want them indexed (e.g. acquisition-log order). Resets all downstream state (ROI, seed
 features, result, mask) and emits ``signals.sequence_changed``, just like File -> Open.
-``source_dir`` is remembered as the default save/open directory. Errors are shown in a
-message box and return False. Engines use the raising ``ctx.session.load_sequence``.
+``source_dir`` is remembered as the default save/open directory. Like File -> Open, it
+first offers to save unsaved work (False if the user cancels). Errors are shown in a
+message box and return False. Engines use the raising ``ctx.session.load_sequence``
+(a window calls :meth:`confirm_unsaved` before such a command).
 
   save_trackers(self, path: str) -> None
 Save the current reference points and (if tracked) the full result to ``path``.

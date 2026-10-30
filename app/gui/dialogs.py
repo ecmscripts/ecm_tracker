@@ -206,9 +206,24 @@ class TrackerDialog(QDialog):
         settings.update_section("tracking", {"method": method})
 
 
+COLOR_MODES = (("One color (green)", "uniform"), ("FB error", "fb_error"),
+               ("Displacement from reference", "displacement"))
+TRAIL_MODES = (("None", "none"), ("From the previous frame", "previous"),
+               ("Full trajectory", "full"))
+
+
+def _choice_box(choices, value) -> QComboBox:
+    box = QComboBox()
+    for label, choice in choices:
+        box.addItem(label, choice)
+    box.setCurrentIndex(max(0, box.findData(value)))
+    return box
+
+
 class DisplayDialog(QDialog):
-    """Adjust how tracker markers are drawn: visibility, size, opacity, and an optional
-    green box showing the Lucas-Kanade window size around each tracked point.
+    """Adjust how tracker markers are drawn: visibility, size, opacity, color (one color or a
+    scale by FB error / displacement), motion trails, displacement arrows, and an optional
+    green box showing the tracking window around each tracked point.
 
     Changes are applied live via the ``on_change`` callback (called with ``values()`` on every
     edit); the caller restores its snapshot if the dialog is cancelled.
@@ -236,17 +251,46 @@ class DisplayDialog(QDialog):
         self.show_roi = QCheckBox()
         self.show_roi.setChecked(bool(params["show_roi"]))
 
+        self.color_by = _choice_box(COLOR_MODES, params["color_by"])
+        self.color_by.setToolTip("Color tracked points by a per-point quantity, light (small) to "
+                                 "dark (large), with a key in the image's corner. The scale is "
+                                 "fixed over the tracked range.")
+        self.trail = _choice_box(TRAIL_MODES, params["trail"])
+        self.trail.setToolTip("Draw each point's path: the step from the previous frame, or "
+                              "its whole trajectory from the reference frame")
+        self.show_vectors = QCheckBox()
+        self.show_vectors.setChecked(bool(params["show_vectors"]))
+        self.show_vectors.setToolTip("An arrow from each point's reference position toward its "
+                                     "current one")
+        self.vector_scale = QDoubleSpinBox()
+        self.vector_scale.setRange(0.1, 100.0)
+        self.vector_scale.setDecimals(2)
+        self.vector_scale.setSingleStep(1.0)
+        self.vector_scale.setSuffix(" ×")
+        self.vector_scale.setValue(float(params["vector_scale"]))
+        self.vector_scale.setToolTip("Arrow length magnification: small motions are invisible "
+                                     "at 1 ×")
+        self.vector_scale.setEnabled(self.show_vectors.isChecked())
+        self.show_vectors.toggled.connect(self.vector_scale.setEnabled)
+
         form = QFormLayout(self)
         form.addRow("Show trackers", self.show_markers)
         form.addRow("Marker size", self._with_value_label(self.marker_size, "px"))
         form.addRow("Opacity", self._with_value_label(self.marker_opacity, "%"))
+        form.addRow("Color points by", self.color_by)
+        form.addRow("Trails", self.trail)
+        form.addRow("Displacement arrows", self.show_vectors)
+        form.addRow("Arrow scale", self.vector_scale)
         form.addRow("Show window-size box", self.show_window_box)
         form.addRow("Show ROI", self.show_roi)
 
-        for widget in (self.show_markers, self.show_window_box, self.show_roi):
+        for widget in (self.show_markers, self.show_window_box, self.show_roi, self.show_vectors):
             widget.toggled.connect(self._emit)
         for slider in (self.marker_size, self.marker_opacity):
             slider.valueChanged.connect(self._emit)
+        for box in (self.color_by, self.trail):
+            box.currentIndexChanged.connect(self._emit)
+        self.vector_scale.valueChanged.connect(self._emit)
 
         _add_buttons(self, form, self.values, "display")
 
@@ -272,6 +316,10 @@ class DisplayDialog(QDialog):
             marker_opacity=self.marker_opacity.value(),
             show_window_box=self.show_window_box.isChecked(),
             show_roi=self.show_roi.isChecked(),
+            color_by=self.color_by.currentData(),
+            trail=self.trail.currentData(),
+            show_vectors=self.show_vectors.isChecked(),
+            vector_scale=round(self.vector_scale.value(), 2),
         )
 
 

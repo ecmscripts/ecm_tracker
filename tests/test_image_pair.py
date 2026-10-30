@@ -23,6 +23,7 @@ from app.core.tracking import DEFAULT_LK, track
 from app.gui.main_window import MainWindow
 from app.gui.pair_alignment import ImagePairDialog, PairAlignmentDialog
 from app.plugins.api import PluginContext
+from tests.windows import close_discarding
 
 
 class ImagePairTests(unittest.TestCase):
@@ -52,7 +53,7 @@ class ImagePairTests(unittest.TestCase):
     def host(self, sequence):
         host = MainWindow()
         self.addCleanup(host.deleteLater)
-        self.addCleanup(host.close)
+        self.addCleanup(close_discarding, host)
         self.assertTrue(host._load_sequence_candidate(sequence, str(self.root)))
         return host
 

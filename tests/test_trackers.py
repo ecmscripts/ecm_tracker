@@ -20,6 +20,7 @@ from app.core.trackers import Param, TrackingAlgorithm
 from app.core.tracking import DEFAULT_LK, track
 from app.scripting import Session
 from tests.synthetic import make_sequence
+from tests.windows import close_discarding
 
 _APP = None
 
@@ -573,7 +574,7 @@ def _gui_run_replays_headless(method, configure):
     assert result.status_fw[-1].mean() > 0.9
     script = rec.script()
     w.session.stop_recording()
-    w.close()
+    close_discarding(w)
     assert f"session.track(\n    method='{method}'," in script, script
 
     replay = Session()

@@ -2,11 +2,11 @@ import math
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
-    QDialogButtonBox,
     QDoubleSpinBox,
     QGridLayout,
     QGroupBox,
@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
-    QSlider,
     QSpinBox,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -28,159 +28,333 @@ from app.core.cleanup import (
     BandFilter,
     Metrics,
     Thresholds,
+    build_mask,
     thresholds_to_dict,
 )
+from app.core.quality import robust_cutoff
 
 # Human-readable labels for each band filter.
 BAND_LABELS = {
-    "fw_failures": "Forward status failures",
-    "bw_failures": "Backward status failures",
-    "opencv_error": "Max OpenCV error",
-    "mean_error": "Mean OpenCV error",
-    "fb_mean": "FB mean error",
-    "fb_max": "FB max error",
-    "distance": "Distance (max single step)",
-    "min_eigenvalue": "Minimum LK eigenvalue (keep ≥)",
+    "fw_failures": "Forward failures (frames)",
+    "bw_failures": "Backward failures (frames)",
+    "opencv_error": "Max photometric error",
+    "mean_error": "Mean photometric error",
+    "fb_mean": "FB mean error (px)",
+    "fb_max": "FB max error (px)",
+    "distance": "Max single step (px)",
+    "min_eigenvalue": "Min LK eigenvalue (keep ≥)",
 }
+# The bands "Suggest" sets: the forward-backward errors are the primary quality signal.
+SUGGESTED_BANDS = ("fb_mean", "fb_max")
+FLOAT_DECIMALS = 6
 
-# Resolution of the float-metric sliders (integer count metrics use 0..cap directly).
-SLIDER_STEPS = 1000
+# Chart colors: kept points take the first categorical hue, points a filter would remove the
+# reserved "critical" status red (always paired with the row's "removes N" text).
+KEPT_COLOR = QColor("#2a78d6")
+REMOVED_COLOR = QColor("#d03b3b")
+IDLE_COLOR = QColor("#c3c8cf")  # filter disabled: the distribution only
+INK = QColor("#2b2f33")
+MUTED = QColor("#8a9099")
+GRID = QColor("#d6dade")
 
 
-def _finite_max(arr: np.ndarray, fallback: float = 1.0) -> float:
-    finite = arr[np.isfinite(arr)]
-    return float(finite.max()) if finite.size and finite.max() > 0 else fallback
+def _ceil(value: float, decimals: int = FLOAT_DECIMALS) -> float:
+    """Round up at ``decimals`` so a threshold shown in a spin box still keeps ``value``."""
+    scale = 10 ** decimals
+    return math.ceil(float(value) * scale - 1e-9) / scale
 
 
-class _BandRow(QWidget):
-    """Enable checkbox + a slider (the applied max threshold) + a live value readout + a "max"
-    box that sets the slider's full-scale. The spin/slider are greyed while the checkbox is off
-    and the filter is ignored; when enabled a point is kept iff metric <= the slider value.
+def _axis_max(values: np.ndarray) -> float:
+    """Histogram scale: the finite maximum, unless a few far outliers would squash everything
+    else into the first bins; then the 99th percentile (outliers go to the overflow bar)."""
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return 1.0
+    top = float(finite.max())
+    robust = float(np.percentile(finite, 99)) * 1.25
+    axis = top if top <= robust else robust
+    return axis if axis > 0 else (top if top > 0 else 1.0)
 
-    `self._hi` is the source of truth for the applied threshold: the slider derives it while
-    dragging, and editing the max box keeps it fixed (clamped to the new scale) by repositioning
-    the slider."""
+
+def _fmt(value: float) -> str:
+    return f"{value:.4g}"
+
+
+class MetricHistogram(QWidget):
+    """Distribution of one metric over the active points, with a draggable threshold.
+
+    Bars on the removed side of the threshold are red. Values beyond the axis (far outliers and
+    points that never tracked, +inf) share an overflow bar at the right edge. Pressing or
+    dragging in the plot emits ``thresholdPicked`` with the value under the mouse."""
+
+    thresholdPicked = Signal(float)
+
+    LABEL_H = 13  # bottom strip for the axis labels
+    OVERFLOW_W = 10  # overflow bar width (plus a gap)
+
+    def __init__(self, *, integer: bool, lower_bound: bool, axis_max: Optional[float] = None):
+        super().__init__()
+        self._integer = integer
+        self._lower_bound = lower_bound  # keep >= threshold (eigenvalue) instead of <=
+        self._fixed_axis = axis_max
+        self._values = np.zeros(0)
+        self._axis = axis_max or 1.0
+        self._threshold = 0.0
+        self._enabled = False
+        self._keep_all = 0.0  # the value meaning "keep every finite point" (drag past the axis)
+        self._dragging = False
+        self.setMinimumSize(180, 46)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    # ---- data -----------------------------------------------------------
+    def set_values(self, values: np.ndarray) -> None:
+        self._values = np.asarray(values, dtype=float)
+        self._axis = self._fixed_axis or _axis_max(self._values)
+        finite = self._values[np.isfinite(self._values)]
+        self._keep_all = float(finite.max()) if finite.size else 0.0
+        self.update()
+
+    def set_threshold(self, value: float, enabled: bool) -> None:
+        self._threshold, self._enabled = float(value), bool(enabled)
+        self.update()
+
+    def axis_max(self) -> float:
+        return self._axis
+
+    def removed(self, values: np.ndarray) -> np.ndarray:
+        """Which ``values`` this threshold would remove (the band's own rule)."""
+        if self._lower_bound:
+            return values < self._threshold
+        return ~(values <= self._threshold)  # +inf / NaN are removed by an enabled upper band
+
+    # ---- geometry -------------------------------------------------------
+    def _overflow(self) -> np.ndarray:
+        return self._values[~(self._values <= self._axis)]  # beyond the axis, inf and NaN too
+
+    def _plot_rect(self) -> QRectF:
+        right = self.OVERFLOW_W + 4 if self._overflow().size else 0
+        return QRectF(1, 2, max(1.0, self.width() - 2 - right), self.height() - self.LABEL_H - 3)
+
+    def _bins(self, width: float):
+        if self._integer:
+            top = int(math.ceil(self._axis))
+            step = max(1, int(math.ceil((top + 1) / max(1.0, width / 4))))
+            edges = np.arange(0, top + step + 1, step, dtype=float) - 0.5
+        else:
+            count = int(max(4, min(80, width // 5)))
+            edges = np.linspace(0.0, self._axis, count + 1)
+        inside = self._values[self._values <= self._axis]
+        counts, edges = np.histogram(inside, bins=edges)
+        return counts, edges
+
+    def _x_of(self, value: float, rect: QRectF, lo: float, hi: float) -> float:
+        return rect.left() + (value - lo) / (hi - lo) * rect.width() if hi > lo else rect.left()
+
+    def _value_at(self, x: float) -> float:
+        rect = self._plot_rect()
+        if x > rect.right():  # in the overflow area: past the axis
+            return self._axis if self._lower_bound else _ceil(self._keep_all)
+        counts, edges = self._bins(rect.width())
+        lo, hi = edges[0], edges[-1]
+        value = lo + (max(rect.left(), x) - rect.left()) / rect.width() * (hi - lo)
+        value = max(0.0, value)
+        return float(round(value)) if self._integer else value
+
+    # ---- input ----------------------------------------------------------
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.thresholdPicked.emit(self._value_at(event.position().x()))
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            self.thresholdPicked.emit(self._value_at(event.position().x()))
+            return
+        rect = self._plot_rect()
+        x = event.position().x()
+        if x > rect.right():
+            overflow = self._overflow()
+            never = int(np.isinf(overflow).sum() + np.isnan(overflow).sum())
+            text = f"> {_fmt(self._axis)}: {overflow.size} points"
+            if never:
+                text += f" ({never} without a valid value)"
+        else:
+            counts, edges = self._bins(rect.width())
+            i = int(np.clip(np.searchsorted(edges, self._value_at(x), side="right") - 1, 0, len(counts) - 1))
+            if self._integer:
+                lo, hi = int(math.ceil(edges[i])), int(math.floor(edges[i + 1]))
+                span = f"{lo}" if lo == hi else f"{lo}–{hi}"
+            else:
+                span = f"{_fmt(edges[i])}–{_fmt(edges[i + 1])}"
+            text = f"{span}: {int(counts[i])} points"
+        QToolTip.showText(event.globalPosition().toPoint(), text, self)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._dragging = False
+
+    # ---- painting -------------------------------------------------------
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#ffffff"))
+        rect = self._plot_rect()
+        counts, edges = self._bins(rect.width())
+        overflow = self._overflow()
+        tallest = max(int(counts.max()) if counts.size else 0, overflow.size, 1)
+        lo, hi = edges[0], edges[-1]
+
+        def bar_color(left_value, right_value):
+            if not self._enabled:
+                return IDLE_COLOR
+            middle = (left_value + right_value) / 2
+            gone = middle < self._threshold if self._lower_bound else middle > self._threshold
+            return REMOVED_COLOR if gone else KEPT_COLOR
+
+        def draw_bar(x0, x1, count, color):
+            if count <= 0:
+                return
+            height = max(2.0, count / tallest * rect.height())  # a lone outlier stays visible
+            gap = 1.0 if x1 - x0 >= 3 else 0.0
+            painter.fillRect(QRectF(x0, rect.bottom() - height, max(1.0, x1 - x0 - gap), height), color)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i, count in enumerate(counts):
+            x0 = self._x_of(edges[i], rect, lo, hi)
+            x1 = self._x_of(edges[i + 1], rect, lo, hi)
+            draw_bar(x0, x1, int(count), bar_color(edges[i], edges[i + 1]))
+        if overflow.size:
+            x0 = rect.right() + 4
+            if not self._enabled:
+                color = IDLE_COLOR
+            else:
+                color = REMOVED_COLOR if self.removed(overflow).any() else KEPT_COLOR
+            draw_bar(x0, x0 + self.OVERFLOW_W, overflow.size, color)
+
+        painter.setPen(QPen(GRID, 1))
+        painter.drawLine(QPointF(rect.left(), rect.bottom() + 0.5), QPointF(self.width() - 1, rect.bottom() + 0.5))
+
+        font = QFont(self.font())
+        font.setPixelSize(10)
+        painter.setFont(font)
+        painter.setPen(MUTED)
+        label_rect = QRectF(rect.left(), rect.bottom() + 1, rect.width(), self.LABEL_H)
+        painter.drawText(label_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "0")
+        right_label = str(int(round(self._axis))) if self._integer else _fmt(self._axis)
+        if overflow.size:
+            right_label += "  +"
+        painter.drawText(QRectF(0, label_rect.top(), self.width() - 1, self.LABEL_H),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right_label)
+
+        if self._enabled:
+            beyond = self._threshold > hi
+            x = rect.right() + 2 if beyond else self._x_of(min(max(self._threshold, lo), hi), rect, lo, hi)
+            painter.setPen(QPen(INK, 2))
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(INK)
+            painter.drawPolygon(QPolygonF([QPointF(x - 4, rect.top()), QPointF(x + 4, rect.top()),
+                                           QPointF(x, rect.top() + 5)]))
+
+
+class _BandRow(QObject):
+    """One band filter's controls (laid out by the dialog's grid): enable checkbox, histogram
+    with a draggable threshold, an exact-value box and the number of points this filter alone
+    would remove.
+
+    ``self._hi`` is the source of truth for the applied threshold: dragging in the histogram or
+    editing the box sets it, the box shows it rounded to its decimals."""
 
     changed = Signal()
 
-    def __init__(self, label: str, integer: bool, hi_cap: float, hi_initial: float):
-        super().__init__()
+    def __init__(self, label: str, values: np.ndarray, *, integer: bool, lower_bound: bool,
+                 axis_max: Optional[float] = None, parent=None):
+        super().__init__(parent)
         self._integer = integer
-        self._hi_cap = hi_cap  # hard ceiling the max box may be set to
-
+        self._values = np.asarray(values, dtype=float)
+        self.active_values = self._values  # the active points' values (what is plotted)
         self.enable = QCheckBox(label)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.value_label = QLabel()
-        self.value_label.setMinimumWidth(64)
-        self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
+        self.histogram = MetricHistogram(integer=integer, lower_bound=lower_bound, axis_max=axis_max)
+        self.histogram.set_values(self._values)
         if integer:
-            self.cap_box = QSpinBox()
-            self.cap_box.setRange(1, max(1, int(hi_cap)))
+            self.value_box = QSpinBox()
+            self.value_box.setRange(0, max(1, int(axis_max or BAND_CAP)))
         else:
-            self.cap_box = QDoubleSpinBox()
-            self.cap_box.setRange(0.0, float(hi_cap))
-            self.cap_box.setDecimals(6)
-            self.cap_box.setSingleStep(0.1)
-
-        self._set_cap_box(min(hi_initial, hi_cap))
-        self._hi = self._cap()  # default: full-scale -> keep every finite point
-        self._configure_slider_range()
-        self._sync_slider()
-        self._set_enabled(False)
+            self.value_box = QDoubleSpinBox()
+            self.value_box.setRange(0.0, BAND_CAP)
+            self.value_box.setDecimals(FLOAT_DECIMALS)
+            self.value_box.setSingleStep(0.1)
+        self.value_box.setKeyboardTracking(False)  # commit on Enter / focus-out, not per keystroke
+        self.value_box.setFixedWidth(118)
+        self.removes_label = QLabel()
+        self.removes_label.setMinimumWidth(92)
+        self.removes_label.setToolTip("Points this filter alone would remove")
+        self._hi = 0.0
 
         self.enable.toggled.connect(self._on_enable)
-        self.slider.valueChanged.connect(self._on_slider)
-        self.cap_box.valueChanged.connect(self._on_cap)
-
-    # ---- helpers --------------------------------------------------------
-    def _cap(self) -> float:
-        return float(self.cap_box.value())
-
-    def _set_cap_box(self, value: float) -> None:
-        if not self._integer:
-            # The box keeps a fixed number of decimals. Round the scale UP so a threshold at full
-            # scale still keeps the metric's maximum (rounding down would drop the worst point).
-            scale = 10 ** self.cap_box.decimals()
-            value = math.ceil(float(value) * scale - 1e-9) / scale
-        self.cap_box.blockSignals(True)
-        self.cap_box.setValue(int(round(value)) if self._integer else float(value))
-        self.cap_box.blockSignals(False)
-
-    def _configure_slider_range(self) -> None:
-        self.slider.blockSignals(True)
-        if self._integer:
-            self.slider.setRange(0, max(1, int(round(self._cap()))))
-            self.slider.setSingleStep(1)
-        else:
-            self.slider.setRange(0, SLIDER_STEPS)
-        self.slider.blockSignals(False)
-
-    def _sync_slider(self) -> None:
-        """Clamp self._hi to the current cap and position the slider to represent it."""
-        cap = self._cap()
-        self._hi = max(0.0, min(self._hi, cap))
-        if self._integer:
-            pos = int(round(self._hi))
-        else:
-            pos = 0 if cap <= 0 else int(round(self._hi / cap * SLIDER_STEPS))
-        self.slider.blockSignals(True)
-        self.slider.setValue(pos)
-        self.slider.blockSignals(False)
-        self._refresh_label()
-
-    def _hi_from_slider(self) -> float:
-        if self._integer:
-            return float(self.slider.value())
-        return self.slider.value() / SLIDER_STEPS * self._cap()
-
-    def _refresh_label(self) -> None:
-        self.value_label.setText(
-            str(int(round(self._hi))) if self._integer else f"{self._hi:.6g}"
-        )
-
-    def _set_enabled(self, on: bool) -> None:
-        self.slider.setEnabled(on)
-        self.cap_box.setEnabled(on)
-        self.value_label.setEnabled(on)
+        self.histogram.thresholdPicked.connect(self._on_picked)
+        self.value_box.valueChanged.connect(self._on_box)
 
     # ---- signal handlers ------------------------------------------------
     def _on_enable(self, checked: bool) -> None:
-        self._set_enabled(checked)
+        self._refresh()
         self.changed.emit()
 
-    def _on_slider(self, _value: int) -> None:
-        self._hi = self._hi_from_slider()
-        self._refresh_label()
+    def _on_picked(self, value: float) -> None:
+        if not self.enable.isEnabled():
+            return
+        self._hi = value
+        if not self.enable.isChecked():
+            self.enable.setChecked(True)  # a click in the plot turns the filter on (emits changed)
+            return
+        self._refresh()
         self.changed.emit()
 
-    def _on_cap(self, _value: float) -> None:
-        self._configure_slider_range()
-        self._sync_slider()  # keep self._hi (clamped to the new cap), reposition the slider
+    def _on_box(self, value) -> None:
+        self._hi = float(value)
+        self._refresh(update_box=False)
         self.changed.emit()
+
+    def _refresh(self, update_box: bool = True) -> None:
+        on = self.enable.isChecked()
+        if update_box:
+            self.value_box.blockSignals(True)
+            self.value_box.setValue(int(round(self._hi)) if self._integer else self._hi)
+            self.value_box.blockSignals(False)
+        self.value_box.setEnabled(on)
+        self.histogram.set_threshold(self._hi, on)
 
     # ---- threshold state ------------------------------------------------
     def band(self) -> BandFilter:
-        return BandFilter(self.enable.isChecked(), self._hi, self._cap())
+        # cap: the plotted scale, kept so persisted settings stay readable by older versions.
+        return BandFilter(self.enable.isChecked(), self._hi, self.histogram.axis_max())
 
     def set_band(self, band: BandFilter) -> None:
         self.enable.blockSignals(True)
         self.enable.setChecked(band.enabled)
         self.enable.blockSignals(False)
-        cap = band.cap if band.cap > 0 else self._cap()
-        self._set_cap_box(min(cap, self._hi_cap))
-        self._hi = band.hi
-        self._configure_slider_range()
-        self._sync_slider()
-        self._set_enabled(band.enabled)
+        self._hi = float(band.hi)
+        self._refresh()
+
+    def set_active(self, active: np.ndarray) -> None:
+        self.active_values = self._values[active]
+        self.histogram.set_values(self.active_values)
+
+    def set_removed(self, count: Optional[int]) -> None:
+        if count is None:
+            self.removes_label.setText("")
+        else:
+            self.removes_label.setText(f"removes {count}")
+            self.removes_label.setStyleSheet("color: #b42318;" if count else "color: #8a9099;")
 
 
 class CleanupDialog(QDialog):
-    """Max-threshold filters (slider + max box) with a live green/red preview and apply/undo/
-    reset actions, plus a Save button that persists the thresholds as defaults.
+    """Threshold filters with a histogram per metric, a live green/red canvas preview, per-filter
+    removal counts, suggested thresholds and apply/undo/reset/save-as-defaults actions.
 
     The dialog reports threshold state and emits action requests; the MainWindow owns the
-    active mask and undo stack and performs the actual mutations.
+    active mask and undo stack and performs the actual mutations (feeding back through
+    :meth:`update_preview`).
     """
 
     thresholdsChanged = Signal()
@@ -191,97 +365,130 @@ class CleanupDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Cleanup")
         self.setModal(False)
+        self._metrics = metrics
 
-        initial_hi = {
-            "fw_failures": metrics.n_frames,
-            "bw_failures": metrics.n_frames,
-            "opencv_error": _finite_max(metrics.max_err_fw),
-            "mean_error": _finite_max(metrics.mean_err_fw),
-            "fb_mean": _finite_max(metrics.fb_mean),
-            "fb_max": _finite_max(metrics.fb_max),
-            "distance": _finite_max(metrics.max_step),
-            "min_eigenvalue": 0.0,
+        applicable = {
+            name: ((name not in {"opencv_error", "mean_error"} or metrics.error_kind == "photometric")
+                   and (name != "min_eigenvalue" or (metrics.error_kind == "min_eigenvalue"
+                                                     and metrics.min_eigenvalue is not None)))
+            for name in BAND_METRICS
         }
-
-        # Data-driven baseline: every band disabled, scale + threshold at the metric's max
-        # (keep everything). Used as the Reset target and when no settings are saved.
+        # Data-driven baseline: every band disabled at "keep everything" (an upper band at the
+        # finite maximum, rounded up so the spin box keeps it; the eigenvalue band at 0). The
+        # Reset target, and the dialog's start when no defaults are saved.
         baseline = Thresholds()
         for name in BAND_METRICS:
-            setattr(baseline, name, BandFilter(False, initial_hi[name], (_finite_max(metrics.min_eigenvalue) if name == "min_eigenvalue" and metrics.min_eigenvalue is not None else max(initial_hi[name], 1e-6))))
-
+            if name == "min_eigenvalue":
+                hi = 0.0
+            else:
+                values = getattr(metrics, BAND_METRICS[name])
+                finite = values[np.isfinite(values)]
+                top = float(finite.max()) if finite.size else 0.0
+                hi = float(int(top)) if name in COUNT_BANDS else _ceil(top)
+            setattr(baseline, name, BandFilter(False, hi, BAND_CAP))
         if defaults is not None:
-            merged = Thresholds(
-                drop_left_image=defaults.drop_left_image,
-                drop_left_roi=defaults.drop_left_roi,
-            )
+            merged = Thresholds(drop_left_image=defaults.drop_left_image, drop_left_roi=defaults.drop_left_roi)
             for name in BAND_METRICS:
                 saved = getattr(defaults, name)
-                # A missing/sentinel cap falls back to the data-driven scale.
-                cap = saved.cap if 0 < saved.cap < BAND_CAP else getattr(baseline, name).cap
-                setattr(merged, name, BandFilter(saved.enabled, min(saved.hi, cap), cap))
+                setattr(merged, name, BandFilter(saved.enabled, saved.hi, saved.cap))
             self._defaults = merged
         else:
             self._defaults = baseline
+        for name in BAND_METRICS:
+            if not applicable[name]:
+                getattr(self._defaults, name).enabled = False
+
+        intro = QLabel("Each plot shows the active points. Drag in a plot or type a value to set "
+                       "the filter's threshold; red bars and red points on the image would be "
+                       "removed.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #5b6168;")
 
         grid = QGridLayout()
-        grid.addWidget(QLabel("threshold"), 0, 1)
-        grid.addWidget(QLabel("max"), 0, 4)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
         grid.setColumnStretch(1, 1)
         self._rows = {}
-        for i, name in enumerate(BAND_METRICS, start=1):
+        row_index = 0
+        for name in BAND_METRICS:
             integer = name in COUNT_BANDS
-            cap = metrics.n_frames if integer else BAND_CAP
-            row = _BandRow(BAND_LABELS[name], integer, cap, getattr(baseline, name).cap)
-            applicable = ((name not in {"opencv_error", "mean_error"} or metrics.error_kind == "photometric")
-                          and (name != "min_eigenvalue" or metrics.error_kind == "min_eigenvalue"))
-            if not applicable:
-                row.enable.setEnabled(False)
-                row.enable.setToolTip("Unavailable for this result's LK quality kind.")
-                getattr(self._defaults, name).enabled = False
+            values = getattr(metrics, BAND_METRICS[name])
+            if values is None:
+                values = np.zeros(metrics.n_points)
+            row = _BandRow(BAND_LABELS[name], values, integer=integer,
+                           lower_bound=name == "min_eigenvalue",
+                           axis_max=float(metrics.n_frames) if integer else None, parent=self)
             row.changed.connect(self.thresholdsChanged)
             setattr(self, name, row)
             self._rows[name] = row
-            grid.addWidget(row.enable, i, 0)
-            grid.addWidget(row.slider, i, 1)
-            grid.addWidget(row.value_label, i, 2)
-            grid.addWidget(QLabel("max"), i, 3)
-            grid.addWidget(row.cap_box, i, 4)
+            if not applicable[name]:
+                # e.g. photometric errors of an eigenvalue-quality result: kept (disabled) for
+                # thresholds(), never laid out.
+                row.enable.setEnabled(False)
+                continue
+            grid.addWidget(row.enable, row_index, 0)
+            grid.addWidget(row.histogram, row_index, 1)
+            grid.addWidget(row.value_box, row_index, 2)
+            grid.addWidget(row.removes_label, row_index, 3)
+            row_index += 1
 
-        self.drop_left_image = QCheckBox("Drop points that leave image bounds")
-        self.drop_left_roi = QCheckBox("Drop points that leave ROI bounds")
-        self.drop_left_image.toggled.connect(self.thresholdsChanged)
-        self.drop_left_roi.toggled.connect(self.thresholdsChanged)
+        self.drop_left_image = QCheckBox("Drop points that leave the image")
+        self.drop_left_roi = QCheckBox("Drop points that leave the ROI")
+        self._bool_labels = {}
+        for box in (self.drop_left_image, self.drop_left_roi):
+            box.toggled.connect(self.thresholdsChanged)
+            label = QLabel()
+            label.setMinimumWidth(92)
+            self._bool_labels[box] = label
+            grid.addWidget(box, row_index, 0, 1, 3)
+            grid.addWidget(label, row_index, 3)
+            row_index += 1
 
-        filters_box = QGroupBox("Filters (keep ≤ threshold, eigenvalue ≥; unchecked = ignored)")
+        filters_box = QGroupBox("Filters")
         box_layout = QVBoxLayout(filters_box)
+        box_layout.addWidget(intro)
         box_layout.addLayout(grid)
-        box_layout.addWidget(self.drop_left_image)
-        box_layout.addWidget(self.drop_left_roi)
 
         self.count_label = QLabel()
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        font = self.count_label.font()
+        font.setBold(True)
+        self.count_label.setFont(font)
 
-        reset_btn = QPushButton("Reset thresholds")
-        self._save_btn = QPushButton("Save parameters")
-        save_btn = self._save_btn
-        apply_btn = QPushButton("Apply cleanup")
-        undo_btn = QPushButton("Undo last cleanup")
+        suggest_btn = QPushButton("Suggest")
+        suggest_btn.setToolTip(
+            "Turn on the FB error filters at a robust outlier cutoff of the active points:\n"
+            "median + 3 × 1.4826 × MAD (median absolute deviation)."
+        )
+        reset_btn = QPushButton("Reset")
+        reset_btn.setToolTip("Return to the saved defaults (or keep-everything thresholds)")
+        self._save_btn = QPushButton("Save as defaults")
+        self.undo_btn = QPushButton("Undo last cleanup")
+        self.apply_btn = QPushButton("Apply cleanup")
+        self.apply_btn.setObjectName("primaryButton")
+        close_btn = QPushButton("Close")
+        # No default button: Enter in a value box only commits the value, never applies/resets.
+        for button in (suggest_btn, reset_btn, self._save_btn, self.undo_btn, self.apply_btn, close_btn):
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        suggest_btn.clicked.connect(self._on_suggest)
         reset_btn.clicked.connect(self._on_reset)
-        save_btn.clicked.connect(self._on_save)
-        apply_btn.clicked.connect(self.applyRequested)
-        undo_btn.clicked.connect(self.undoRequested)
+        self._save_btn.clicked.connect(self._on_save)
+        self.apply_btn.clicked.connect(self.applyRequested)
+        self.undo_btn.clicked.connect(self.undoRequested)
+        close_btn.clicked.connect(self.reject)
         buttons = QHBoxLayout()
-        for b in (reset_btn, save_btn, apply_btn, undo_btn):
+        for b in (suggest_btn, reset_btn, self._save_btn):
             buttons.addWidget(b)
-
-        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        close_box.rejected.connect(self.reject)
+        buttons.addStretch(1)
+        for b in (self.undo_btn, self.apply_btn, close_btn):
+            buttons.addWidget(b)
 
         layout = QVBoxLayout(self)
         layout.addWidget(filters_box)
         layout.addWidget(self.count_label)
         layout.addLayout(buttons)
-        layout.addWidget(close_box)
+        self.resize(880, self.sizeHint().height())
 
         self._apply_thresholds(self._defaults)
 
@@ -306,8 +513,41 @@ class CleanupDialog(QDialog):
             box.blockSignals(False)
         self.thresholdsChanged.emit()
 
+    def update_preview(self, active: np.ndarray, keep: np.ndarray, can_undo: bool) -> None:
+        """Show the current state: histograms of the ``active`` points, what each enabled filter
+        alone removes from them, the overall count for ``keep`` and whether Undo is possible."""
+        active = np.asarray(active, dtype=bool)
+        thr = self.thresholds()
+        for name, row in self._rows.items():
+            row.set_active(active)
+            band = getattr(thr, name)
+            alone = Thresholds(**{name: band}) if band.enabled else None
+            row.set_removed(None if alone is None else int((active & ~build_mask(self._metrics, alone)).sum()))
+        for box, flag in ((self.drop_left_image, "drop_left_image"), (self.drop_left_roi, "drop_left_roi")):
+            label = self._bool_labels[box]
+            if box.isChecked():
+                removed = int((active & ~build_mask(self._metrics, Thresholds(**{flag: True}))).sum())
+                label.setText(f"removes {removed}")
+                label.setStyleSheet("color: #b42318;" if removed else "color: #8a9099;")
+            else:
+                label.setText("")
+        self.set_counts(int((active & keep).sum()), int(active.sum()))
+        self.undo_btn.setEnabled(can_undo)
+
     def set_counts(self, kept: int, total: int) -> None:
         self.count_label.setText(f"Keeping {kept} / {total} points")
+
+    def _on_suggest(self) -> None:
+        changed = False
+        for name in SUGGESTED_BANDS:
+            row = self._rows[name]
+            cutoff = robust_cutoff(row.active_values)
+            if cutoff is None:
+                continue
+            row.set_band(BandFilter(True, _ceil(cutoff), row.band().cap))
+            changed = True
+        if changed:
+            self.thresholdsChanged.emit()
 
     def _on_reset(self) -> None:
         self._apply_thresholds(self._defaults)
@@ -321,4 +561,4 @@ class CleanupDialog(QDialog):
         self._defaults = self.thresholds()
         self._save_btn.setText("Saved ✓")
         # Context-object form: the timer is dropped if the dialog is deleted first.
-        QTimer.singleShot(1500, self._save_btn, lambda: self._save_btn.setText("Save parameters"))
+        QTimer.singleShot(1500, self._save_btn, lambda: self._save_btn.setText("Save as defaults"))

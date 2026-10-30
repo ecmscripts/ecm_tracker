@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import io
 import math
 import os
 from contextlib import contextmanager, nullcontext
@@ -51,11 +52,17 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from app.core import tracker_io, trackers
+from app.core import project_io, tracker_io, trackers
 from app.core.cleanup import Metrics, build_mask, compute_metrics, thresholds_from_filters
 from app.core.export import export, export_csv
 from app.core.feature_detection import regular_grid, shi_tomasi
-from app.core.image_pair import AlignedImagePairSequence, load_pair_setup, save_pair_setup
+from app.core.image_pair import (
+    AlignedImagePairSequence,
+    load_pair_setup,
+    pair_from_setup,
+    pair_setup_metadata,
+    save_pair_setup,
+)
 from app.core.image_sequence import ImageSequence, discover
 from app.core.pair_transform import PairAlignment
 from app.core.result import TrackerResult
@@ -81,6 +88,7 @@ MASK = "mask"  # active keep-mask changed on an existing result
 PARAMS = "params"  # detection / tracking parameters changed
 DISPLAY = "display"  # marker display preferences changed
 PAIR = "pair"  # aligned-pair editor settings changed without touching geometry
+PROJECT = "project"  # the project file or the saved/unsaved state changed (save, open)
 
 # ProgressCb: (done, total) -> True to cancel.
 ProgressCb = Callable[[int, int], bool]
@@ -416,6 +424,22 @@ class Session:
     @property
     def source_dir(self) -> Optional[str]:
         return self.state.source_dir
+
+    @property
+    def project_path(self) -> Optional[str]:
+        """The ``.ecmproj`` file the session was opened from or last saved to (None: untitled)."""
+        return self.state.project_path
+
+    @property
+    def busy(self) -> bool:
+        """True while a command runs (e.g. tracking, whose progress dialog pumps GUI events)."""
+        return self._depth > 0
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """True when seed points or a tracking result differ from the last save or load of a
+        project or tracker file."""
+        return self.state.has_unsaved_changes
 
     @property
     def is_image_pair(self) -> bool:
@@ -918,7 +942,9 @@ class Session:
     @command(record=False)
     def set_display_params(self, **params) -> dict:
         """Update marker display preferences (``show_markers``, ``marker_size``,
-        ``marker_opacity``, ``show_window_box``, ``show_roi``). Cosmetic; not recorded."""
+        ``marker_opacity``, ``show_window_box``, ``show_roi``; ``color_by`` = ``"uniform"``,
+        ``"fb_error"`` or ``"displacement"``; ``trail`` = ``"none"``, ``"previous"`` or
+        ``"full"``; ``show_vectors`` and their ``vector_scale``). Cosmetic; not recorded."""
         merged = _strict_params("display", validate_display, self.state.display_params, params)
         if merged != self.state.display_params:
             with self._change(DISPLAY):
@@ -1140,18 +1166,12 @@ class Session:
         return export_csv(result.coords_fw, mask, names, os.path.dirname(path), os.path.basename(path))
 
     # ============================================================ save / load
-    @command
-    def save_trackers(self, path) -> str:
-        """Save seeds, ROI, range, parameters and (if tracked) the full result + mask to one
-        ``.npz``; returns the written path."""
+    def _tracker_snapshot(self) -> dict:
+        """Keyword arguments of :func:`app.core.tracker_io.tracker_arrays` for the current state."""
         s = self.state
-        self._require_sequence()
-        if s.features is None or len(s.features) == 0:
-            raise SessionError("No reference points to save.")
         result = s.result
         arrays = None if result is None else {name: getattr(result, name) for name in tracker_io.RESULT_ARRAY_DTYPES}
-        return tracker_io.save_trackers(
-            path,
+        return dict(
             total_images=s.total_images,
             reference_index=s.reference_index,
             last_index=s.last_index,
@@ -1173,18 +1193,40 @@ class Session:
         )
 
     @command
+    def save_trackers(self, path) -> str:
+        """Save seeds, ROI, range, parameters and (if tracked) the full result + mask to one
+        ``.npz``; returns the written path. Without an open project file this marks the session
+        saved (with one, the project is the document: see :meth:`save_project`)."""
+        s = self.state
+        self._require_sequence()
+        if s.features is None or len(s.features) == 0:
+            raise SessionError("No reference points to save.")
+        written = tracker_io.save_trackers(path, **self._tracker_snapshot())
+        if s.project_path is None:
+            with self._change(PROJECT):
+                s.saved_revision = s.revision
+        return written
+
+    @command
     def load_trackers(self, path, *, expected_range=None) -> dict:
         """Overlay a tracker ``.npz`` onto the loaded sequence (it must be the same images);
         restores seeds, ROI, range, parameters, result and mask. Returns the loaded bundle."""
         s = self.state
         self._require_sequence()
         bundle = tracker_io.load_trackers(path)
-        if bundle["total_images"] != s.total_images:
+        self._check_bundle(bundle, s.sequence, expected_range)
+        self._apply_bundle(bundle, saved=s.project_path is None)
+        return bundle
+
+    @staticmethod
+    def _check_bundle(bundle: dict, sequence, expected_range=None) -> None:
+        """Refuse a loaded tracker snapshot that does not belong to ``sequence``."""
+        if bundle["total_images"] != len(sequence):
             raise ValueError(
                 f"This tracker file is for a {bundle['total_images']}-frame sequence, but the "
-                f"open sequence has {s.total_images} frames."
+                f"open sequence has {len(sequence)} frames."
             )
-        expected, actual = bundle.get("sequence_fingerprint"), s.sequence.fingerprint
+        expected, actual = bundle.get("sequence_fingerprint"), sequence.fingerprint
         if expected is not None and actual is not None and expected != actual:
             raise ValueError(
                 "This tracker file belongs to a different image sequence. The frame count "
@@ -1192,13 +1234,17 @@ class Session:
             )
         if expected_range is not None and tuple(expected_range) != (bundle["reference_index"], bundle["last_index"]):
             raise ValueError("Saved tracker range does not match the expected project reference.")
+
+    def _apply_bundle(self, bundle: dict, *, saved: bool) -> None:
+        """Install a checked tracker snapshot; ``saved`` marks it as the saved state."""
+        s = self.state
         candidate = (TrackerResult(reference_index=bundle["reference_index"],
                                    last_index=bundle["last_index"], win_size=bundle["win_size"],
                                    error_kind=bundle.get("error_kind", "unknown"),
                                    tracking_params=bundle.get("tracking_params", {}),
                                    tracking_method=bundle["tracking_method"],
                                    **bundle["result_arrays"]) if bundle["has_result"] else None)
-        with self._change(RANGE, SEEDS, ROI_KIND, RESULT, MASK, FRAME, PARAMS):
+        with self._change(RANGE, SEEDS, ROI_KIND, RESULT, MASK, FRAME, PARAMS, PROJECT):
             s.touch()
             s.undo_stack = []
             # tracker_io has already validated the complete frame-range invariant.
@@ -1209,13 +1255,140 @@ class Session:
             s.features = bundle["features"]
             s.result = candidate
             s.active_mask = bundle["active_mask"] if candidate is not None else None
-            # Parameters that produced this session (merged over built-ins, like ProjectState).
-            # Sets of algorithms not installed here are dropped; the result keeps its own copy.
-            for method, params in bundle["tracking_param_sets"].items():
-                if trackers.is_registered(method):
-                    s.tracking_param_sets[method] = trackers.get(method).validate(params)
+            self._restore_params(bundle["tracking_param_sets"], bundle["selected_tracking_method"],
+                                 bundle["shi_tomasi_params"], bundle["grid_params"])
             s.lk_params = validate_lk(bundle["lk_params"])
-            s.tracking_method = validate_tracking_method(bundle["selected_tracking_method"])
-            s.shi_tomasi_params = validate_shi_tomasi(bundle["shi_tomasi_params"])
-            s.grid_params = validate_grid(bundle["grid_params"])
-        return bundle
+            if saved:
+                s.saved_revision = s.revision
+
+    def _restore_params(self, param_sets: dict, method, shi_tomasi, grid) -> None:
+        """Saved detection/tracking parameters, merged over the built-ins (like ProjectState).
+        Sets of algorithms not installed here are dropped; a result keeps its own copy."""
+        s = self.state
+        for name, params in param_sets.items():
+            if trackers.is_registered(name):
+                s.tracking_param_sets[name] = trackers.get(name).validate(params)
+        s.tracking_method = validate_tracking_method(method)
+        s.shi_tomasi_params = validate_shi_tomasi(shi_tomasi)
+        s.grid_params = validate_grid(grid)
+
+    # ================================================================== projects
+    def _project_manifest(self, base_dir: str) -> dict:
+        """The ``project.json`` contents for the current state (paths relative to ``base_dir``)."""
+        s = self.state
+        sequence = self._require_sequence()
+        if sequence.fingerprint is None:
+            raise SessionError("The image sequence has not been verified yet.")
+        if isinstance(sequence, AlignedImagePairSequence):
+            spec = {"kind": "pair", "setup": pair_setup_metadata(sequence, base_dir),
+                    "sources": project_io.path_entry(sequence.paths, base_dir)}
+        else:
+            source_dir = s.source_dir or os.path.dirname(os.path.abspath(sequence.paths[0]))
+            spec = {"kind": "images", "images": project_io.path_entry(sequence.paths, base_dir),
+                    "source_dir": project_io.path_entry([source_dir], base_dir)}
+        spec["fingerprint"] = sequence.fingerprint
+        roi = s.roi if s.roi is not None and s.roi.is_complete else None
+        return {
+            "sequence": spec,
+            "frames": {"total": s.total_images, "reference": s.reference_index,
+                       "last": s.last_index, "current": s.current_index},
+            "roi": None if roi is None else [[float(x), float(y)] for x, y in roi.corners],
+            "parameters": {
+                "tracking_method": s.tracking_method,
+                "tracking_param_sets": {m: dict(p) for m, p in s.tracking_param_sets.items()},
+                "shi_tomasi": dict(s.shi_tomasi_params),
+                "grid": dict(s.grid_params),
+            },
+        }
+
+    def _write_project(self, path, **extra) -> str:
+        s = self.state
+        path = project_io.with_suffix(path)
+        manifest = {**self._project_manifest(os.path.dirname(path)), **extra}
+        has_seeds = s.features is not None and len(s.features) > 0
+        arrays = tracker_io.tracker_arrays(**self._tracker_snapshot()) if has_seeds else None
+        return project_io.write_project(path, manifest, arrays)
+
+    @command
+    def save_project(self, path) -> str:
+        """Save the whole session as a project file (``.ecmproj``): the image sequence (paths and
+        content fingerprint), frame range, ROI, parameters, seeds and, once tracked, the result
+        and cleanup mask. The session becomes that project; returns the written path."""
+        s = self.state
+        written = self._write_project(path)
+        with self._change(PROJECT):
+            s.project_path = written
+            s.saved_revision = s.revision
+        return written
+
+    def save_project_copy(self, path) -> str:
+        """Write the session to a project file without making it the session's project or
+        marking anything saved (backups, autosave). Not a command, so never recorded."""
+        return self._write_project(path, copy_of=self.state.project_path)
+
+    def _project_sequence(self, project, progress):
+        """``(sequence, source_dir)`` of a project: its images, validated and verified against the
+        saved fingerprint. The files next to the project are tried first, then the original
+        absolute paths (a project copied beside other images of the same names still opens
+        its own)."""
+        spec = project.manifest["sequence"]
+        base = project.base_dir
+        entry = spec["sources"] if spec["kind"] == "pair" else spec["images"]
+        error = None  # why a location could not be read (reported if none could)
+        for paths, relative in project_io.candidate_paths(entry, base):
+            try:
+                if spec["kind"] == "pair":
+                    sequence = pair_from_setup(dict(spec["setup"], sources=paths), base)
+                    source_dir = os.path.dirname(sequence.paths[0])
+                else:
+                    sequence = ImageSequence(paths)
+                    self.validate_sequence(sequence, progress)
+                    stored_dir = spec["source_dir"]
+                    source_dir = os.path.normpath(os.path.join(base, stored_dir["relative"][0])
+                                                  if relative else stored_dir["absolute"][0])
+            except (OSError, ValueError) as exc:  # unreadable, or a pair whose sources changed
+                error = error or exc
+                continue
+            if sequence.fingerprint == spec["fingerprint"] and len(sequence) == project.manifest["frames"]["total"]:
+                return sequence, source_dir
+            error = SessionError("The project's images changed since it was saved (their content "
+                                 "no longer matches the saved fingerprint).")
+        raise error
+
+    @command
+    def open_project(self, path, *, as_new: bool = False, progress: Optional[ProgressCb] = None) -> int:
+        """Open a project saved with :meth:`save_project`.
+
+        The images are reloaded and verified against the saved fingerprint, then the frame
+        range, ROI, seeds, parameters, tracking result and cleanup mask are restored. Nothing
+        changes if any of that fails. ``as_new`` opens the contents as a new, unsaved project
+        (no project path), as when restoring an autosave. Returns the number of frames."""
+        s = self.state
+        project = project_io.read_project(path)
+        manifest = project.manifest
+        sequence, source_dir = self._project_sequence(project, progress)
+        bundle = roi = None
+        if project.trackers is not None:
+            bundle = tracker_io.load_trackers(io.BytesIO(project.trackers))
+            self._check_bundle(bundle, sequence)
+        elif manifest["roi"] is not None:
+            roi = ROI([(float(x), float(y)) for x, y in manifest["roi"]])
+            if not roi.is_complete:
+                raise SessionError("The project's ROI is invalid.")
+        # Everything is verified: only now does the session change.
+        self.adopt_sequence(sequence, source_dir)
+        if bundle is not None:
+            self._apply_bundle(bundle, saved=False)
+        else:
+            frames, parameters = manifest["frames"], manifest["parameters"]
+            with self._change(RANGE, ROI_KIND, FRAME, PARAMS):
+                s.touch()
+                s.reference_index, s.last_index = frames["reference"], frames["last"]
+                s.set_current(frames["current"])
+                s.roi = roi
+                self._restore_params(parameters["tracking_param_sets"], parameters["tracking_method"],
+                                     parameters["shi_tomasi"], parameters["grid"])
+        with self._change(PROJECT):
+            s.project_path = None if as_new else project.path
+            s.saved_revision = None if as_new else s.revision
+        return len(sequence)

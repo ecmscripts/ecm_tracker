@@ -30,7 +30,7 @@ def capture(scratch):
     import numpy as np
     from PySide6.QtCore import QPointF, QRect, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
     from unittest.mock import patch
     from app.core.cleanup import BandFilter
     from app.core.image_pair import AlignedImagePairSequence, save_pair_setup, load_pair_setup
@@ -198,7 +198,9 @@ def capture(scratch):
     mts._on_export_measures()
     assert (Path(experiment["root"]) / "mts_uniaxial_project" / "measures.csv").is_file()
     mts.close()
-    host.close()
+    # The demonstration session is never saved: discard it when the window asks.
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
+        host.close()
     print("Workflow checks passed: tracking, cleanup/undo, snapshot, exports, pair setup, all three plugins.")
 
 

@@ -26,6 +26,7 @@ from app.core.tracking import DEFAULT_LK, track
 from app.gui.main_window import MainWindow
 from app.gui.pair_alignment import PairAlignmentDialog
 from app.plugins.api import PluginContext
+from tests.windows import close_discarding
 
 
 class PairDeformationTests(unittest.TestCase):
@@ -54,7 +55,7 @@ class PairDeformationTests(unittest.TestCase):
     def host(self, pair):
         host = MainWindow()
         self.addCleanup(host.deleteLater)
-        self.addCleanup(host.close)
+        self.addCleanup(close_discarding, host)
         self.assertTrue(host._load_sequence_candidate(pair, str(self.root)))
         return host
 

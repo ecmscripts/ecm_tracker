@@ -18,6 +18,7 @@ SECTIONS = [
     ("Cleanup", ["cleanup", "cleanup_mask", "remove_points", "apply_keep_mask", "undo_cleanup",
                  "metrics"]),
     ("Results", ["coords", "valid", "point_ids", "frame_indices", "exportable_mask"]),
+    ("Projects", ["save_project", "open_project", "save_project_copy"]),
     ("Export / save", ["export_npy", "export_csv", "save_trackers", "load_trackers"]),
     ("Plugins", ["plugin"]),
     ("Recording", ["start_recording", "stop_recording", "suspend_recording", "record_command"]),

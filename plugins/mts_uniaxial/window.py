@@ -506,6 +506,8 @@ class MtsUniaxialWindow(QWidget):
         if not root:
             QMessageBox.warning(self, "No root", "Open an experiment root folder first.")
             return
+        if not self.ctx.confirm_unsaved("loading the experiment"):  # it replaces the images
+            return
         resume = False
         if self.engine.has_project(root):  # offer to resume an existing project rather than overwrite it
             choice = QMessageBox.question(

@@ -41,8 +41,21 @@ def _reject_nonfinite(token):
     raise ValueError(f"Non-finite JSON number {token!r} is not supported")
 
 
-def save_trackers(
-    path,
+def save_trackers(path, **snapshot):
+    """Write a tracker session to ``path`` (a single ``.npz``); return the path written.
+
+    ``snapshot`` are the keyword arguments of :func:`tracker_arrays`; the file is validated
+    completely before it replaces a previously good one."""
+    path = os.fspath(path)
+    if not path.endswith(".npz"):
+        path += ".npz"
+    arrays = tracker_arrays(**snapshot)
+    with atomic_open(path, "wb") as f:
+        np.savez(f, **arrays)
+    return path
+
+
+def tracker_arrays(
     *,
     total_images,
     reference_index,
@@ -63,7 +76,7 @@ def save_trackers(
     selected_tracking_method=None,
     tracking_param_sets=None,
 ):
-    """Write a tracker session to ``path`` (a single ``.npz``); return the path written.
+    """The validated ``.npz`` entries of a tracker session (see :func:`save_trackers`).
 
     ``features`` is the ``(P, 2)`` reference-frame seed array (required). ``result_arrays``
     is a dict of the eight :class:`TrackerResult` arrays, or ``None`` when tracking hasn't
@@ -75,10 +88,6 @@ def save_trackers(
     ``sequence_fingerprint`` is the validated ordered image-content identity and is required for
     v2 files, preventing same-length sessions from being applied to a different experiment.
     """
-    path = os.fspath(path)
-    if not path.endswith(".npz"):
-        path += ".npz"
-
     for name, value in (("total_images", total_images), ("reference_index", reference_index),
                         ("last_index", last_index), ("current_index", current_index), ("win_size", win_size)):
         if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
@@ -132,10 +141,8 @@ def save_trackers(
         @property
         def files(self):
             return list(self)
-    _parse(meta, Bundle(arrays))  # Validate before replacing a previously good file.
-    with atomic_open(path, "wb") as f:
-        np.savez(f, **arrays)
-    return path
+    _parse(meta, Bundle(arrays))  # Validate before anything is written.
+    return arrays
 
 
 def load_trackers(path):

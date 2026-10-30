@@ -3,9 +3,11 @@ import os
 import sys
 from contextlib import contextmanager
 
+import time
+
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,21 +20,21 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QProgressDialog,
-    QSlider,
-    QSpinBox,
     QSplitter,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from app.core import settings, trackers
+from app.core import project_io, settings, trackers
 from app.gui.icon_loader import ACCENT, load_icon
 from app.core.cleanup import build_mask, filters_from_thresholds, thresholds_from_dict
 from app.core.image_sequence import discover
-from app.core.image_pair import AlignedImagePairSequence
+from app.core.image_pair import SETUP_SUFFIX, AlignedImagePairSequence
 from app.core.pair_transform import PairAlignment
+from app.core.quality import frame_quality
 from app.core.roi import ROI
+from app.gui import autosave
 from app.gui.canvas_view import CanvasView
 from app.gui.point_tools import AddPointsTool, DeletePointsTool, snap
 from app.gui.pair_alignment import ImagePairDialog, PairAlignmentDialog
@@ -41,6 +43,7 @@ from app.gui.roi_tools import CircleTool, NGonTool, RectangleTool
 from app.gui.cleanup_dialog import CleanupDialog
 from app.gui.dialogs import CornerDetectionDialog, DisplayDialog, GridDialog, TrackerDialog
 from app.gui.scripting.host import ScriptingHost
+from app.gui.timeline import TimelinePanel
 from app.models.project_state import ProjectState
 from app.plugins.api import PluginSignals
 from app.plugins.manager import PluginManager
@@ -50,6 +53,7 @@ from app.scripting.session import (
     MASK,
     PAIR,
     PARAMS,
+    PROJECT,
     RANGE,
     RESULT,
     ROI_KIND,
@@ -59,6 +63,10 @@ from app.scripting.session import (
     Session,
     StaleResultError,
 )
+
+MAX_RECENT = 10  # File -> Open Recent entries
+# What File -> Open Recent / drag-and-drop can open, by kind.
+RECENT_KINDS = ("project", "folder", "pair_setup")
 
 # Plugin signals emitted after a session change, in this order (``frame_changed`` comes last).
 _KIND_SIGNALS = (
@@ -76,63 +84,26 @@ def _alignment_kwargs(alignment: PairAlignment) -> dict:
     return {k: v for k, v in alignment.metadata().items() if v != default[k] or k == "translation"}
 
 
-class LabeledSlider(QWidget):
-    """A label + horizontal slider + spinbox kept in sync.
+def classify_drop(paths):
+    """What a list of dropped local paths opens: ``(kind, payload)`` or ``None``.
 
-    `valueChanged` fires only on user interaction; `setValue`/`setRange` are programmatic and
-    do not emit, which avoids reentrant update loops between interdependent sliders.
-    """
-
-    valueChanged = Signal(int)
-
-    def __init__(self, label: str, parent=None):
-        super().__init__(parent)
-        self._label = QLabel(label)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.spin = QSpinBox()
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        row.addWidget(self.slider, stretch=1)
-        row.addWidget(self.spin)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        layout.addWidget(self._label)
-        layout.addLayout(row)
-
-        self.slider.valueChanged.connect(self._on_slider)
-        self.spin.valueChanged.connect(self._on_spin)
-        self.setEnabled(False)
-
-    def _on_slider(self, value: int) -> None:
-        self.spin.blockSignals(True)
-        self.spin.setValue(value)
-        self.spin.blockSignals(False)
-        self.valueChanged.emit(value)
-
-    def _on_spin(self, value: int) -> None:
-        self.slider.blockSignals(True)
-        self.slider.setValue(value)
-        self.slider.blockSignals(False)
-        self.valueChanged.emit(value)
-
-    def setRange(self, low: int, high: int) -> None:
-        for widget in (self.slider, self.spin):
-            widget.blockSignals(True)
-            widget.setRange(low, high)
-            widget.blockSignals(False)
-
-    def setValue(self, value: int) -> None:
-        for widget in (self.slider, self.spin):
-            widget.blockSignals(True)
-            widget.setValue(value)
-            widget.blockSignals(False)
-
-    def value(self) -> int:
-        return self.slider.value()
+    One folder, project, pair setup or tracker file opens that; one or more images open as a
+    sequence. Anything else (several folders, mixed files) is refused."""
+    if len(paths) == 1:
+        path = paths[0]
+        lower = path.lower()
+        if os.path.isdir(path):
+            return "folder", path
+        if lower.endswith(project_io.SUFFIX):
+            return "project", path
+        if lower.endswith(SETUP_SUFFIX):
+            return "pair_setup", path
+        if lower.endswith(".npz"):
+            return "trackers", path
+    files = [p for p in paths if os.path.isfile(p)]
+    if files and len(files) == len(paths) and len(discover(files)) == len(files):
+        return "files", files
+    return None
 
 
 class MainWindow(QMainWindow):
@@ -162,23 +133,19 @@ class MainWindow(QMainWindow):
         self._cleanup_metrics = None
         self._preview_keep = None
         self._point_manager = None
+        self._save_as_default = None  # suggested Save Project As path (a restored autosave's origin)
+        self._scripts_running = False  # console/editor code is running: controls are locked
 
-        self.current_slider = LabeledSlider("Current")
-        self.reference_slider = LabeledSlider("Reference")
-        self.last_slider = LabeledSlider("Last")
-        self.current_slider.valueChanged.connect(self._on_current_changed)
-        self.reference_slider.valueChanged.connect(self._on_reference_changed)
-        self.last_slider.valueChanged.connect(self._on_last_changed)
+        # ---- timeline under the canvas: scrub, range, playback, quality --------
+        self.timeline = TimelinePanel()
+        self.timeline.frameRequested.connect(self._on_timeline_frame)
+        self.timeline.rangeEdited.connect(self._on_range_edited)
+        self.timeline.playToggled.connect(self._toggle_playback)
+        self._play_timer = QTimer(self)
+        self._play_timer.setSingleShot(True)
+        self._play_timer.timeout.connect(self._play_step)
 
         # ---- left pane: titled cards --------------------------------------
-        range_card = QGroupBox("Frame Range")
-        range_layout = QVBoxLayout(range_card)
-        range_layout.setContentsMargins(10, 8, 10, 10)
-        range_layout.setSpacing(8)
-        range_layout.addWidget(self.current_slider)
-        range_layout.addWidget(self.reference_slider)
-        range_layout.addWidget(self.last_slider)
-
         plugins_card = QGroupBox("Plugins")
         plugins_layout = QVBoxLayout(plugins_card)
         plugins_layout.setContentsMargins(10, 8, 10, 10)
@@ -188,14 +155,19 @@ class MainWindow(QMainWindow):
         pane_layout = QVBoxLayout(self.side_pane)
         pane_layout.setContentsMargins(8, 8, 8, 8)
         pane_layout.setSpacing(10)
-        pane_layout.addWidget(range_card)
         pane_layout.addWidget(plugins_card)
         pane_layout.addStretch(1)  # cards hug the top; future cards stack downward
 
-        # ---- splitter as central widget: [pane | canvas] ------------------
+        # ---- splitter as central widget: [pane | canvas over timeline] -------
+        workspace = QWidget()
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+        workspace_layout.addWidget(self.canvas, stretch=1)
+        workspace_layout.addWidget(self.timeline)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.side_pane)
-        self.splitter.addWidget(self.canvas)
+        self.splitter.addWidget(workspace)
         self.splitter.setStretchFactor(0, 0)   # pane keeps its size on window resize
         self.splitter.setStretchFactor(1, 1)   # canvas absorbs extra space
         self.splitter.setCollapsible(0, True)  # pane can be dragged shut
@@ -246,6 +218,18 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(key), self)
             sc.activated.connect(lambda shape=shape: self._begin_roi_on_reference(shape))
             self._roi_shape_shortcuts.append(sc)
+        # p: play / pause the sequence (window-scoped, like n/r/c).
+        self._play_shortcut = QShortcut(QKeySequence(Qt.Key.Key_P), self)
+        self._play_shortcut.activated.connect(self._toggle_playback)
+
+        # Folders, images, projects, pair setups and tracker files can be dropped on the window.
+        self.setAcceptDrops(True)
+        # Crash recovery: a copy of unsaved work every minute (never while a command or script
+        # runs: the state may be mid-change then).
+        self.autosave = autosave.Autosave(
+            self.session, self._can_autosave, parent=self)
+        self.autosave.failed.connect(lambda message: self.statusBar().showMessage(message, 8000))
+        self.autosave.start()
 
         # Discover installed plugins; populate the pane launch buttons + the utility menu.
         self.plugin_manager = PluginManager(self)
@@ -255,10 +239,18 @@ class MainWindow(QMainWindow):
 
         self._update_status()
         self._update_tool_states()
+        self._update_window_title()
 
     # ---- menus ----------------------------------------------------------
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
+        open_project = file_menu.addAction("Open P&roject...")
+        open_project.setShortcut("Ctrl+Shift+O")
+        open_project.triggered.connect(self._open_project)
+        self._recent_menu = file_menu.addMenu("Open &Recent")
+        self._recent_menu.setToolTipsVisible(True)
+        self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
+        file_menu.addSeparator()
         open_dir = file_menu.addAction("Open &Directory...")
         open_dir.setShortcut("Ctrl+O")
         open_dir.triggered.connect(self._open_directory)
@@ -269,8 +261,14 @@ class MainWindow(QMainWindow):
         self.save_pair_setup_action = file_menu.addAction("Save Pair Setup...")
         self.save_pair_setup_action.triggered.connect(self._save_pair_setup)
         file_menu.addSeparator()
+        self.save_project_action = file_menu.addAction("&Save Project")
+        self.save_project_action.setShortcut("Ctrl+S")
+        self.save_project_action.triggered.connect(self._save_project)
+        self.save_project_as_action = file_menu.addAction("Save Project &As...")
+        self.save_project_as_action.setShortcut("Ctrl+Shift+S")
+        self.save_project_as_action.triggered.connect(self._save_project_as)
+        file_menu.addSeparator()
         self.save_trackers_action = file_menu.addAction("Save &Trackers...")
-        self.save_trackers_action.setShortcut("Ctrl+S")
         self.save_trackers_action.triggered.connect(self._save_trackers)
         self.load_trackers_action = file_menu.addAction("&Load Trackers...")
         self.load_trackers_action.setShortcut("Ctrl+L")
@@ -547,18 +545,234 @@ class MainWindow(QMainWindow):
         outer.addWidget(caption)
         return box
 
+    # ---- projects & unsaved work ------------------------------------------
+    def _confirm_unsaved(self, action: str) -> bool:
+        """Before replacing or closing the session: True to go ahead. With unsaved work, asks
+        Save / Discard / Cancel (Save runs Save Project and goes ahead only if it succeeded)."""
+        if not self.session.has_unsaved_changes:
+            return True
+        name = os.path.basename(self.state.project_path) if self.state.project_path else "this session"
+        answer = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            f"Save the changes to {name} before {action}?\n\n"
+            "Seed points, tracking and cleanup that are not saved will be lost.",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            return self._save_project()
+        return answer == QMessageBox.StandardButton.Discard
+
+    def _can_autosave(self) -> bool:
+        """The state is consistent: no command or script runs, and no ROI is half drawn (it
+        temporarily replaces the real ROI in the state)."""
+        return not (self.session.busy or self.scripting.busy or self.define_roi_action.isChecked())
+
+    def _open_project(self) -> None:
+        if not self._confirm_unsaved("opening another project"):
+            return
+        start = os.path.dirname(self.state.project_path or "") or self.state.source_dir or ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Project", start, f"ECM Tracker project (*{project_io.SUFFIX})")
+        if path:
+            self._open_project_file(path)
+
+    def _open_project_file(self, path) -> bool:
+        if self._run_load(self.session.open_project, path):
+            self._save_as_default = None
+            self._remember_recent("project", self.state.project_path)
+            self.statusBar().showMessage(f"Opened {os.path.basename(path)}", 5000)
+            return True
+        return False
+
+    def _save_project(self) -> bool:
+        """Save to the open project file, or ask where (Save As). True if saved."""
+        if self.state.project_path is None:
+            return self._save_project_as()
+        return self._write_project(self.state.project_path)
+
+    def _save_project_as(self) -> bool:
+        if not self.state.has_sequence:
+            return False
+        if self.state.project_path:
+            default = self.state.project_path
+        elif self._save_as_default:
+            default = self._save_as_default
+        else:
+            folder = self.state.source_dir or os.path.dirname(self.state.sequence.paths[0])
+            default = os.path.join(folder, os.path.basename(os.path.normpath(folder)) + project_io.SUFFIX)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Project As", default, f"ECM Tracker project (*{project_io.SUFFIX})")
+        return bool(path) and self._write_project(path)
+
+    def _write_project(self, path) -> bool:
+        # A half-drawn ROI temporarily replaces the real one in the state: never save that.
+        self._cancel_roi_definition()
+        try:
+            written = self.session.save_project(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+            return False
+        self._save_as_default = None
+        self._remember_recent("project", written)
+        self.autosave.discard()  # everything is saved
+        self.statusBar().showMessage(f"Saved project {os.path.basename(written)}", 5000)
+        return True
+
+    def offer_recovery(self) -> None:
+        """At startup: offer the unsaved work of an instance that did not close normally."""
+        for path in autosave.find_orphans():
+            try:
+                project = project_io.read_project(path)
+                sequence = project.manifest["sequence"]
+                if sequence["kind"] == "pair":
+                    what = "an image pair: " + ", ".join(os.path.basename(p) for p in sequence["sources"]["absolute"])
+                else:
+                    what = sequence["source_dir"]["absolute"][0]
+                origin = project.manifest.get("copy_of")
+            except ValueError:
+                autosave.discard_orphan(path)  # unreadable: nothing to offer
+                continue
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
+            answer = self._ask_recovery(
+                f"ECM Tracker did not close normally. Unsaved work from {when} was kept:\n\n{what}"
+                + (f"\n(changes to {os.path.basename(origin)})" if origin else "")
+                + "\n\nRestore it?")
+            if answer == "discard":
+                autosave.discard_orphan(path)
+                continue
+            if answer != "restore":
+                return  # keep it for the next launch
+            with self.session.suspend_recording():
+                restored = self._run_load(self.session.open_project, path, as_new=True)
+            if restored:
+                # This session's own recovery copy takes over; keep the old one until it exists.
+                if self.autosave.save_now():
+                    autosave.discard_orphan(path)
+                self._save_as_default = origin
+                self.statusBar().showMessage("Recovered unsaved work. Save it with File → Save Project.", 8000)
+            return
+
+    def _ask_recovery(self, text: str) -> str:
+        """"restore", "discard" or "later" (keep the copy for the next launch)."""
+        box = QMessageBox(QMessageBox.Icon.Question, "Recover unsaved work", text, parent=self)
+        restore = box.addButton("Restore", QMessageBox.ButtonRole.AcceptRole)
+        discard = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(restore)
+        box.exec()
+        clicked = box.clickedButton()
+        return "restore" if clicked is restore else "discard" if clicked is discard else "later"
+
+    # ---- recent files & drag-and-drop -------------------------------------
+    def _recent(self) -> list:
+        entries = (settings.get_section("recent") or {}).get("items", [])
+        return [e for e in entries if isinstance(e, dict) and e.get("kind") in RECENT_KINDS
+                and isinstance(e.get("path"), str)]
+
+    def _remember_recent(self, kind: str, path) -> None:
+        if not path:
+            return
+        path = os.path.abspath(path)
+        entries = [e for e in self._recent() if os.path.normcase(e["path"]) != os.path.normcase(path)]
+        entries.insert(0, {"kind": kind, "path": path})
+        try:
+            settings.update_section("recent", {"items": entries[:MAX_RECENT]})
+        except OSError:
+            pass  # the list is a convenience; never fail an open/save over it
+
+    def _rebuild_recent_menu(self) -> None:
+        menu = self._recent_menu
+        menu.clear()
+        entries = self._recent()
+        labels = {"project": "", "folder": "Folder: ", "pair_setup": "Pair: "}
+        for number, entry in enumerate(entries, start=1):
+            path = entry["path"]
+            name = os.path.basename(os.path.normpath(path)) or path
+            action = menu.addAction(f"&{number % 10}  {labels[entry['kind']]}{name}")
+            action.setToolTip(path)
+            action.setStatusTip(path)
+            action.triggered.connect(lambda _=False, e=entry: self._open_recent(e["kind"], e["path"]))
+        if not entries:
+            menu.addAction("No recent items").setEnabled(False)
+        else:
+            menu.addSeparator()
+            menu.addAction("Clear Recent", self._clear_recent)
+
+    def _clear_recent(self) -> None:
+        try:
+            settings.update_section("recent", {"items": []})
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not clear the recent list: {exc}", 5000)
+
+    def _open_recent(self, kind: str, path: str) -> None:
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Not found", f"{path}\n\nno longer exists. It was removed "
+                                "from the recent list.")
+            entries = [e for e in self._recent() if e["path"] != path]
+            try:
+                settings.update_section("recent", {"items": entries})
+            except OSError:
+                pass
+            return
+        self._open_path(kind, path)
+
+    def _open_path(self, kind: str, payload) -> None:
+        """Open what File → Open Recent or a drop names (asking about unsaved work first)."""
+        if kind == "trackers":
+            self._load_trackers_file(payload)
+            return
+        if not self._confirm_unsaved("opening another project"):
+            return
+        if kind == "project":
+            self._open_project_file(payload)
+        elif kind == "folder":
+            self._open_directory_path(payload)
+        elif kind == "pair_setup":
+            self._open_pair_setup_file(payload)
+        elif kind == "files":
+            self._run_load(self.session.open_files, payload)
+
+    def dragEnterEvent(self, event) -> None:
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        paths = [u.toLocalFile() for u in urls if u.isLocalFile()]
+        if paths and len(paths) == len(urls) and classify_drop(paths) is not None \
+                and not self.scripting.busy:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        target = classify_drop(paths)
+        if target is None or self.scripting.busy:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        # Leave the drag-and-drop event loop before any dialog opens.
+        QTimer.singleShot(0, lambda: self._open_path(*target))
+
     # ---- sequence loading ----------------------------------------------
     def _open_directory(self) -> None:
+        if not self._confirm_unsaved("opening other images"):
+            return
         start = self.state.source_dir or ""
         directory = QFileDialog.getExistingDirectory(self, "Open Image Directory", start)
-        if not directory:
-            return
+        if directory:
+            self._open_directory_path(directory)
+
+    def _open_directory_path(self, directory) -> None:
         if not discover(directory):
             QMessageBox.warning(self, "No images", "No supported images were found.")
             return
-        self._run_load(self.session.open_directory, directory)
+        if self._run_load(self.session.open_directory, directory):
+            self._remember_recent("folder", directory)
 
     def _open_files(self) -> None:
+        if not self._confirm_unsaved("opening other images"):
+            return
         start = self.state.source_dir or ""
         files, _ = QFileDialog.getOpenFileNames(
             self,
@@ -591,8 +805,11 @@ class MainWindow(QMainWindow):
         """Public entry to load an explicit, pre-ordered image-path list.
 
         Order is preserved verbatim (``ImageSequence`` does not re-sort). Resets all downstream
-        state and emits ``sequence_changed``, exactly like File -> Open. Used by loader plugins
-        that order frames by an acquisition log rather than by filename."""
+        state and emits ``sequence_changed``, exactly like File -> Open (which also means asking
+        about unsaved work first; False if the user cancels). Used by loader plugins that order
+        frames by an acquisition log rather than by filename."""
+        if not self._confirm_unsaved("loading other images"):
+            return False
         return self._load_paths(paths, source_dir)
 
     def _load_paths(self, paths, source_dir) -> bool:
@@ -640,10 +857,12 @@ class MainWindow(QMainWindow):
     # ---- session change notifications -----------------------------------
     def _on_session_changing(self, kinds) -> None:
         """Before a session change: release UI bound to the state that is about to change."""
+        if SEQUENCE in kinds:
+            self._stop_playback()
         if kinds & {SEQUENCE, RANGE}:
             self._teardown_session_ui()
             return
-        if kinds - {FRAME, PARAMS, DISPLAY, PAIR}:
+        if kinds - {FRAME, PARAMS, DISPLAY, PAIR, PROJECT}:
             self._cancel_roi_definition(silent=True)
         if RESULT in kinds:
             if self._cleanup_dialog is not None:
@@ -654,15 +873,16 @@ class MainWindow(QMainWindow):
     def _on_session_changed(self, kinds) -> None:
         """After a session command: refresh widgets, then notify plugins."""
         if SEQUENCE in kinds:
-            self._configure_sliders()
             self.canvas.reset_view()
-            self._update_window_title()
-        elif kinds & {RANGE, FRAME}:
-            self._configure_sliders()
+        if kinds & {SEQUENCE, RANGE, FRAME}:
+            self._sync_timeline()
+        if kinds & {SEQUENCE, RANGE, RESULT, MASK}:
+            self._update_timeline_quality()
         if kinds & {SEQUENCE, FRAME}:
             self.canvas.refresh()  # a different image is shown
         else:
             self.canvas.update()  # overlays only
+        self._update_window_title()  # project name and the unsaved-changes marker
         self._update_status()
         self._update_tool_states()
         if SEQUENCE in kinds:
@@ -679,12 +899,17 @@ class MainWindow(QMainWindow):
     def set_scripts_running(self, running: bool) -> None:
         """Lock the window's controls — and the plugin windows — while console/editor code runs
         (it pumps events, and a click must not change state under the script)."""
+        self._scripts_running = running
         if running:
             self._deactivate_point_tools()
-        for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas):
+            self._stop_playback()
+        for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas, self.timeline):
             widget.setEnabled(not running)
-        for shortcut in (self._roi_escape, *self._roi_shape_shortcuts):
+        for shortcut in (self._roi_escape, *self._roi_shape_shortcuts, self._play_shortcut):
             shortcut.setEnabled(not running)
+        if not running:
+            self._update_tool_states()  # e.g. the timeline stays disabled without a sequence
+            self._update_window_title()
         self.plugin_manager.set_windows_enabled(not running)
 
     def _plugin_warning(self, plugin_id: str, message: str) -> None:
@@ -700,6 +925,8 @@ class MainWindow(QMainWindow):
         box.show()
 
     def _open_image_pair(self) -> None:
+        if not self._confirm_unsaved("opening other images"):
+            return
         chooser = ImagePairDialog(self.state.source_dir or "", self)
         try:
             if chooser.exec() != QDialog.DialogCode.Accepted:
@@ -771,16 +998,22 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Aligned pair loaded. Use File → Save Pair Setup to save this alignment.", 6000)
 
     def _open_pair_setup(self) -> None:
+        if not self._confirm_unsaved("opening other images"):
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Pair Setup", self.state.source_dir or "",
             "Image pair setup (*.ecmpair.json)",
         )
-        if not path:
-            return
+        if path:
+            self._open_pair_setup_file(path)
+
+    def _open_pair_setup_file(self, path) -> None:
         try:
             self.session.open_pair_setup(path)
         except (OSError, ValueError, cv2.error) as exc:
             QMessageBox.critical(self, "Open pair setup failed", str(exc))
+            return
+        self._remember_recent("pair_setup", path)
 
     def _save_pair_setup(self) -> None:
         if not isinstance(self.state.sequence, AlignedImagePairSequence):
@@ -796,14 +1029,19 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, cv2.error) as exc:
             QMessageBox.critical(self, "Save pair setup failed", str(exc))
             return
+        self._remember_recent("pair_setup", self.state.pair_setup_path)
         self.statusBar().showMessage(f"Saved pair setup to {self.state.pair_setup_path}", 6000)
 
     def _update_window_title(self) -> None:
-        """Reflect the loaded folder's full absolute path in the title bar."""
+        """The project file (if any) and the loaded folder's full path; ``*`` marks unsaved work."""
         name = os.path.abspath(self.state.source_dir) if self.state.source_dir else None
         if isinstance(self.state.sequence, AlignedImagePairSequence):
             name = "Image Pair — " + " → ".join(os.path.basename(p) for p in self.state.sequence.paths)
-        self.setWindowTitle(f"ECM Tracker - {name}" if name else "ECM Tracker")
+        if name and self.state.project_path:
+            name = f"{os.path.basename(self.state.project_path)} ({name})"
+        # "[*]" is where Qt shows the modified marker.
+        self.setWindowTitle(f"ECM Tracker - {name}[*]" if name else "ECM Tracker[*]")
+        self.setWindowModified(self.session.has_unsaved_changes)
 
     # ---- left pane ------------------------------------------------------
     def _restore_pane_width(self) -> None:
@@ -820,9 +1058,11 @@ class MainWindow(QMainWindow):
             self.scripting.request_stop()
             event.ignore()
             return
-        if not self.scripting.confirm_quit():
+        if not self._confirm_unsaved("quitting") or not self.scripting.confirm_quit():
             event.ignore()
             return
+        self._stop_playback()
+        self.autosave.stop()  # a normal close: no recovery copy needed
         self.scripting.shutdown()
         sizes = self.splitter.sizes()
         if sizes:
@@ -845,40 +1085,112 @@ class MainWindow(QMainWindow):
         self._preview_keep = None
         self.canvas.set_preview_mask(None)
 
-    def _configure_sliders(self) -> None:
-        total = self.state.total_images
-        for slider in (self.current_slider, self.reference_slider, self.last_slider):
-            slider.setEnabled(True)
-            slider.setRange(0, total - 1)
-        self.current_slider.setValue(self.state.current_index)
-        self.reference_slider.setValue(self.state.reference_index)
-        self.last_slider.setValue(self.state.last_index)
-        self._sync_range_constraints()
+    # ---- timeline -------------------------------------------------------
+    def _sync_timeline(self) -> None:
+        """Show the session's frames on the timeline (its boxes enforce 0 <= ref <= last < total)."""
+        s = self.state
+        self.timeline.set_frames(s.total_images, s.reference_index, s.last_index, s.current_index)
 
-    def _sync_range_constraints(self) -> None:
-        """Enforce 0 <= reference <= last < total at the widget level."""
-        total = self.state.total_images
-        self.reference_slider.setRange(0, self.state.last_index)
-        self.last_slider.setRange(self.state.reference_index, total - 1)
+    def _update_timeline_quality(self) -> None:
+        result = self.state.result
+        quality = None if result is None else frame_quality(result, self.state.active_mask)
+        self.timeline.set_quality(quality)
 
-    # ---- slider handlers ------------------------------------------------
+    def _on_timeline_frame(self, value: int) -> None:
+        """The user scrubbed the timeline or typed a frame: that pauses playback."""
+        self._stop_playback()
+        if self.state.has_sequence and value != self.state.current_index:
+            self._on_current_changed(value)
+
+    def _on_range_edited(self, reference: int, last: int) -> None:
+        """The user moved a range bracket or typed a bound: confirm what it discards, then apply."""
+        self._stop_playback()
+        s = self.state
+        if not s.has_sequence or (reference, last) == (s.reference_index, s.last_index):
+            self._sync_timeline()
+            return
+        if self._confirm_range_change(reference != s.reference_index):
+            self.set_frame_range(reference, last)
+        self._sync_timeline()  # show the session's range, also when cancelled or clamped
+
+    def _confirm_range_change(self, reference_moves: bool) -> bool:
+        """Ask before a range change discards work: the tracking result (any change) and, when the
+        reference moves, the ROI and seed points (they are defined on the reference frame)."""
+        s = self.state
+        losses = []
+        if s.result is not None:
+            losses.append("the tracking result and its cleanup")
+        if reference_moves:
+            n_seeds = 0 if s.features is None else len(s.features)
+            if s.roi is not None and n_seeds:
+                losses.append(f"the ROI and {n_seeds} seed points (they belong to the reference frame)")
+            elif s.roi is not None:
+                losses.append("the ROI (it belongs to the reference frame)")
+            elif n_seeds:
+                losses.append(f"{n_seeds} seed points (they belong to the reference frame)")
+        if not losses:
+            return True
+        answer = QMessageBox.question(
+            self, "Change the frame range?",
+            "Changing the frame range discards " + " and ".join(losses) + ". Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _toggle_playback(self) -> None:
+        if self._play_timer.isActive():
+            self._stop_playback()
+        elif self.state.has_sequence and self.state.total_images > 1:
+            low, high = self._playback_bounds()
+            if not low <= self.state.current_index < high:
+                self._go_to_frame(low)  # start over from the beginning
+            self.timeline.set_playing(True)
+            self._play_timer.start(self._play_interval())
+
+    def _stop_playback(self) -> None:
+        if self._play_timer.isActive():
+            self._play_timer.stop()
+        self.timeline.set_playing(False)
+
+    def _playback_bounds(self):
+        """Play the tracked range when the current frame is in it, else the whole sequence."""
+        s = self.state
+        if s.current_in_range and s.reference_index < s.last_index:
+            return s.reference_index, s.last_index
+        return 0, s.total_images - 1
+
+    def _play_interval(self) -> int:
+        return max(1, round(1000 / self.timeline.frames_per_second()))
+
+    def _play_step(self) -> None:
+        if not self.state.has_sequence:
+            self._stop_playback()
+            return
+        low, high = self._playback_bounds()
+        target = self.state.current_index + 1
+        if target > high:
+            if not self.timeline.loops():
+                self._stop_playback()
+                return
+            target = low
+        self._go_to_frame(target)
+        if self.state.current_index == target:  # a frame that fails to load stops playback
+            self._play_timer.start(self._play_interval())
+
+    # ---- frame navigation -----------------------------------------------
     def _on_current_changed(self, value: int) -> None:
         previous = self.state.current_index
         try:
             self.session.set_current_frame(value)
         except (OSError, ValueError, IndexError, cv2.error) as exc:
             # The canvas could not decode the frame; it still shows `previous`.
+            self._stop_playback()
             self.state.set_current(previous)
-            self.current_slider.setValue(previous)
+            self._sync_timeline()
             self._update_status()
             self._update_tool_states()
             QMessageBox.critical(self, "Frame load failed", str(exc))
-
-    def _on_reference_changed(self, value: int) -> None:
-        self.set_frame_range(value, self.state.last_index)
-
-    def _on_last_changed(self, value: int) -> None:
-        self.set_frame_range(self.state.reference_index, value)
 
     def set_frame_range(self, reference: int, last: int) -> None:
         """Commit the final range once. Component notifications observe the complete change."""
@@ -892,12 +1204,11 @@ class MainWindow(QMainWindow):
 
     def _go_to_frame(self, global_index: int) -> None:
         """Move Current to ``global_index`` (clamped), driving the same refresh
-        path as the Current slider."""
+        path as the timeline."""
         if not self.state.has_sequence:
             return
         target = max(0, min(global_index, self.state.total_images - 1))
-        self.current_slider.setValue(target)  # sync widget (setValue blocks signals)
-        self._on_current_changed(target)      # session -> canvas + status + tools + signal
+        self._on_current_changed(target)  # session -> timeline + canvas + status + tools + signal
 
     def _set_reference_frame(self, global_index: int) -> None:
         self.set_frame_range(min(global_index, self.state.last_index), self.state.last_index)
@@ -928,6 +1239,7 @@ class MainWindow(QMainWindow):
         but only ever on the deactivate path, so this cannot recurse.
         """
         if checked:
+            self._stop_playback()  # the tools work on one frame; playing on would drop them
             if not self._activating_point_tool:
                 self._activating_point_tool = True
                 try:
@@ -977,11 +1289,13 @@ class MainWindow(QMainWindow):
         Bound to the n/r/c window shortcuts (n-gon / rectangle / circle)."""
         if not self.state.has_sequence:
             return
+        self._stop_playback()
         self._go_to_frame(self.state.reference_index)
         self._begin_roi_definition(shape)
 
     def _begin_roi_definition(self, shape: str) -> None:
         """Start defining an ROI of the given shape on the reference frame."""
+        self._stop_playback()  # playing on would leave the reference frame and cancel it
         if not (self.state.has_sequence and self.state.on_reference_frame):
             return
         if self.pan_tool_action.isChecked():
@@ -1223,9 +1537,7 @@ class MainWindow(QMainWindow):
         keep = build_mask(self._cleanup_metrics, self._cleanup_dialog.thresholds())
         self._preview_keep = keep
         self.canvas.set_preview_mask(keep)
-        active = self.state.active_mask
-        kept = int((active & keep).sum())
-        self._cleanup_dialog.set_counts(kept, int(active.sum()))
+        self._cleanup_dialog.update_preview(self.state.active_mask, keep, bool(self.state.undo_stack))
 
     def apply_keep_mask(self, keep) -> None:
         """Filter the active point set by a full-length ``(P,)`` bool keep-mask, undoably.
@@ -1398,6 +1710,7 @@ class MainWindow(QMainWindow):
 
     def _save_trackers(self) -> None:
         """Save the reference seed points and (if tracked) the full result to one .npz."""
+        self._cancel_roi_definition()  # never save a half-drawn ROI in place of the real one
         s = self.state
         if not s.has_sequence or s.features is None or len(s.features) == 0:
             QMessageBox.warning(self, "Nothing to save", "Seed some reference points first.")
@@ -1428,7 +1741,14 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(
             self, "Load Trackers", self.state.source_dir or "", "Tracker file (*.npz)"
         )
-        if not path:
+        if path:
+            self._load_trackers_file(path)
+
+    def _load_trackers_file(self, path) -> None:
+        if not self.state.has_sequence:
+            QMessageBox.warning(
+                self, "No sequence", "Open the image folder first, then load trackers onto it."
+            )
             return
         if self.state.features is not None or self.state.result is not None:
             resp = QMessageBox.question(
@@ -1487,11 +1807,11 @@ class MainWindow(QMainWindow):
         self.save_trackers_action.setEnabled(has_features)
         self.load_trackers_action.setEnabled(has)
 
-        # The result is tied to a fixed reference..last range; lock those sliders until the
-        # user explicitly discards the tracking (current stays free for browsing frames).
-        self.current_slider.setEnabled(has)
-        self.reference_slider.setEnabled(has and not has_result)
-        self.last_slider.setEnabled(has and not has_result)
+        # The range stays editable with a result: the timeline asks before discarding it. While
+        # a script runs the whole timeline stays locked (set_scripts_running).
+        self.timeline.setEnabled(has and not self._scripts_running)
+        self.save_project_action.setEnabled(has)
+        self.save_project_as_action.setEnabled(has)
 
         self.go_reference_action.setEnabled(has)
         self.go_last_action.setEnabled(has)

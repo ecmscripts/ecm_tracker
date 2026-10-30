@@ -18,6 +18,7 @@ from app.plugins import PluginContext
 from plugins.pressure_strain import analysis
 from plugins.pressure_strain.window import PressureStrainWindow
 from tests.synthetic import make_sequence
+from tests.windows import close_discarding
 
 
 _APP = None
@@ -436,7 +437,7 @@ def test_gui_actions_record_a_macro_that_replays_headless():
     # A script typed in the console drives the same engine and updates the open window.
     main.session.plugin("pressure_strain").clear_pressure()
     assert window.path_edit.text() == "" and not window.export_button.isEnabled()
-    main.close()
+    close_discarding(main)
 
 
 if __name__ == "__main__":

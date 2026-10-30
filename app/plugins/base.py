@@ -36,6 +36,7 @@ from app.scripting.session import (
     MASK,
     PAIR,
     PARAMS,
+    PROJECT,
     RANGE,
     RESULT,
     ROI_KIND,
@@ -76,7 +77,8 @@ class Change:
     ``FRAME`` the displayed frame changed (navigation only); ``ROI``; ``SEEDS``; ``RESULT`` a
     tracking result was installed or discarded (resets the mask); ``MASK`` the active keep-mask
     changed; ``PARAMS`` detection/tracking parameters; ``DISPLAY`` marker display preferences;
-    ``PAIR`` image-pair editor settings.
+    ``PAIR`` image-pair editor settings; ``PROJECT`` the project file or the saved/unsaved state
+    (a save, or a project opened).
     """
 
     SEQUENCE = SEQUENCE
@@ -89,6 +91,7 @@ class Change:
     PARAMS = PARAMS
     DISPLAY = DISPLAY
     PAIR = PAIR
+    PROJECT = PROJECT
 
 
 def require_int(value, name: str) -> int:

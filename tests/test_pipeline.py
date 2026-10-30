@@ -467,13 +467,26 @@ def test_display_settings():
     def _paint():
         w.canvas.render(QPixmap(w.canvas.size()))
 
+    w._go_to_frame(w.state.last_index)  # trails and arrows need frames after the reference
     for cfg in (
         dict(show_markers=True, marker_size=10, marker_opacity=50, show_window_box=True, show_roi=True),
         dict(show_markers=False, marker_size=1, marker_opacity=0, show_window_box=False, show_roi=False),
         dict(show_markers=True, marker_size=3, marker_opacity=100, show_window_box=True, show_roi=True),
+        dict(color_by="fb_error", trail="full", show_vectors=True, vector_scale=4.0),
+        dict(color_by="displacement", trail="none", show_vectors=True),
+        dict(color_by="uniform", trail="previous", show_vectors=False),
     ):
-        w.state.display_params = cfg
+        w.state.display_params = dict(DEFAULT_DISPLAY, **cfg)
         _paint()
+    # The cleanup preview's kept/dropped colors take precedence over a color scale.
+    w.state.display_params = dict(DEFAULT_DISPLAY, color_by="fb_error", trail="full")
+    keep = np.ones(w.state.result.n_points, dtype=bool)
+    keep[::2] = False
+    w.canvas.set_preview_mask(keep)
+    groups = w.canvas._point_groups(np.arange(w.state.result.n_points), w.state.n_cut - 1)
+    assert [len(points) for _, points, _ in groups] == [int(keep.sum()), int((~keep).sum())]
+    _paint()
+    w.canvas.set_preview_mask(None)
 
     # Live callback applies; cancel restores the pre-dialog snapshot.
     w.state.display_params = dict(DEFAULT_DISPLAY)
@@ -522,8 +535,8 @@ def test_navigation_buttons():
     assert total == 12
 
     # A reference..last range distinct from the sequence ends.
-    w._on_reference_changed(2)
-    w._on_last_changed(8)
+    w._on_range_edited(2, 11)  # timeline edits; nothing to discard yet, so no question
+    w._on_range_edited(2, 8)
     assert w.state.reference_index == 2 and w.state.last_index == 8
 
     # Reference / Last buttons jump Current to those frames.
@@ -729,7 +742,7 @@ def test_reference_change_clears_manual_seeds_and_failed_load_is_transactional()
     w._load_paths(discover(src), src)
     w.state.features = np.array([[10.0, 20.0]], dtype=np.float32)
     w.state.roi = None
-    w._on_reference_changed(1)
+    w.set_frame_range(1, w.state.last_index)
     assert w.state.features is None
 
     # A missing/corrupt candidate must not replace or reset the active project.
@@ -942,6 +955,7 @@ def test_tracker_v1_migrates_revived_tracks():
 def test_save_load_trackers_gui():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ["TRACKER_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cfg_")
+    from unittest.mock import patch
     from PySide6.QtCore import QPointF
     from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
@@ -958,8 +972,7 @@ def test_save_load_trackers_gui():
     w.resize(1000, 700)
     w.show()
     w._load_paths(discover(src), src)
-    w._on_reference_changed(1)
-    w._on_last_changed(9)
+    w._on_range_edited(1, 9)
     w._go_to_frame(1)  # ROI may only be defined on the reference frame
     w._begin_roi_definition("ngon")
     ngon = w.canvas._interaction
@@ -997,9 +1010,14 @@ def test_save_load_trackers_gui():
     assert np.allclose(w2.state.result.coords_fw, exp_coords)
     assert np.array_equal(w2.state.active_mask, exp_mask)
     assert w2.state.roi is not None and np.allclose(np.array(w2.state.roi.corners), exp_roi)
-    # A loaded result locks the range sliders and enables export, just like a fresh track.
-    assert not w2.reference_slider.isEnabled() and not w2.last_slider.isEnabled()
+    # A loaded result enables export, just like a fresh track. The range stays editable, but
+    # the timeline asks before a change discards the result.
+    assert w2.timeline.isEnabled()
     assert w2.export_action.isEnabled() and not w2.define_roi_action.isChecked()
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask:
+        w2._on_range_edited(exp_ref, exp_last - 1)
+    assert ask.called and w2.state.result is not None
+    assert w2.timeline.last.value() == exp_last  # the declined edit is undone on the timeline
 
     # --- mismatch: loading onto a different-length sequence is refused ---
     src8, _ = _sequence(n=8)

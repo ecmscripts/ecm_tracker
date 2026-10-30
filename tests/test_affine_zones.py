@@ -19,6 +19,7 @@ import numpy as np
 from app.core.image_sequence import discover
 from app.scripting import Session, SessionError
 from tests.synthetic import make_sequence
+from tests.windows import close_discarding
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZONE = [(60, 50), (240, 50), (240, 180), (60, 180)]
@@ -277,7 +278,7 @@ def test_gui_actions_record_a_macro_that_replays_headless():
     engine.clear_zones()
     assert window.table.rowCount() == 0 and window._ransac_dialog is None
     assert not window.export_btn.isEnabled()
-    main.close()
+    close_discarding(main)
 
 
 if __name__ == "__main__":

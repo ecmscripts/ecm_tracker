@@ -25,6 +25,11 @@ def _config_dir() -> str:
     return os.path.join(base, "feature_tracker")
 
 
+def config_dir() -> str:
+    """The per-user configuration directory (settings, crash-recovery files)."""
+    return _config_dir()
+
+
 def _config_path() -> str:
     return os.path.join(_config_dir(), "settings.json")
 

@@ -91,7 +91,7 @@ Rules (the `--check-plugin` command verifies the mechanical ones):
    `ctx.subscribe(engine, callback)` and receives the `frozenset` of kinds once per outermost
    command, whoever called it (window, console, script).
 9. **Host changes.** Override `on_session_changed(kinds)` (kinds: `Change.SEQUENCE`,
-   `RANGE`, `FRAME`, `ROI`, `SEEDS`, `RESULT`, `MASK`, `PARAMS`, `DISPLAY`, `PAIR`). It
+   `RANGE`, `FRAME`, `ROI`, `SEEDS`, `RESULT`, `MASK`, `PARAMS`, `DISPLAY`, `PAIR`, `PROJECT`). It
    receives only the changes made by **others** (the user, a script, another plugin); do the
    follow-up of your own session changes inside the command that made them. It runs before the
    GUI refreshes and before windows hear about the change. Changes you make there are
@@ -104,6 +104,11 @@ Rules (the `--check-plugin` command verifies the mechanical ones):
 
 Opening an engine plugin's window is a view action and is not recorded; a plugin without an
 engine is recorded as the GUI-only `app.launch_plugin("id")`.
+
+Before a window action runs a command that **replaces the images** (`ctx.session.load_sequence`
+inside an engine command), the window calls `if not self.ctx.confirm_unsaved(): return`, so the
+user can save unsaved seed points and tracking first, exactly as File → Open offers. Engines
+never ask (scripts and macros run unattended).
 
 ## Data: one coherent snapshot
 

@@ -15,17 +15,30 @@ DEFAULT_DISPLAY = dict(
     marker_opacity=100,   # percent, 0-100 (100 preserves the original look)
     show_window_box=False,
     show_roi=True,
+    color_by="uniform",   # tracked-marker color: one color, or a scale by a per-point quantity
+    trail="previous",     # motion trail: "none", the step from the previous frame, or "full"
+    show_vectors=False,   # an arrow from each point's reference position to its current one
+    vector_scale=1.0,     # arrow length magnification (sub-pixel motion is invisible at 1x)
 )
+DISPLAY_CHOICES = {
+    "color_by": ("uniform", "fb_error", "displacement"),
+    "trail": ("none", "previous", "full"),
+}
 
 
-def _validated(defaults: dict, values, ranges: dict) -> dict:
-    """Merge known, correctly typed finite values; replace invalid persisted input with defaults."""
+def _validated(defaults: dict, values, ranges: dict, choices: Optional[dict] = None) -> dict:
+    """Merge known, correctly typed finite values; replace invalid persisted input with defaults.
+    String parameters must be one of their ``choices``."""
     values = values if isinstance(values, dict) else {}
     result = dict(defaults)
     for key, default in defaults.items():
         if key not in values:
             continue
         value = values[key]
+        if isinstance(default, str):
+            if isinstance(value, str) and value in (choices or {}).get(key, ()):
+                result[key] = value
+            continue
         if isinstance(default, bool):
             if isinstance(value, bool):
                 result[key] = value
@@ -75,7 +88,8 @@ def validate_display(values) -> dict:
     return _validated(
         DEFAULT_DISPLAY,
         values,
-        {"marker_size": (1, 15), "marker_opacity": (0, 100)},
+        {"marker_size": (1, 15), "marker_opacity": (0, 100), "vector_scale": (0.1, 100.0)},
+        DISPLAY_CHOICES,
     )
 
 
@@ -95,6 +109,10 @@ class ProjectState:
         self.sequence: Optional[ImageSequence] = None
         self.source_dir: Optional[str] = None
         self.pair_setup_path: Optional[str] = None
+        # The .ecmproj file this session was opened from / last saved to (None: untitled), and the
+        # revision at the last save or load (None: never), behind has_unsaved_changes.
+        self.project_path: Optional[str] = None
+        self.saved_revision: Optional[int] = None
         self.reference_index: int = 0
         self.last_index: int = 0
         self.current_index: int = 0
@@ -121,6 +139,15 @@ class ProjectState:
     def touch(self) -> None:
         """Advance scientific state; display-only navigation does not change this revision."""
         self.revision += 1
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """True when seed points or a tracking result exist that differ from the last save.
+
+        Saving or loading a project or a tracker file marks the session saved. An open sequence
+        with at most an ROI has nothing worth asking about."""
+        has_work = (self.features is not None and len(self.features) > 0) or self.result is not None
+        return self.has_sequence and has_work and self.revision != self.saved_revision
 
     def _saved_section(self, section: str):
         return settings.get_section(section) if self._use_saved_defaults else None
@@ -154,6 +181,7 @@ class ProjectState:
         self.sequence = sequence
         self.source_dir = source_dir
         self.pair_setup_path = None
+        self.project_path = None
         self.reference_index = 0
         self.last_index = len(sequence) - 1
         self.current_index = 0

@@ -19,6 +19,7 @@ from app.core.tracking import track
 from app.plugins import PluginContext, TrackerPlugin
 from app.plugins.manager import PluginRecord
 from tests.synthetic import make_sequence
+from tests.windows import close_discarding
 
 
 def flush_deletes():
@@ -41,7 +42,7 @@ class BugfixRegressions(unittest.TestCase):
     def host(self, n_frames=4):
         from app.gui.main_window import MainWindow
         host = MainWindow()
-        self.addCleanup(host.close)
+        self.addCleanup(close_discarding, host)
         self.addCleanup(host.deleteLater)
         folder = self.root / "images"
         folder.mkdir(exist_ok=True)

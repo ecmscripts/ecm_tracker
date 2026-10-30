@@ -178,23 +178,34 @@ class AlignedImagePairSequence(ImageSequence):
         }
 
 
-def save_pair_setup(path, sequence):
-    """Atomically save geometry and source references, never image or tracker data."""
+def portable_path(path, base_dir) -> str:
+    """``path`` relative to ``base_dir`` with ``/`` separators (so the reference survives moving
+    both together, and a sync between Windows and macOS); absolute if no relative path exists."""
+    path = os.path.abspath(os.fspath(path))
+    try:
+        path = os.path.relpath(path, base_dir)
+    except ValueError:  # Different Windows drives cannot be expressed relatively.
+        pass
+    return path.replace(os.sep, "/")
+
+
+def pair_setup_metadata(sequence, base_dir) -> dict:
+    """The JSON-ready setup of an aligned pair: geometry and source references (relative to
+    ``base_dir`` where possible), never image or tracker data."""
     if not isinstance(sequence, AlignedImagePairSequence):
         raise ValueError("The current sequence is not an aligned image pair")
+    sequence.validate_all()
+    metadata = sequence.setup_metadata()
+    metadata["sources"] = [portable_path(source, base_dir) for source in sequence.paths]
+    return metadata
+
+
+def save_pair_setup(path, sequence):
+    """Atomically save geometry and source references, never image or tracker data."""
     path = os.path.abspath(os.fspath(path))
     if not path.lower().endswith(SETUP_SUFFIX):
         path += SETUP_SUFFIX
-    sequence.validate_all()
-    metadata = sequence.setup_metadata()
-    paths = []
-    for source in sequence.paths:
-        try:
-            source = os.path.relpath(source, os.path.dirname(path))
-        except ValueError:  # Different Windows drives cannot be expressed relatively.
-            pass
-        paths.append(source.replace(os.sep, "/"))
-    metadata["sources"] = paths
+    metadata = pair_setup_metadata(sequence, os.path.dirname(path))
     with atomic_open(path) as handle:
         json.dump(metadata, handle, indent=2, allow_nan=False)
         handle.write("\n")
@@ -209,6 +220,12 @@ def load_pair_setup(path):
             metadata = json.load(handle)
     except (OSError, ValueError) as exc:
         raise ValueError(f"Could not read pair setup: {exc}") from exc
+    return pair_from_setup(metadata, os.path.dirname(path))
+
+
+def pair_from_setup(metadata, base_dir):
+    """Rebuild and completely validate the pair described by setup ``metadata``; relative
+    source references resolve against ``base_dir``."""
     if not isinstance(metadata, dict) or metadata.get("format") != SETUP_FORMAT:
         raise ValueError("Not an ECM Tracker image pair setup")
     if type(metadata.get("version")) is not int or metadata["version"] not in (1, SETUP_VERSION):
@@ -224,7 +241,7 @@ def load_pair_setup(path):
     crop = metadata.get("crop")
     if not isinstance(crop, list) or len(crop) != 4 or any(type(v) is not int for v in crop):
         raise ValueError("Pair setup crop geometry is invalid")
-    paths = [os.path.join(os.path.dirname(path), p) for p in paths]
+    paths = [os.path.normpath(os.path.join(base_dir, p)) for p in paths]
     if metadata["version"] == 1:
         sequence = AlignedImagePairSequence(paths, *shift)
     else:
