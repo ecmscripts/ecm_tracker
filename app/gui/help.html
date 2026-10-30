@@ -158,12 +158,13 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 
 <section id="track">
 <h2><span class="num">05</span>Tracking &amp; parameters</h2>
-<p>With at least one seed, click <strong>Track → Run</strong>. The selected tracking algorithm (pyramidal Lucas–Kanade by default, or digital image correlation) follows points from Reference to Last, then tracks backward from Last to Reference. The backward pass checks consistency. <strong>Cancel</strong> stops the run without installing partial results.</p>
+<p>With at least one seed, click <strong>Track → Run</strong>. The selected tracking algorithm (pyramidal Lucas–Kanade by default, affine Lucas–Kanade, or digital image correlation) follows points from Reference to Last, then tracks backward from Last to Reference. The backward pass checks consistency. <strong>Cancel</strong> stops the run without installing partial results.</p>
 <p>Scrub Current to check that markers follow actual features. A failed point remains invalid for the rest of that pass; a visible marker does not guarantee a fully valid track. <strong>Track → Clear</strong> discards results and cleanup history after confirmation, but keeps the ROI and seeds.</p>
 <div class="callout warning"><span class="callout-label">Running again</span>A successful rerun replaces the result, resets the active set, and clears cleanup history. Save trackers first if you want to retain the previous result.</div>
 <details class="reference"><summary>Tracker parameters — all settings and tuning</summary><div class="detail-body">
-<p>Open <strong>Parameters → Tracker…</strong>. <strong>Algorithm</strong> selects the tracking method: Pyramidal Lucas–Kanade (the default, settings below) or Digital image correlation (DIC, next section). Each method keeps its own settings, and OK applies the selected method with the settings shown for it. Changes affect the next run; they do not recalculate an existing result. OK, Cancel, and Save as defaults work as described in the <a href="#detect">parameter reference</a>.</p>
+<p>Open <strong>Parameters → Tracker…</strong>. <strong>Algorithm</strong> selects the tracking method: Pyramidal Lucas–Kanade (the default, settings below), Affine Lucas–Kanade or Digital image correlation (DIC; both in the next sections). Each method keeps its own settings, and OK applies the selected method with the settings shown for it. Changes affect the next run; they do not recalculate an existing result. OK, Cancel, and Save as defaults work as described in the <a href="#detect">parameter reference</a>.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>reference window</code></td><td>Previous frame</td><td><strong>Previous frame</strong> matches each frame against the one before it: it follows gradual changes in appearance but accumulates drift. <strong>Fixed</strong> matches every frame against the start frame of each pass, starting from the previous position, so positions do not drift; a window that deforms or rotates too much is lost.</td></tr>
 <tr><td><code>winSize (square)</code></td><td>21 px</td><td>Width and height of the local tracking window. Larger windows include more texture but blend more local deformation.</td></tr>
 <tr><td><code>maxLevel</code></td><td>3</td><td>Highest image-pyramid level; 0 uses only the original resolution. More levels can accommodate larger inter-frame motion.</td></tr>
 <tr><td><code>criteria max iter</code></td><td>30</td><td>Maximum refinement iterations per pyramid level.</td></tr>
@@ -172,6 +173,21 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <tr><td><code>minEigThreshold</code></td><td>0.0001</td><td>Reject insufficiently textured tracking windows using their minimum eigenvalue.</td></tr>
 </tbody></table></div>
 <p>Start with defaults. If points lose fast motion, try a larger window or more pyramid levels. If too few features exist, improve texture or adjust detection. Check the image and errors after every change; no threshold guarantees a correct track.</p>
+</div></details>
+<details class="reference"><summary>Affine Lucas–Kanade — settings and when to use it</summary><div class="detail-body">
+<p>Affine Lucas–Kanade lets each point's window stretch, shear and rotate with the material, the way Blender's “Affine” motion model does. Pyramidal Lucas–Kanade first predicts each point's frame-to-frame motion, which handles large motion. The window is then refined to sub-pixel precision against its reference window. Use it when the specimen strains or rotates: standard Lucas–Kanade only translates its window and loses accuracy (or the point) there. It is far slower than standard Lucas–Kanade, and somewhat faster than DIC at the same accuracy. Seed points must lie at least half the window plus 2 px inside the image; a point whose window leaves the image is lost.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">Meaning</th></tr></thead><tbody>
+<tr><td><code>reference window</code></td><td>Fixed</td><td><strong>Fixed</strong> matches every frame against the start frame of each pass while the window's shape follows the deformation, so positions do not drift. <strong>Previous frame</strong> re-cuts the windows every frame, which accumulates drift.</td></tr>
+<tr><td><code>window size</code></td><td>31 px</td><td>Side of the square window (odd). Affine windows need more texture than translation-only ones; larger windows are more robust but average more local deformation.</td></tr>
+<tr><td><code>pyramid levels</code></td><td>3</td><td>Levels of the Lucas–Kanade prediction. More levels catch larger frame-to-frame motion.</td></tr>
+<tr><td><code>normalize intensities</code></td><td>On</td><td>Compares zero-mean, unit-norm windows, which ignores brightness and contrast changes such as photobleaching. Off uses the classic sum of squared differences, which brightness changes bias.</td></tr>
+<tr><td><code>interpolation</code></td><td>Cubic B-spline</td><td>Sub-pixel sampling. The B-spline has about a quarter of the bilinear sub-pixel error; bilinear is about 1.6× faster.</td></tr>
+<tr><td><code>minimum correlation</code></td><td>0.750</td><td>A point whose final match correlates (ZNCC) less than this is lost.</td></tr>
+<tr><td><code>max iterations</code></td><td>20</td><td>Sub-pixel refinement steps per frame.</td></tr>
+<tr><td><code>convergence</code></td><td>0.01 px</td><td>Refinement stops when an update moves the window by less than this.</td></tr>
+<tr><td><code>minEigThreshold</code></td><td>0.0001</td><td>Windows with too little texture are not tracked (same scale as standard Lucas–Kanade).</td></tr>
+</tbody></table></div>
+<p>The quality value is <strong>1 − ZNCC</strong>, as for DIC: 0 is a perfect match and lower is better.</p>
 </div></details>
 <details class="reference"><summary>Digital image correlation (DIC) — settings and when to use it</summary><div class="detail-body">
 <p>DIC matches a square <em>subset</em> around each point using the zero-normalized cross-correlation (ZNCC), which ignores brightness and contrast changes. It refines each match to sub-pixel precision. With the first-order shape, each subset may stretch, shear and rotate with the material. Use it when the specimen deforms noticeably: Lucas–Kanade assumes each window only translates, and loses accuracy under strain. DIC is slower than Lucas–Kanade. Seed points must lie at least the subset radius plus 2 px inside the image; a point whose subset leaves the image is lost.</p>
@@ -189,7 +205,7 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </div></details>
 <details class="reference"><summary>What the error measures mean</summary><div class="detail-body">
 <p><strong>FB mean / FB max</strong> are the mean and maximum distances, in pixels, between forward and backward positions at matching valid frames. The final frame is excluded because it seeds the backward pass and its discrepancy is necessarily zero. These are consistency measures, not calibrated measurement uncertainty.</p>
-<p><strong>Photometric error</strong> describes image mismatch, not displacement in pixels (for DIC it is 1 − ZNCC). Its maximum and mean exclude the reference seed frame. In minimum-eigenvalue mode the quality value instead measures local trackability; the cleanup threshold uses the minimum over valid forward transitions. Unavailable or insufficiently supported measures may be infinite or invalid.</p>
+<p><strong>Photometric error</strong> describes image mismatch, not displacement in pixels (for DIC and affine Lucas–Kanade it is 1 − ZNCC). Its maximum and mean exclude the reference seed frame. In minimum-eigenvalue mode the quality value instead measures local trackability; the cleanup threshold uses the minimum over valid forward transitions. Unavailable or insufficiently supported measures may be infinite or invalid.</p>
 </div></details>
 </section>
 

@@ -25,67 +25,14 @@ calculation without redundant computations", Experimental Mechanics 53, 1277-128
 import cv2
 import numpy as np
 
+from app.core.trackers import icgn
 from app.core.trackers.base import AUTO, FIXED, INCREMENTAL, Param, TrackingAlgorithm, register
-
-# Fourth-order central difference, the usual DIC gradient operator (needs 2 px of margin).
-_DERIVATIVE = np.array([[1.0, -8.0, 0.0, 8.0, -1.0]], dtype=np.float32) / 12.0
-_GRADIENT_MARGIN = 2
-
-# Cubic B-spline interpolation, the DIC standard: on real specimen texture it has about a quarter
-# of the sub-pixel bias of cubic convolution (Catmull-Rom). Its prefilter, which turns pixel values
-# into spline coefficients, is the inverse of [1, 4, 1] / 6: sqrt(3) * z^|k| with pole
-# z = sqrt(3) - 2. Truncated at |k| <= 12 it is exact to ~1e-7, so one separable OpenCV filter
-# per frame replaces the usual recursive filter.
-_POLE = np.sqrt(3.0) - 2.0
-_PREFILTER = (np.sqrt(3.0) * _POLE ** np.abs(np.arange(-12, 13))).astype(np.float32)
 
 # Subset pixels refined together: keeps the per-pixel temporaries cache-sized.
 _BATCH_SAMPLES = 1 << 14
-_EPS = 1e-9
+_EPS = icgn.EPS
 # A reference subset whose Hessian is this ill-conditioned has too little texture to track.
 _MIN_CONDITION = 1e-10
-
-
-def _spline_coefficients(gray) -> np.ndarray:
-    """Flattened float32 cubic B-spline coefficients of a grayscale frame."""
-    image = np.asarray(gray, dtype=np.float32)
-    return cv2.sepFilter2D(image, cv2.CV_32F, _PREFILTER, _PREFILTER,
-                           borderType=cv2.BORDER_REFLECT_101).ravel()
-
-
-def _bspline_weights(t):
-    """Cubic B-spline weights of the coefficients at offsets -1, 0, 1, 2 for fractional t."""
-    t2 = t * t
-    t3 = t2 * t
-    w0 = (1.0 - t) ** 3 / 6.0
-    w1 = 0.5 * t3 - t2 + 2.0 / 3.0
-    w3 = t3 / 6.0
-    return w0, w1, 1.0 - w0 - w1 - w3, w3
-
-
-def _sample(flat, width, xs, ys):
-    """Cubic B-spline interpolation (float32) at (xs, ys) from the row-major coefficients ``flat``
-    (see :func:`_spline_coefficients`).
-
-    Positions are float64 so large coordinates keep their sub-pixel part exactly. Callers check
-    that every needed sample lies in [1, width-3] x [1, height-3]; positions outside are clamped
-    there (meaningless values, but no out-of-bounds access).
-    """
-    height = flat.size // width
-    xs = np.clip(xs, 1.0, width - 3.0)
-    ys = np.clip(ys, 1.0, height - 3.0)
-    x0 = np.floor(xs)
-    y0 = np.floor(ys)
-    wx = _bspline_weights((xs - x0).astype(np.float32))
-    wy = _bspline_weights((ys - y0).astype(np.float32))
-    base = (y0.astype(np.intp) - 1) * width + (x0.astype(np.intp) - 1)
-    out = None
-    for j in range(4):
-        row = base + j * width
-        line = (wx[0] * flat.take(row) + wx[1] * flat.take(row + 1)
-                + wx[2] * flat.take(row + 2) + wx[3] * flat.take(row + 3))
-        out = wy[j] * line if out is None else out + wy[j] * line
-    return out
 
 
 class _DicPass:
@@ -133,13 +80,10 @@ class _DicPass:
         image = np.asarray(gray, dtype=np.float32)
         frame = self._next_frame
         self._next_frame += 1
-        self._frames[frame] = (
-            image.ravel(),
-            cv2.filter2D(image, -1, _DERIVATIVE).ravel(),
-            cv2.filter2D(image, -1, _DERIVATIVE.T).ravel(),
-        )
+        gx, gy = icgn.gradients(image)
+        self._frames[frame] = (image.ravel(), gx.ravel(), gy.ravel())
         centres = np.rint(pts[idx]).astype(np.intp)
-        low = self.radius + _GRADIENT_MARGIN
+        low = self.radius + icgn.GRADIENT_MARGIN
         fits = ((centres[:, 0] >= low) & (centres[:, 0] < self.width - low)
                 & (centres[:, 1] >= low) & (centres[:, 1] < self.height - low))
         self.usable[idx] = False
@@ -154,7 +98,7 @@ class _DicPass:
             mean = f.mean(axis=1)
             f -= mean[:, None]
             norm = np.sqrt(np.einsum("pn,pn->p", f, f))
-            sd = self._steepest_descent(fx, fy)
+            sd = icgn.steepest_descent(fx, fy, self.dx, self.dy, self.affine)
             hessian = np.einsum("pni,pnj->pij", sd, sd)
             eig = np.linalg.eigvalsh(hessian)
             ok = (norm > _EPS) & (eig[:, -1] > 0) & (eig[:, 0] > _MIN_CONDITION * eig[:, -1])
@@ -196,7 +140,7 @@ class _DicPass:
         guess = prev_pts[idx]
         if self.search_radius and idx.size:
             guess = guess + self._search(prev_gray, cur_gray, guess)
-        image = _spline_coefficients(cur_gray)
+        image = icgn.spline_coefficients(cur_gray)
         for start in range(0, idx.size, self.batch):
             rows = idx[start:start + self.batch]
             warp, ok, score = self._refine(image, rows, self._initial_warp(rows, guess[start:start + self.batch]))
@@ -242,11 +186,6 @@ class _DicPass:
         return shifts
 
     # ---- IC-GN ----------------------------------------------------------------------
-    def _steepest_descent(self, fx, fy):
-        if self.affine:
-            return np.stack([fx, fx * self.dx, fx * self.dy, fy, fy * self.dx, fy * self.dy], axis=2)
-        return np.stack([fx, fy], axis=2)
-
     def _initial_warp(self, rows, guess):
         """(k, 2, 3) subset warps with the current shape, translated so each point is at ``guess``."""
         shape = self.shape[rows]
@@ -263,38 +202,10 @@ class _DicPass:
 
     def _warped_subset(self, image, rows, warp):
         """Current-frame intensities under ``warp`` and whether the subset is inside the image."""
-        c = self.center[rows]
-        xs = c[:, :1] + warp[:, 0, :1] * self.dx + warp[:, 0, 1:2] * self.dy + warp[:, 0, 2:]
-        ys = c[:, 1:] + warp[:, 1, :1] * self.dx + warp[:, 1, 1:2] * self.dy + warp[:, 1, 2:]
+        xs, ys = icgn.window_points(self.center[rows], warp, self.dx, self.dy)
         inside = ((xs.min(axis=1) >= 1.0) & (xs.max(axis=1) <= self.width - 3.0)
                   & (ys.min(axis=1) >= 1.0) & (ys.max(axis=1) <= self.height - 3.0))
-        return _sample(image, self.width, xs, ys), inside
-
-    def _inverse_delta(self, dp):
-        """3x3 inverses of the incremental warps ``dp`` and whether each is invertible."""
-        k = len(dp)
-        if self.affine:
-            a, b, tu, c, d, tv = 1.0 + dp[:, 1], dp[:, 2], dp[:, 0], dp[:, 4], 1.0 + dp[:, 5], dp[:, 3]
-        else:
-            a, d, b, c = np.ones(k), np.ones(k), np.zeros(k), np.zeros(k)
-            tu, tv = dp[:, 0], dp[:, 1]
-        det = a * d - b * c
-        ok = np.abs(det) > _EPS
-        det = np.where(ok, det, 1.0)
-        inv = np.zeros((k, 3, 3))
-        inv[:, 0, 0], inv[:, 0, 1] = d / det, -b / det
-        inv[:, 1, 0], inv[:, 1, 1] = -c / det, a / det
-        inv[:, 0, 2] = -(inv[:, 0, 0] * tu + inv[:, 0, 1] * tv)
-        inv[:, 1, 2] = -(inv[:, 1, 0] * tu + inv[:, 1, 1] * tv)
-        inv[:, 2, 2] = 1.0
-        return inv, ok
-
-    def _step_size(self, dp):
-        """Largest displacement change (px) the update causes inside the subset, approximately."""
-        if self.affine:
-            shape = dp[:, [1, 2, 4, 5]] * self.radius
-            return np.sqrt(dp[:, 0] ** 2 + dp[:, 3] ** 2 + np.einsum("pi,pi->p", shape, shape))
-        return np.hypot(dp[:, 0], dp[:, 1])
+        return icgn.sample_spline(image, self.width, xs, ys), inside
 
     def _refine(self, image, rows, warp):
         """IC-GN on the ZNSSD criterion. Returns (warp, converged, ZNCC; -1 if not converged).
@@ -320,18 +231,13 @@ class _DicPass:
             score = np.einsum("pn,pn->p", f[active], g, dtype=np.float64) / (f_norm * g_norm)
             residual = f[active] - (f_norm / g_norm).astype(np.float32)[:, None] * g
             rx, ry = fx[active] * residual, fy[active] * residual
-            if self.affine:
-                gradient = np.stack([rx.sum(axis=1), rx @ self.dx32, rx @ self.dy32,
-                                     ry.sum(axis=1), ry @ self.dx32, ry @ self.dy32], axis=1)
-            else:
-                gradient = np.stack([rx.sum(axis=1), ry.sum(axis=1)], axis=1)
+            gradient = icgn.gradient(rx, ry, self.dx32, self.dy32, self.affine)
             dp = -np.einsum("pij,pj->pi", self.h_inv[rows[active]], gradient.astype(np.float64))
-            inverse, invertible = self._inverse_delta(dp)
+            inverse, invertible = icgn.inverse_delta(dp)
             usable &= invertible
             moved = active[usable]
-            full = np.concatenate([warp[moved], np.broadcast_to([[[0.0, 0.0, 1.0]]], (moved.size, 1, 3))], axis=1)
-            warp[moved] = np.einsum("pij,pjk->pik", full, inverse[usable])[:, :2]
-            done = usable & (self._step_size(dp) < self.tolerance)
+            warp[moved] = icgn.compose(warp[moved], inverse[usable])
+            done = usable & (icgn.step_size(dp, self.radius) < self.tolerance)
             converged[active[done]] = True
             zncc[active[done]] = score[done]
             active = active[usable & ~done]

@@ -101,9 +101,11 @@ session.save_trackers(path) / session.load_trackers(path)
 session.corner_params / grid_params / lk_params           # read (copies)
 session.set_corner_params(...) / set_grid_params(...) / set_lk_params(...)
 
-# tracking algorithm ("lk" = pyramidal Lucas-Kanade, the default; "dic" = digital image correlation)
+# tracking algorithm ("lk" = pyramidal Lucas-Kanade, the default; "lk_affine" = Lucas-Kanade with
+# an affine window; "dic" = digital image correlation)
 session.tracking_methods                  # available algorithm ids
 session.track(method="dic", subset_radius=15, shape=1)  # DIC with a 31x31 px affine subset
+session.track(method="lk_affine", win_size=31, normalize=True)  # affine LK, fixed reference
 session.tracking_method / tracking_params # selected algorithm and its parameters (copy)
 session.set_tracking_method("lk", win_size=31)  # select + update its parameters
 session.set_tracking_params(win_size=31)  # update the selected algorithm's parameters

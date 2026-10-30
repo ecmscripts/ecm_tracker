@@ -280,6 +280,107 @@ def test_dic_loses_points_it_cannot_match():
             raise AssertionError(f"accepted {bad}")
 
 
+def _affine_frames(matrix, n, gain=lambda t: (1.0, 0.0)):
+    """Speckle frames warped by ``matrix(t)`` about the centre, with brightness ``gain(t)``
+    (factor, offset), and the true positions of the DIC seeds."""
+    base = np.real(np.fft.ifft2(_speckle_spectrum()))
+    h, w = base.shape
+    centre = np.array([w / 2, h / 2])
+    seeds = _dic_seeds()
+    frames, truth = _Frames(), []
+    for t in range(n):
+        a = matrix(t)
+        m = np.hstack([a, (centre - a @ centre)[:, None]])
+        image = _to_uint8(cv2.warpAffine(base, m, (w, h), flags=cv2.INTER_CUBIC,
+                                         borderMode=cv2.BORDER_REFLECT), base).astype(np.float64)
+        factor, offset = gain(t)
+        frames.append(np.clip(image * factor + offset, 0, 255).astype(np.uint8))
+        truth.append(seeds @ a.T + (centre - a @ centre))
+    return frames, seeds, np.array(truth)
+
+
+def test_affine_lk_follows_rotation_stretch_and_brightness():
+    def matrix(t):  # up to 14 degrees, 10.5 % stretch
+        c, s = np.cos(np.deg2rad(2.0 * t)), np.sin(np.deg2rad(2.0 * t))
+        return np.array([[c, -s], [s, c]]) @ np.diag([1 + 0.015 * t, 1 - 0.006 * t])
+
+    frames, seeds, truth = _affine_frames(matrix, 8, gain=lambda t: (1 - 0.05 * t, 4.0 * t))
+    params = trackers.get("lk_affine").defaults
+    assert params["reference"] == trackers.FIXED
+
+    def error(method="lk_affine", **overrides):
+        result = track(frames, 0, 7, seeds, dict(trackers.get(method).defaults, **overrides), method=method)
+        assert result.status_fw.all(), method
+        return result, np.linalg.norm(result.coords_fw - truth, axis=2)
+
+    result, affine = error()
+    assert result.tracking_method == "lk_affine" and result.error_kind == "photometric"
+    assert result.win_size == params["win_size"]
+    assert affine.mean() < 0.01 and affine.max() < 0.05, (affine.mean(), affine.max())
+    assert np.all(result.err_fw[1:] < 0.05)  # 1 - ZNCC, insensitive to the brightness drift
+    for reference in (trackers.INCREMENTAL, trackers.FIXED):  # rigid windows cannot follow
+        assert error("lk", reference=reference)[1].mean() > 20 * affine.mean()
+    assert error(normalize=False)[1].mean() > 5 * affine.mean()  # plain SSD: brightness biases
+    assert error(interpolation=0)[1].mean() < 0.01  # bilinear: faster, still accurate here
+
+
+def test_affine_lk_measures_subpixel_translation_and_large_motion():
+    steps = [(0.37 * t, -0.23 * t) for t in range(5)]
+    seeds = _dic_seeds()
+    truth = np.array([seeds + np.float32(step) for step in steps])
+    frames = _translated_frames(steps)
+    defaults = trackers.get("lk_affine").defaults
+
+    def error(**overrides):
+        result = track(frames, 0, 4, seeds, dict(defaults, **overrides), method="lk_affine")
+        assert result.status_fw.all() and result.status_bw.all()
+        return result, np.linalg.norm(result.coords_fw - truth, axis=2)
+
+    result, spline = error()
+    assert spline.mean() < 0.003 and spline.max() < 0.01, (spline.mean(), spline.max())
+    assert np.all(result.fb_max_error < 0.05)
+    bilinear = error(interpolation=0)[1]
+    assert 2 * spline.mean() < bilinear.mean() < 0.01  # the B-spline's lower sub-pixel bias
+    assert error(reference=trackers.INCREMENTAL)[1].mean() < 0.005
+
+    # 6.6 px per frame: the pyramidal LK prediction finds it; windows that leave the image are lost.
+    steps = [(6.3 * t, -2.1 * t) for t in range(5)]
+    truth = np.array([seeds + np.float32(step) for step in steps])
+    result = track(_translated_frames(steps), 0, 4, seeds, defaults, method="lk_affine")
+    inside = seeds[:, 0] + 6.3 * 4 + defaults["win_size"] // 2 < 197
+    assert result.status_fw[-1, inside].all() and not result.status_fw[-1, ~inside].any()
+    assert np.linalg.norm(result.coords_fw[-1, inside] - truth[-1, inside], axis=1).max() < 0.01
+
+
+def test_affine_lk_loses_points_it_cannot_match():
+    steps = [(1.4 * t, 0.6 * t) for t in range(4)]
+    frames = _translated_frames(steps)
+    for t, frame in enumerate(frames):
+        frame[60:110, 20:70] = 128  # textureless patch
+        if t >= 2:  # the texture around one point is replaced: nothing correlates any more
+            frame[95:130, 120:160] = np.random.default_rng(t).integers(20, 240, (35, 40))
+    seeds = np.array([[100.3, 70.2],    # trackable
+                      [45.0, 85.0],     # inside the flat patch
+                      [8.0, 70.0],      # window does not fit in the reference frame
+                      [184.0, 40.0],    # window leaves the image at frame 3 (x + 10 > 197)
+                      [139.6, 111.3]],  # its texture is replaced at frame 2
+                     dtype=np.float32)
+    params = dict(trackers.get("lk_affine").defaults, win_size=21)
+    result = track(frames, 0, 3, seeds, params, method="lk_affine")
+    assert result.status_fw[:, 0].all()
+    assert result.status_fw[1:, 1:3].sum() == 0
+    assert result.status_fw[-1, 3] == 0 and result.status_fw[1, 3] == 1
+    assert result.status_fw[1, 4] == 1 and result.status_fw[2, 4] == 0
+    for bad in ({}, dict(params, win_size=3), dict(params, interpolation=2), dict(params, normalize=1),
+                dict(params, reference=trackers.AUTO), dict(params, min_correlation="x")):
+        try:
+            track(frames, 0, 3, seeds, bad, method="lk_affine")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted {bad}")
+
+
 def test_lk_fixed_reference_does_not_drift():
     # Out and back: the last frame is the reference frame again, noise included.
     out = [(0.37 * t, -0.23 * t) for t in range(10)]
@@ -442,7 +543,9 @@ def test_tracker_dialog_switches_algorithms():
         w.close()
 
 
-def test_gui_dic_run_replays_headless():
+def _gui_run_replays_headless(method, configure):
+    """Track in the GUI with ``method`` (dialog fields set by ``configure``), replay the recorded
+    macro headless and check the replay matches bit for bit. Returns the result and the macro."""
     global _APP
     from PySide6.QtWidgets import QApplication
 
@@ -458,26 +561,41 @@ def test_gui_dic_run_replays_headless():
     w.session.detect_corners(maxCorners=40)
 
     def exec_(dialog):
-        dialog.method.setCurrentIndex(dialog.method.findData("dic"))
-        dialog.field("subset_radius").setValue(12)
+        dialog.method.setCurrentIndex(dialog.method.findData(method))
+        configure(dialog)
         return 1
 
     with patch.object(TrackerDialog, "exec", new=exec_):
         w._open_tracker_dialog()
     w._run_tracking()
     result = w.state.result
-    assert result.tracking_method == "dic" and result.win_size == 25
+    assert result.tracking_method == method
     assert result.status_fw[-1].mean() > 0.9
     script = rec.script()
     w.session.stop_recording()
     w.close()
-    assert "session.track(\n    method='dic'," in script, script
+    assert f"session.track(\n    method='{method}'," in script, script
 
     replay = Session()
     exec(compile(script.split("session = get_session()", 1)[1], "<macro>", "exec"), {"session": replay})
-    assert replay.tracking_method == "dic"
+    assert replay.tracking_method == method
     assert np.array_equal(replay.result.coords_fw, result.coords_fw)
     assert np.array_equal(replay.result.status_fw, result.status_fw)
+    return result, script
+
+
+def test_gui_dic_run_replays_headless():
+    result, _ = _gui_run_replays_headless("dic", lambda dialog: dialog.field("subset_radius").setValue(12))
+    assert result.win_size == 25
+
+
+def test_gui_affine_lk_run_replays_headless():
+    def configure(dialog):
+        dialog.field("win_size", "lk_affine").setValue(21)
+        dialog.field("normalize").setChecked(False)
+
+    result, script = _gui_run_replays_headless("lk_affine", configure)
+    assert result.win_size == 21 and "normalize=False" in script, script
 
 
 if __name__ == "__main__":

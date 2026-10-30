@@ -2,8 +2,8 @@
 
 ``get(method)`` returns a registered :class:`TrackingAlgorithm`; :func:`register` adds one,
 which makes it selectable in the Tracker dialog and via ``session.set_tracking_method(id)``.
-Built in: pyramidal Lucas-Kanade (``"lk"``, the default) and subset-based digital image
-correlation (``"dic"``).
+Built in: pyramidal Lucas-Kanade (``"lk"``, the default), its affine-window variant
+(``"lk_affine"``) and subset-based digital image correlation (``"dic"``).
 """
 from app.core.trackers.base import (
     AUTO,
@@ -21,6 +21,7 @@ from app.core.trackers.base import (
     unregister,
 )
 from app.core.trackers import lk  # noqa: F401  (registers the built-in default first)
+from app.core.trackers import lk_affine  # noqa: F401
 from app.core.trackers import dic  # noqa: F401
 
 __all__ = [
