@@ -85,6 +85,7 @@ session.clear_tracking()
 
 # cleanup (each keyword enables one filter; undo with undo_cleanup())
 session.cleanup(fb_mean=0.5, fb_max=2.0, fw_failures=0, distance=15, drop_left_image=True, drop_left_roi=True)
+session.cleanup(fw_failures=0, bw_failures=0)  # only complete tracks (the dialog's "Remove incomplete tracks")
 session.cleanup_mask(...)                 # preview the keep-mask without applying it
 session.remove_points(indices) / session.undo_cleanup()
 

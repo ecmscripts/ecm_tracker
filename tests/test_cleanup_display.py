@@ -13,7 +13,14 @@ from PySide6.QtGui import QTransform
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from app.core.cleanup import Thresholds, build_mask, compute_metrics
+from app.core.cleanup import (
+    COMPLETE_TRACK_FILTERS,
+    BandFilter,
+    Thresholds,
+    build_mask,
+    compute_metrics,
+    thresholds_from_filters,
+)
 from app.core.quality import color_scale, robust_cutoff
 from app.core.result import TrackerResult
 from app.models.project_state import DEFAULT_DISPLAY, validate_display
@@ -220,6 +227,28 @@ class CleanupDialog(_Window):
         self.w._cleanup_undo()
         self.assertFalse(dialog.undo_btn.isEnabled())
 
+    def test_remove_incomplete_tracks_keeps_only_complete_ones(self):
+        session = self.w.session
+        session.add_seeds([(300, 100), (305, 120), (310, 140), (314, 160)])  # drift out of the image
+        session.track()
+        dialog = self.open()
+        metrics = self.w._cleanup_metrics
+        complete = (metrics.fail_count_fw == 0) & (metrics.fail_count_bw == 0)
+        incomplete = int((~complete).sum())
+        self.assertGreater(incomplete, 0)
+        self.assertEqual(dialog.incomplete_btn.text(), f"Remove incomplete tracks ({incomplete})")
+        dialog.fb_mean.set_band(BandFilter(True, 0.0, 1.0))  # the dialog's filters are not applied
+        recorder = session.start_recording()
+        dialog.incomplete_btn.click()
+        session.stop_recording()
+        np.testing.assert_array_equal(self.w.state.active_mask, complete)
+        self.assertIn("session.cleanup(fw_failures=0, bw_failures=0)", recorder.script())
+        self.assertEqual(dialog.incomplete_btn.text(), "Remove incomplete tracks (0)")
+        self.assertFalse(dialog.incomplete_btn.isEnabled())
+        dialog.undo_btn.click()
+        self.assertTrue(self.w.state.active_mask.all())
+        self.assertTrue(dialog.incomplete_btn.isEnabled())
+
     def test_histograms_show_only_active_points(self):
         dialog = self.open()
         n = self.w.state.result.n_points
@@ -251,6 +280,37 @@ class Applicability(unittest.TestCase):
         histogram = dialog.min_eigenvalue.histogram
         histogram.set_threshold(0.1, True)
         np.testing.assert_array_equal(histogram.removed(np.array([0.5, 0.01, 0.2])), [False, True, False])
+
+
+class IncompleteTracks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_a_track_lost_in_either_pass_is_incomplete(self):
+        from app.gui.cleanup_dialog import CleanupDialog
+        xy = np.tile(np.array([[10, 10], [40, 10], [10, 40]], np.float32), (4, 1, 1))
+        # Complete; lost forward at frame 2 (so never tracked back); lost on the last step back.
+        status_fw = np.array([[1, 1, 1], [1, 1, 1], [1, 0, 1], [1, 0, 1]], np.uint8)
+        status_bw = np.array([[1, 0, 0], [1, 0, 1], [1, 0, 1], [1, 0, 1]], np.uint8)
+        err = np.zeros((4, 3), np.float32)
+        result = TrackerResult(0, 3, xy, status_fw, err, xy, status_bw, err, np.zeros(3), np.zeros(3))
+        metrics = compute_metrics(result, None, (100, 100))
+        np.testing.assert_array_equal(metrics.fail_count_fw, [0, 2, 0])
+        np.testing.assert_array_equal(metrics.fail_count_bw, [0, 4, 1])
+        complete = build_mask(metrics, thresholds_from_filters(**COMPLETE_TRACK_FILTERS))
+        np.testing.assert_array_equal(complete, [True, False, False])
+
+        dialog = CleanupDialog(metrics, None)
+        self.addCleanup(dialog.deleteLater)
+        requests = []
+        dialog.removeIncompleteRequested.connect(lambda: requests.append(True))
+        self.assertEqual(dialog.incomplete_btn.text(), "Remove incomplete tracks (2)")
+        dialog.incomplete_btn.click()
+        self.assertEqual(requests, [True])
+        dialog.update_preview(np.array([True, False, True]), np.ones(3, bool), False)
+        self.assertEqual(dialog.incomplete_btn.text(), "Remove incomplete tracks (1)")  # active only
+        self.assertIn("lost", dialog.fw_failures.enable.toolTip())
 
 
 if __name__ == "__main__":

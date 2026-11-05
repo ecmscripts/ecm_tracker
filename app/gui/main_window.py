@@ -28,7 +28,12 @@ from PySide6.QtWidgets import (
 
 from app.core import folder_scan, project_io, settings, trackers
 from app.gui.icon_loader import ACCENT, load_icon
-from app.core.cleanup import build_mask, filters_from_thresholds, thresholds_from_dict
+from app.core.cleanup import (
+    COMPLETE_TRACK_FILTERS,
+    build_mask,
+    filters_from_thresholds,
+    thresholds_from_dict,
+)
 from app.core.image_sequence import discover
 from app.core.image_pair import SETUP_SUFFIX, AlignedImagePairSequence
 from app.core.pair_transform import PairAlignment
@@ -1841,6 +1846,7 @@ class MainWindow(QMainWindow):
         dialog = CleanupDialog(self._cleanup_metrics, defaults, self)
         dialog.thresholdsChanged.connect(self._cleanup_preview)
         dialog.applyRequested.connect(self._cleanup_apply)
+        dialog.removeIncompleteRequested.connect(self._cleanup_remove_incomplete)
         dialog.undoRequested.connect(self._cleanup_undo)
         dialog.finished.connect(self._cleanup_closed)
         dialog.finished.connect(dialog.deleteLater)
@@ -1870,6 +1876,10 @@ class MainWindow(QMainWindow):
             return
         # Recorded as e.g. session.cleanup(fb_mean=0.5, drop_left_image=True).
         self.session.cleanup(**filters_from_thresholds(self._cleanup_dialog.thresholds()))
+
+    def _cleanup_remove_incomplete(self) -> None:
+        # Recorded as session.cleanup(fw_failures=0, bw_failures=0).
+        self.session.cleanup(**COMPLETE_TRACK_FILTERS)
 
     def _cleanup_undo(self) -> None:
         if not self.state.undo_stack:

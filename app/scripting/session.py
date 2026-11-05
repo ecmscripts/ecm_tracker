@@ -1167,10 +1167,12 @@ class Session:
         """Drop low-quality points; returns how many were removed. Undo with :meth:`undo_cleanup`.
 
         Each keyword enables one filter: band limits keep a point iff its metric is <= the
-        limit — ``fw_failures``, ``bw_failures``, ``opencv_error``, ``mean_error``,
-        ``fb_mean``, ``fb_max``, ``distance`` (max per-frame step, px) — except
-        ``min_eigenvalue`` (keep iff >= limit); ``drop_left_image=True`` / ``drop_left_roi=True``
-        drop points that ever left the image / ROI. Unlisted filters are off."""
+        limit — ``fw_failures``, ``bw_failures`` (frames the point is lost for in the forward /
+        backward pass), ``opencv_error``, ``mean_error``, ``fb_mean``, ``fb_max``, ``distance``
+        (max per-frame step, px) — except ``min_eigenvalue`` (keep iff >= limit);
+        ``drop_left_image=True`` / ``drop_left_roi=True`` drop points that ever left the image /
+        ROI. Unlisted filters are off. ``cleanup(fw_failures=0, bw_failures=0)`` keeps only
+        complete tracks (valid on every frame in both passes)."""
         return self.apply_keep_mask(self.cleanup_mask(**filters))
 
     @command(record=False)

@@ -21,6 +21,8 @@ BAND_METRICS = {
     "min_eigenvalue": "min_eigenvalue",
 }
 COUNT_BANDS = ("fw_failures", "bw_failures")
+# The filters that keep only complete tracks: valid on every frame of the range in both passes.
+COMPLETE_TRACK_FILTERS = {"fw_failures": 0, "bw_failures": 0}
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,9 @@ class Metrics:
 
     n_frames: int
     n_points: int
+    # Frames a point is invalid in each pass. A lost point stays lost, so this counts the frames
+    # from where it was lost to the end of the pass; the backward pass only starts points that
+    # survived the forward one (the others count every frame).
     fail_count_fw: np.ndarray  # (P,) int
     fail_count_bw: np.ndarray  # (P,) int
     max_err_fw: np.ndarray  # (P,) float

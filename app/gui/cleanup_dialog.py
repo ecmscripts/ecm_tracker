@@ -24,25 +24,39 @@ from app.core import settings
 from app.core.cleanup import (
     BAND_CAP,
     BAND_METRICS,
+    COMPLETE_TRACK_FILTERS,
     COUNT_BANDS,
     BandFilter,
     Metrics,
     Thresholds,
     build_mask,
+    thresholds_from_filters,
     thresholds_to_dict,
 )
 from app.core.quality import robust_cutoff
 
 # Human-readable labels for each band filter.
 BAND_LABELS = {
-    "fw_failures": "Forward failures (frames)",
-    "bw_failures": "Backward failures (frames)",
+    "fw_failures": "Frames lost, forward",
+    "bw_failures": "Frames lost, backward",
     "opencv_error": "Max photometric error",
     "mean_error": "Mean photometric error",
     "fb_mean": "FB mean error (px)",
     "fb_max": "FB max error (px)",
     "distance": "Max single step (px)",
     "min_eigenvalue": "Min LK eigenvalue (keep ≥)",
+}
+BAND_TIPS = {
+    "fw_failures": (
+        "Frames of the tracked range the point is missing from in the forward pass\n"
+        "(reference → last). A lost point stays lost, so this counts the frames from\n"
+        "where it was lost to the end. 0 = tracked through every frame."
+    ),
+    "bw_failures": (
+        "The same for the backward pass (last → reference), which starts where the\n"
+        "forward pass ended. A point lost going forward is not tracked back and counts\n"
+        "every frame. 0 = tracked back through every frame."
+    ),
 }
 # The bands "Suggest" sets: the forward-backward errors are the primary quality signal.
 SUGGESTED_BANDS = ("fb_mean", "fb_max")
@@ -360,12 +374,14 @@ class CleanupDialog(QDialog):
     thresholdsChanged = Signal()
     applyRequested = Signal()
     undoRequested = Signal()
+    removeIncompleteRequested = Signal()
 
     def __init__(self, metrics: Metrics, defaults: Optional[Thresholds] = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Cleanup")
         self.setModal(False)
         self._metrics = metrics
+        self._complete = build_mask(metrics, thresholds_from_filters(**COMPLETE_TRACK_FILTERS))
 
         applicable = {
             name: ((name not in {"opencv_error", "mean_error"} or metrics.error_kind == "photometric")
@@ -419,6 +435,8 @@ class CleanupDialog(QDialog):
                            lower_bound=name == "min_eigenvalue",
                            axis_max=float(metrics.n_frames) if integer else None, parent=self)
             row.changed.connect(self.thresholdsChanged)
+            if name in BAND_TIPS:
+                row.enable.setToolTip(BAND_TIPS[name])
             setattr(self, name, row)
             self._rows[name] = row
             if not applicable[name]:
@@ -463,17 +481,25 @@ class CleanupDialog(QDialog):
         reset_btn = QPushButton("Reset")
         reset_btn.setToolTip("Return to the saved defaults (or keep-everything thresholds)")
         self._save_btn = QPushButton("Save as defaults")
+        self.incomplete_btn = QPushButton()
+        self.incomplete_btn.setToolTip(
+            "Remove every point that was lost on any frame of the tracked range, forward or\n"
+            "backward, so only points tracked through every frame in both directions remain.\n"
+            "Applies at once, independent of the filters above; Undo last cleanup reverts it."
+        )
         self.undo_btn = QPushButton("Undo last cleanup")
         self.apply_btn = QPushButton("Apply cleanup")
         self.apply_btn.setObjectName("primaryButton")
         close_btn = QPushButton("Close")
         # No default button: Enter in a value box only commits the value, never applies/resets.
-        for button in (suggest_btn, reset_btn, self._save_btn, self.undo_btn, self.apply_btn, close_btn):
+        for button in (suggest_btn, reset_btn, self._save_btn, self.incomplete_btn, self.undo_btn,
+                       self.apply_btn, close_btn):
             button.setAutoDefault(False)
             button.setDefault(False)
         suggest_btn.clicked.connect(self._on_suggest)
         reset_btn.clicked.connect(self._on_reset)
         self._save_btn.clicked.connect(self._on_save)
+        self.incomplete_btn.clicked.connect(self.removeIncompleteRequested)
         self.apply_btn.clicked.connect(self.applyRequested)
         self.undo_btn.clicked.connect(self.undoRequested)
         close_btn.clicked.connect(self.reject)
@@ -481,13 +507,14 @@ class CleanupDialog(QDialog):
         for b in (suggest_btn, reset_btn, self._save_btn):
             buttons.addWidget(b)
         buttons.addStretch(1)
-        for b in (self.undo_btn, self.apply_btn, close_btn):
+        for b in (self.incomplete_btn, self.undo_btn, self.apply_btn, close_btn):
             buttons.addWidget(b)
 
         layout = QVBoxLayout(self)
         layout.addWidget(filters_box)
         layout.addWidget(self.count_label)
         layout.addLayout(buttons)
+        self._set_incomplete(int((~self._complete).sum()))
         self.resize(880, self.sizeHint().height())
 
         self._apply_thresholds(self._defaults)
@@ -532,10 +559,16 @@ class CleanupDialog(QDialog):
             else:
                 label.setText("")
         self.set_counts(int((active & keep).sum()), int(active.sum()))
+        self._set_incomplete(int((active & ~self._complete).sum()))
         self.undo_btn.setEnabled(can_undo)
 
     def set_counts(self, kept: int, total: int) -> None:
         self.count_label.setText(f"Keeping {kept} / {total} points")
+
+    def _set_incomplete(self, count: int) -> None:
+        """Show how many active points are incomplete tracks (what the button removes)."""
+        self.incomplete_btn.setText(f"Remove incomplete tracks ({count})")
+        self.incomplete_btn.setEnabled(count > 0)
 
     def _on_suggest(self) -> None:
         changed = False
