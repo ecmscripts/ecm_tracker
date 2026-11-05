@@ -17,34 +17,85 @@ absolute paths, the fallback for a project moved away from its images. Whoever o
 re-verifies the images against the saved fingerprint, so a project is never applied to images
 that changed.
 
+Optional manifest entries: ``summary`` (counts shown before a project is opened), and in
+crash-recovery copies ``copy_of`` (the project the copy was made from) and ``unsaved``.
+
 Kept Qt-free and free of ``app.models``, like :mod:`app.core.tracker_io`: callers pass and
 receive plain data (``app.scripting.session`` builds and applies it).
 """
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
 import zipfile
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
 
 from app.core.atomic_io import atomic_open
-from app.core.image_pair import portable_path
+from app.core.image_pair import AlignedImagePairSequence, pair_setup_metadata, portable_path
 
 FORMAT = "ecmtracker-project"
 VERSION = 1
 SUFFIX = ".ecmproj"
 MANIFEST = "project.json"
 TRACKERS = "trackers.npz"
+SUMMARY_KEYS = ("seeds", "points", "active")
 
 
 def with_suffix(path) -> str:
     """``path`` as an absolute project path ending in :data:`SUFFIX`."""
     path = os.path.abspath(os.fspath(path))
     return path if path.lower().endswith(SUFFIX) else path + SUFFIX
+
+
+def find_project(folder) -> Optional[str]:
+    """The project kept in ``folder``: the most recently saved ``.ecmproj`` directly inside it
+    that analyses this folder's images, or None.
+
+    Projects of something else saved there (an image pair, another folder's images) are not
+    it. One that cannot be read still counts, so opening the folder reports the problem rather
+    than silently opening the bare images. Hidden files (an interrupted atomic write) are
+    ignored."""
+    folder = os.path.abspath(os.fspath(folder))
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        path = os.path.join(folder, name)
+        if not name.lower().endswith(SUFFIX) or name.startswith(".") or not os.path.isfile(path):
+            continue
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            continue
+        try:
+            manifest = read_manifest(path)
+        except ValueError:
+            found.append((stamp, name, path))  # unreadable: let opening it say why
+            continue
+        if (manifest["sequence"]["kind"] == "images" and os.path.normcase(
+                manifest_folder(manifest, folder)) == os.path.normcase(folder)):
+            found.append((stamp, name, path))
+    return max(found)[2] if found else None
+
+
+def free_project_path(directory, stem: str, taken: Iterable[str] = ()) -> str:
+    """``<directory>/<stem>.ecmproj``, or ``<stem>-2.ecmproj``, ``-3`` ... when that name is an
+    existing file or in ``taken`` (paths reserved by other open analyses). Never an existing file."""
+    taken = {os.path.normcase(os.path.abspath(p)) for p in taken}
+    number = 1
+    while True:
+        name = stem if number == 1 else f"{stem}-{number}"
+        path = os.path.abspath(os.path.join(os.fspath(directory), name + SUFFIX))
+        if not os.path.exists(path) and os.path.normcase(path) not in taken:
+            return path
+        number += 1
 
 
 def path_entry(paths, base_dir) -> dict:
@@ -78,15 +129,67 @@ def candidate_paths(entry: dict, base_dir) -> List[Tuple[List[str], bool]]:
     return found
 
 
-def write_project(path, manifest: dict, tracker_arrays: Optional[dict]) -> str:
+def sequence_spec(sequence, source_dir, base_dir) -> dict:
+    """The manifest's ``sequence`` entry for a verified sequence, paths relative to ``base_dir``."""
+    if isinstance(sequence, AlignedImagePairSequence):
+        spec = {"kind": "pair", "setup": pair_setup_metadata(sequence, base_dir),
+                "sources": path_entry(sequence.paths, base_dir)}
+    else:
+        source_dir = source_dir or os.path.dirname(os.path.abspath(sequence.paths[0]))
+        spec = {"kind": "images", "images": path_entry(sequence.paths, base_dir),
+                "source_dir": path_entry([source_dir], base_dir)}
+    spec["fingerprint"] = sequence.fingerprint
+    return spec
+
+
+def rebase_manifest(manifest: dict, base_dir) -> dict:
+    """A copy of ``manifest`` for a project stored in ``base_dir``: the relative image paths are
+    recomputed from the absolute ones, and the crash-recovery entries are dropped."""
+    manifest = copy.deepcopy(manifest)
+    manifest.pop("copy_of", None)
+    manifest.pop("unsaved", None)
+    spec = manifest["sequence"]
+    if spec["kind"] == "pair":
+        absolute = spec["sources"]["absolute"]
+        spec["sources"] = path_entry(absolute, base_dir)
+        spec["setup"]["sources"] = [portable_path(p, base_dir) for p in absolute]
+    else:
+        spec["images"] = path_entry(spec["images"]["absolute"], base_dir)
+        spec["source_dir"] = path_entry(spec["source_dir"]["absolute"], base_dir)
+    return manifest
+
+
+def manifest_folder(manifest: dict, base_dir) -> str:
+    """The image folder a manifest describes (a pair: its reference image's folder), resolved
+    like :func:`candidate_paths`: relative to ``base_dir`` when it exists there, else absolute."""
+    spec = manifest["sequence"]
+    entry = spec["source_dir"] if spec["kind"] == "images" else spec["sources"]
+    relative = os.path.normpath(os.path.join(base_dir, entry["relative"][0]))
+    folder = relative if os.path.exists(relative) else os.path.normpath(entry["absolute"][0])
+    return folder if spec["kind"] == "images" else os.path.dirname(folder)
+
+
+def manifest_summary(manifest: dict) -> dict:
+    """The manifest's ``summary`` counts (missing or invalid ones left out)."""
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        return {}
+    return {k: v for k, v in summary.items()
+            if k in SUMMARY_KEYS and type(v) is int and v >= 0}
+
+
+def write_project(path, manifest: dict, tracker_arrays: Optional[dict] = None, *,
+                  tracker_bytes: Optional[bytes] = None) -> str:
     """Atomically write a project file; returns its absolute path (with the suffix).
 
-    ``manifest`` is validated first, so an invalid one never replaces a good file."""
+    The tracker snapshot is given as arrays, or as the already serialized ``trackers.npz``
+    entry of another project (``tracker_bytes``). ``manifest`` is validated first, so an invalid
+    one never replaces a good file."""
     path = with_suffix(path)
     manifest = {"format": FORMAT, "version": VERSION, **manifest}
     _check_manifest(manifest)
     text = json.dumps(manifest, indent=2, allow_nan=False)
-    trackers = None
+    trackers = tracker_bytes
     if tracker_arrays is not None:
         buffer = io.BytesIO()
         np.savez(buffer, **tracker_arrays)
@@ -115,6 +218,16 @@ class Project:
 
 def read_project(path) -> Project:
     """Read a project file. ValueError (with a readable message) if it cannot be used."""
+    return _read(path, trackers=True)
+
+
+def read_manifest(path) -> dict:
+    """Only the validated ``project.json`` of a project file (fast: the tracker data is not
+    read). ValueError (with a readable message) if it cannot be used."""
+    return _read(path, trackers=False).manifest
+
+
+def _read(path, *, trackers: bool) -> Project:
     path = os.path.abspath(os.fspath(path))
     try:
         with zipfile.ZipFile(path) as archive:
@@ -122,7 +235,7 @@ def read_project(path) -> Project:
             if MANIFEST not in names:
                 raise ValueError("This file is not an ECM Tracker project.")
             text = archive.read(MANIFEST).decode("utf-8")
-            trackers = archive.read(TRACKERS) if TRACKERS in names else None
+            data = archive.read(TRACKERS) if trackers and TRACKERS in names else None
     except (OSError, zipfile.BadZipFile, UnicodeDecodeError, KeyError) as exc:
         raise ValueError(f"Could not read the project file: {exc}") from exc
     try:
@@ -130,7 +243,7 @@ def read_project(path) -> Project:
     except ValueError as exc:
         raise ValueError("The project file is corrupt (unreadable project.json).") from exc
     _check_manifest(manifest)
-    return Project(path, manifest, trackers)
+    return Project(path, manifest, data)
 
 
 def _reject_nonfinite(token):
@@ -193,3 +306,5 @@ def _check_manifest(manifest) -> None:
     copy_of = manifest.get("copy_of")
     if copy_of is not None and not isinstance(copy_of, str):
         raise ValueError("The project's origin is invalid.")
+    if not isinstance(manifest.get("unsaved", False), bool):
+        raise ValueError("The project's saved state is invalid.")

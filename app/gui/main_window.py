@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core import project_io, settings, trackers
+from app.core import folder_scan, project_io, settings, trackers
 from app.gui.icon_loader import ACCENT, load_icon
 from app.core.cleanup import build_mask, filters_from_thresholds, thresholds_from_dict
 from app.core.image_sequence import discover
@@ -35,7 +35,9 @@ from app.core.pair_transform import PairAlignment
 from app.core.quality import frame_quality
 from app.core.roi import ROI
 from app.gui import autosave
-from app.gui.canvas_view import CanvasView
+from app.gui.analyses_panel import AnalysesPanel
+from app.gui.canvas_view import EMPTY_HINT, CanvasView
+from app.gui.folders_dialog import OpenFoldersDialog
 from app.gui.point_tools import AddPointsTool, DeletePointsTool, snap
 from app.gui.pair_alignment import ImagePairDialog, PairAlignmentDialog
 from app.gui.point_manager import PointManagerDialog, PointSelectInteraction
@@ -59,12 +61,15 @@ from app.scripting.session import (
     ROI_KIND,
     SEEDS,
     SEQUENCE,
+    WORKSPACE,
     OperationCancelled,
     Session,
     StaleResultError,
 )
 
 MAX_RECENT = 10  # File -> Open Recent entries
+MAX_LISTED = 12  # analyses named in an unsaved-work question
+SELECT_HINT = "Select an analysis in the list on the left to open it."
 # What File -> Open Recent / drag-and-drop can open, by kind.
 RECENT_KINDS = ("project", "folder", "pair_setup")
 
@@ -84,11 +89,16 @@ def _alignment_kwargs(alignment: PairAlignment) -> dict:
     return {k: v for k, v in alignment.metadata().items() if v != default[k] or k == "translation"}
 
 
+def _is_project_file(path) -> bool:
+    return path.lower().endswith(project_io.SUFFIX) and os.path.isfile(path)
+
+
 def classify_drop(paths):
     """What a list of dropped local paths opens: ``(kind, payload)`` or ``None``.
 
-    One folder, project, pair setup or tracker file opens that; one or more images open as a
-    sequence. Anything else (several folders, mixed files) is refused."""
+    One folder, project, pair setup or tracker file opens that; several folders and/or projects
+    open as analyses; one or more images open as a sequence. Anything else (mixed files) is
+    refused."""
     if len(paths) == 1:
         path = paths[0]
         lower = path.lower()
@@ -100,6 +110,8 @@ def classify_drop(paths):
             return "pair_setup", path
         if lower.endswith(".npz"):
             return "trackers", path
+    if len(paths) > 1 and all(os.path.isdir(p) or _is_project_file(p) for p in paths):
+        return "analyses", list(paths)
     files = [p for p in paths if os.path.isfile(p)]
     if files and len(files) == len(paths) and len(discover(files)) == len(files):
         return "files", files
@@ -133,7 +145,6 @@ class MainWindow(QMainWindow):
         self._cleanup_metrics = None
         self._preview_keep = None
         self._point_manager = None
-        self._save_as_default = None  # suggested Save Project As path (a restored autosave's origin)
         self._scripts_running = False  # console/editor code is running: controls are locked
 
         # ---- timeline under the canvas: scrub, range, playback, quality --------
@@ -146,6 +157,21 @@ class MainWindow(QMainWindow):
         self._play_timer.timeout.connect(self._play_step)
 
         # ---- left pane: titled cards --------------------------------------
+        # The open analyses (one per experiment); the list takes the pane's spare height.
+        analyses_card = QGroupBox("Analyses")
+        analyses_layout = QVBoxLayout(analyses_card)
+        analyses_layout.setContentsMargins(10, 8, 10, 10)
+        self.analyses_panel = AnalysesPanel()
+        self.analyses_panel.switchRequested.connect(self._switch_analysis)
+        self.analyses_panel.openImagesRequested.connect(
+            lambda index: self._switch_analysis(index, without_project=True))
+        self.analyses_panel.saveRequested.connect(self._save_analysis)
+        self.analyses_panel.saveAsRequested.connect(self._save_analysis_as)
+        self.analyses_panel.closeRequested.connect(self._close_analysis)
+        self.analyses_panel.openFoldersRequested.connect(self._open_folders)
+        self.analyses_panel.saveAllRequested.connect(self._save_all)
+        analyses_layout.addWidget(self.analyses_panel)
+
         plugins_card = QGroupBox("Plugins")
         plugins_layout = QVBoxLayout(plugins_card)
         plugins_layout.setContentsMargins(10, 8, 10, 10)
@@ -155,8 +181,8 @@ class MainWindow(QMainWindow):
         pane_layout = QVBoxLayout(self.side_pane)
         pane_layout.setContentsMargins(8, 8, 8, 8)
         pane_layout.setSpacing(10)
+        pane_layout.addWidget(analyses_card, stretch=1)
         pane_layout.addWidget(plugins_card)
-        pane_layout.addStretch(1)  # cards hug the top; future cards stack downward
 
         # ---- splitter as central widget: [pane | canvas over timeline] -------
         workspace = QWidget()
@@ -224,7 +250,8 @@ class MainWindow(QMainWindow):
 
         # Folders, images, projects, pair setups and tracker files can be dropped on the window.
         self.setAcceptDrops(True)
-        # Crash recovery: a copy of unsaved work every minute (never while a command or script
+        # Crash recovery and the storage of inactive analyses: this window's recovery folder.
+        # The active analysis's copy is refreshed every minute (never while a command or script
         # runs: the state may be mid-change then).
         self.autosave = autosave.Autosave(
             self.session, self._can_autosave, parent=self)
@@ -240,6 +267,7 @@ class MainWindow(QMainWindow):
         self._update_status()
         self._update_tool_states()
         self._update_window_title()
+        self._refresh_analyses()
 
     # ---- menus ----------------------------------------------------------
     def _build_menus(self) -> None:
@@ -253,7 +281,13 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         open_dir = file_menu.addAction("Open &Directory...")
         open_dir.setShortcut("Ctrl+O")
+        open_dir.setStatusTip("Open a folder of images as a new analysis (or choose among its "
+                              "subfolders)")
         open_dir.triggered.connect(self._open_directory)
+        open_folders = file_menu.addAction("Open &Multiple Folders...")
+        open_folders.setShortcut("Ctrl+Alt+O")
+        open_folders.setStatusTip("Open several experiment folders at once, one analysis each")
+        open_folders.triggered.connect(self._open_folders)
         open_files = file_menu.addAction("Open &Files...")
         open_files.triggered.connect(self._open_files)
         file_menu.addAction("Open Image &Pair...").triggered.connect(self._open_image_pair)
@@ -267,6 +301,21 @@ class MainWindow(QMainWindow):
         self.save_project_as_action = file_menu.addAction("Save Project &As...")
         self.save_project_as_action.setShortcut("Ctrl+Shift+S")
         self.save_project_as_action.triggered.connect(self._save_project_as)
+        self.save_all_action = file_menu.addAction("Save A&ll Projects")
+        self.save_all_action.setShortcut("Ctrl+Alt+S")
+        self.save_all_action.setStatusTip("Save every analysis with unsaved changes (new projects "
+                                          "are saved next to their images)")
+        self.save_all_action.triggered.connect(self._save_all)
+        file_menu.addSeparator()
+        self.close_analysis_action = file_menu.addAction("&Close Analysis")
+        self.close_analysis_action.setShortcut("Ctrl+W")
+        self.close_analysis_action.triggered.connect(lambda: self._close_analysis())
+        self.next_analysis_action = file_menu.addAction("Ne&xt Analysis")
+        self.next_analysis_action.setShortcut(QKeySequence(Qt.Modifier.CTRL | Qt.Key.Key_PageDown))
+        self.next_analysis_action.triggered.connect(lambda: self._step_analysis(1))
+        self.previous_analysis_action = file_menu.addAction("Pre&vious Analysis")
+        self.previous_analysis_action.setShortcut(QKeySequence(Qt.Modifier.CTRL | Qt.Key.Key_PageUp))
+        self.previous_analysis_action.triggered.connect(lambda: self._step_analysis(-1))
         file_menu.addSeparator()
         self.save_trackers_action = file_menu.addAction("Save &Trackers...")
         self.save_trackers_action.triggered.connect(self._save_trackers)
@@ -565,14 +614,36 @@ class MainWindow(QMainWindow):
             return self._save_project()
         return answer == QMessageBox.StandardButton.Discard
 
+    def _confirm_quit(self) -> bool:
+        """Before the window closes: True to go ahead. With unsaved analyses, asks Save (all of
+        them) / Discard / Cancel."""
+        unsaved = [info for info in self.session.analyses if info.unsaved]
+        if not unsaved:
+            return True
+        if len(unsaved) == 1:
+            text = f"Save the changes to {unsaved[0].label} before quitting?"
+            save = QMessageBox.StandardButton.Save
+        else:
+            names = "\n".join(f"•  {info.label}" for info in unsaved[:MAX_LISTED])
+            more = len(unsaved) - MAX_LISTED
+            text = (f"{len(unsaved)} analyses have unsaved changes:\n\n{names}"
+                    + (f"\n   and {more} more" if more > 0 else "") + "\n\nSave them before quitting?")
+            save = QMessageBox.StandardButton.SaveAll
+        answer = QMessageBox.question(
+            self, "Unsaved changes",
+            text + "\n\nSeed points, tracking and cleanup that are not saved will be lost. "
+            "Analyses that were never saved are saved next to their images.",
+            save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel, save)
+        if answer in (QMessageBox.StandardButton.Save, QMessageBox.StandardButton.SaveAll):
+            return self._save_all()
+        return answer == QMessageBox.StandardButton.Discard
+
     def _can_autosave(self) -> bool:
         """The state is consistent: no command or script runs, and no ROI is half drawn (it
         temporarily replaces the real ROI in the state)."""
         return not (self.session.busy or self.scripting.busy or self.define_roi_action.isChecked())
 
     def _open_project(self) -> None:
-        if not self._confirm_unsaved("opening another project"):
-            return
         start = os.path.dirname(self.state.project_path or "") or self.state.source_dir or ""
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Project", start, f"ECM Tracker project (*{project_io.SUFFIX})")
@@ -580,31 +651,29 @@ class MainWindow(QMainWindow):
             self._open_project_file(path)
 
     def _open_project_file(self, path) -> bool:
-        if self._run_load(self.session.open_project, path):
-            self._save_as_default = None
-            self._remember_recent("project", self.state.project_path)
+        """Open a project as an analysis (or switch to it when it is open already)."""
+        if self._open_analysis(path):
+            self._remember_recent("project", self.state.project_path or path)
             self.statusBar().showMessage(f"Opened {os.path.basename(path)}", 5000)
             return True
         return False
 
     def _save_project(self) -> bool:
-        """Save to the open project file, or ask where (Save As). True if saved."""
-        if self.state.project_path is None:
-            return self._save_project_as()
-        return self._write_project(self.state.project_path)
+        """Save the active analysis to its project file or, never saved before, as a new project
+        next to its images (``<folder>/<folder>.ecmproj``). True if saved."""
+        if not self.state.has_sequence:
+            return False
+        if self._write_project(self.session.default_project_path()):
+            return True
+        # The image folder may be read-only: let the user choose another place.
+        return self.state.project_path is None and self._save_project_as()
 
     def _save_project_as(self) -> bool:
         if not self.state.has_sequence:
             return False
-        if self.state.project_path:
-            default = self.state.project_path
-        elif self._save_as_default:
-            default = self._save_as_default
-        else:
-            folder = self.state.source_dir or os.path.dirname(self.state.sequence.paths[0])
-            default = os.path.join(folder, os.path.basename(os.path.normpath(folder)) + project_io.SUFFIX)
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Project As", default, f"ECM Tracker project (*{project_io.SUFFIX})")
+            self, "Save Project As", self.session.default_project_path(),
+            f"ECM Tracker project (*{project_io.SUFFIX})")
         return bool(path) and self._write_project(path)
 
     def _write_project(self, path) -> bool:
@@ -615,45 +684,56 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
             return False
-        self._save_as_default = None
         self._remember_recent("project", written)
-        self.autosave.discard()  # everything is saved
-        self.statusBar().showMessage(f"Saved project {os.path.basename(written)}", 5000)
+        self.statusBar().showMessage(f"Saved project {written}", 6000)
         return True
 
     def offer_recovery(self) -> None:
-        """At startup: offer the unsaved work of an instance that did not close normally."""
-        for path in autosave.find_orphans():
-            try:
-                project = project_io.read_project(path)
-                sequence = project.manifest["sequence"]
-                if sequence["kind"] == "pair":
-                    what = "an image pair: " + ", ".join(os.path.basename(p) for p in sequence["sources"]["absolute"])
-                else:
-                    what = sequence["source_dir"]["absolute"][0]
-                origin = project.manifest.get("copy_of")
-            except ValueError:
-                autosave.discard_orphan(path)  # unreadable: nothing to offer
-                continue
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
-            answer = self._ask_recovery(
-                f"ECM Tracker did not close normally. Unsaved work from {when} was kept:\n\n{what}"
-                + (f"\n(changes to {os.path.basename(origin)})" if origin else "")
-                + "\n\nRestore it?")
-            if answer == "discard":
-                autosave.discard_orphan(path)
-                continue
-            if answer != "restore":
-                return  # keep it for the next launch
-            with self.session.suspend_recording():
-                restored = self._run_load(self.session.open_project, path, as_new=True)
-            if restored:
-                # This session's own recovery copy takes over; keep the old one until it exists.
-                if self.autosave.save_now():
-                    autosave.discard_orphan(path)
-                self._save_as_default = origin
-                self.statusBar().showMessage("Recovered unsaved work. Save it with File → Save Project.", 8000)
+        """At startup: offer the unsaved work of instances that did not close normally."""
+        orphans = autosave.find_orphans()
+        files = [path for orphan in orphans for path in orphan.files]
+        if not files:
+            for orphan in orphans:
+                autosave.discard_orphan(orphan)  # nothing unsaved (or unreadable) was left
             return
+        lines = []
+        for path in files[:MAX_LISTED]:
+            try:
+                manifest = project_io.read_manifest(path)
+                spec = manifest["sequence"]
+                if spec["kind"] == "pair":
+                    what = "image pair " + " ↔ ".join(os.path.basename(p) for p in spec["sources"]["absolute"])
+                else:
+                    what = spec["source_dir"]["absolute"][0]
+                origin = manifest.get("copy_of")
+            except ValueError:
+                continue
+            lines.append(f"•  {what}" + (f"\n    (changes to {os.path.basename(origin)})" if origin else ""))
+        if len(files) > MAX_LISTED:
+            lines.append(f"   and {len(files) - MAX_LISTED} more")
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(orphans[0].modified))
+        answer = self._ask_recovery(
+            f"ECM Tracker did not close normally. Unsaved work from {when} was kept:\n\n"
+            + "\n".join(lines) + "\n\nRestore it?")
+        if answer == "discard":
+            for orphan in orphans:
+                autosave.discard_orphan(orphan)
+            return
+        if answer != "restore":
+            return  # keep it for the next launch
+        try:
+            indices = self.session.recover_analyses(files)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Recovery failed", f"The unsaved work could not be restored:\n{exc}"
+                                 "\n\nIt is kept for the next launch.")
+            return
+        for orphan in orphans:  # copied into this window's own recovery folder
+            autosave.discard_orphan(orphan)
+        if self.session.active_analysis is None and indices:
+            self._switch_analysis(indices[0])
+        self.statusBar().showMessage(
+            f"Recovered {len(indices)} unsaved {'analysis' if len(indices) == 1 else 'analyses'}. "
+            "Save with File → Save All Projects.", 8000)
 
     def _ask_recovery(self, text: str) -> str:
         """"restore", "discard" or "later" (keep the copy for the next launch)."""
@@ -665,6 +745,224 @@ class MainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         return "restore" if clicked is restore else "discard" if clicked is discard else "later"
+
+    # ---- analyses (the workspace) ------------------------------------------
+    def _refresh_analyses(self) -> None:
+        """Show the session's analyses in the side pane and enable the workspace actions."""
+        infos = self.session.analyses
+        self.analyses_panel.set_analyses(infos)
+        active = self.session.active_analysis
+        self.save_all_action.setEnabled(any(info.unsaved for info in infos))
+        self.close_analysis_action.setEnabled(active is not None)
+        self.next_analysis_action.setEnabled(bool(infos) and (active is None or active < len(infos) - 1))
+        self.previous_analysis_action.setEnabled(bool(infos) and (active is None or active > 0))
+        self.canvas.set_empty_hint(SELECT_HINT if infos and active is None else EMPTY_HINT)
+
+    def _run_workspace(self, command, *args, **kwargs):
+        """Run a workspace command under a wait cursor: ``(result, None)``, or ``(None, error)``
+        for a failure (a cancelled image check is also reported in the status bar)."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return command(*args, **kwargs), None
+        except OperationCancelled as exc:
+            self.statusBar().showMessage("Opening cancelled.", 4000)
+            return None, exc
+        except (OSError, ValueError, RuntimeError, IndexError, cv2.error) as exc:
+            # RuntimeError: another load is still validating images (its dialog pumps events).
+            return None, exc
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _analysis_ref(self, index: int):
+        """How commands name analysis ``index``: the folder or project it was opened as (so a
+        recorded macro finds it again), else its index."""
+        return self.session.analyses[index].key or index
+
+    def _workspace_ready(self) -> bool:
+        """No command or script runs, and a half-drawn ROI is cancelled (it must not be kept)."""
+        if self.session.busy or self.scripting.busy:
+            return False
+        self._stop_playback()
+        self._cancel_roi_definition()
+        return True
+
+    def _switch_analysis(self, index: int, *, without_project: bool = False) -> bool:
+        """Make analysis ``index`` the active one, reporting failures; True on success."""
+        if not self._workspace_ready():
+            return False
+        _, error = self._run_workspace(self.session.switch_analysis, self._analysis_ref(index),
+                                       without_project=without_project)
+        if error is None:
+            return True
+        if isinstance(error, OperationCancelled):
+            return False
+        info = self.session.analyses[index]
+        if not without_project and self._can_open_without_project(info.opened, info.recovered,
+                                                                   info.folder, info.project_path):
+            if self._ask_open_images(info.project_path, error):
+                return self._switch_analysis(index, without_project=True)
+            return False
+        QMessageBox.critical(self, "Could not open the analysis", f"{info.label}\n\n{error}")
+        return False
+
+    def _open_analysis(self, path, *, without_project: bool = False) -> bool:
+        """Open a folder or project as a new analysis (or switch to it when it is open);
+        reports failures. True on success."""
+        if not self._workspace_ready():
+            return False
+        _, error = self._run_workspace(self.session.open_analysis, path,
+                                       without_project=without_project)
+        if error is None:
+            return True
+        if isinstance(error, OperationCancelled):
+            return False
+        project = project_io.find_project(path) if os.path.isdir(path) else None
+        if not without_project and project is not None and not isinstance(error, RuntimeError):
+            if self._ask_open_images(project, error):
+                return self._open_analysis(path, without_project=True)
+            return False
+        QMessageBox.critical(self, "Could not open", f"{path}\n\n{error}")
+        return False
+
+    @staticmethod
+    def _can_open_without_project(opened, recovered, folder, project) -> bool:
+        return not opened and not recovered and bool(folder) and bool(project)
+
+    def _ask_open_images(self, project: str, error) -> bool:
+        """A folder's project could not be opened: True to open its images without it."""
+        box = QMessageBox(
+            QMessageBox.Icon.Warning, "Could not open the project",
+            f"The project {os.path.basename(project)} kept in this folder could not be opened:\n\n"
+            f"{error}\n\nOpen the folder's images without it? The project file is not changed; "
+            "saving creates a new project next to it.", parent=self)
+        images = box.addButton("Open Images", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(images)
+        box.exec()
+        return box.clickedButton() is images
+
+    def _step_analysis(self, step: int) -> None:
+        """Ctrl+PgDown / Ctrl+PgUp: the next / previous analysis of the list."""
+        count = len(self.session.analyses)
+        active = self.session.active_analysis
+        target = (0 if step > 0 else count - 1) if active is None else active + step
+        if 0 <= target < count:
+            self._switch_analysis(target)
+
+    def _open_folders(self) -> None:
+        """File → Open Multiple Folders: choose a folder, then the image folders in it to open."""
+        start = os.path.dirname(self.state.source_dir) if self.state.source_dir else ""
+        root = QFileDialog.getExistingDirectory(
+            self, "Choose the folder that contains the experiment folders", start)
+        if root:
+            self._choose_folders(root)
+
+    def _choose_folders(self, root) -> None:
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            folders, truncated = folder_scan.scan(root)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not folders:
+            QMessageBox.warning(self, "No images", f"No folders with supported images were found in\n{root}")
+            return
+        open_folders = [f.path for f in folders if self.session.find_analysis(f.path) is not None]
+        dialog = OpenFoldersDialog(root, folders, open_folders, truncated, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            chosen = dialog.selected()
+        finally:
+            dialog.deleteLater()
+        if chosen and self._add_analyses(chosen):
+            self._remember_recent("folder", root)
+
+    def _add_analyses(self, paths) -> bool:
+        """Add folders / projects as analyses (nothing is decoded) and open the first new one."""
+        if not self._workspace_ready():
+            return False
+        before = len(self.session.analyses)
+        indices, error = self._run_workspace(self.session.add_analyses, list(paths))
+        if error is not None:
+            QMessageBox.critical(self, "Could not add the folders", str(error))
+            return False
+        added = sum(1 for index in indices if index >= before)
+        self.statusBar().showMessage(
+            f"Added {added} {'analysis' if added == 1 else 'analyses'}." if added
+            else "Those analyses are open already.", 5000)
+        if indices[0] != self.session.active_analysis:
+            self._switch_analysis(indices[0])
+        return True
+
+    def _save_analysis(self, index: int) -> bool:
+        """Save one analysis (the active one, or another without switching to it)."""
+        if index == self.session.active_analysis:
+            return self._save_project()
+        try:
+            written = self.session.save_analysis(self._analysis_ref(index))
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+            return False
+        self.statusBar().showMessage(f"Saved project {written}", 6000)
+        return True
+
+    def _save_analysis_as(self, index: int) -> bool:
+        if index == self.session.active_analysis:
+            return self._save_project_as()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Project As", self.session.default_project_path(index),
+            f"ECM Tracker project (*{project_io.SUFFIX})")
+        if not path:
+            return False
+        try:
+            written = self.session.save_analysis(self._analysis_ref(index), path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+            return False
+        self._remember_recent("project", written)
+        self.statusBar().showMessage(f"Saved project {written}", 6000)
+        return True
+
+    def _save_all(self) -> bool:
+        """Save every analysis with unsaved changes; True if all of them were saved."""
+        if self.scripting.busy or self.session.busy:
+            return False
+        self._cancel_roi_definition()  # a half-drawn ROI must not be saved
+        try:
+            written = self.session.save_all_projects()
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+            return False
+        self.statusBar().showMessage(
+            f"Saved {len(written)} {'project' if len(written) == 1 else 'projects'}." if written
+            else "Nothing to save.", 5000)
+        return True
+
+    def _close_analysis(self, index=None) -> bool:
+        """Close an analysis (default: the active one), asking about its unsaved changes."""
+        active = self.session.active_analysis
+        index = active if index is None else index
+        if index is None or not self._workspace_ready():
+            return False
+        info = self.session.analyses[index]
+        if info.unsaved:
+            answer = QMessageBox.question(
+                self, "Unsaved changes",
+                f"Save the changes to {info.label} before closing it?\n\n"
+                "Seed points, tracking and cleanup that are not saved will be lost.",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save)
+            if answer == QMessageBox.StandardButton.Save:
+                if not self._save_analysis(index):
+                    return False
+            elif answer != QMessageBox.StandardButton.Discard:
+                return False
+        _, error = self._run_workspace(self.session.close_analysis, self._analysis_ref(index))
+        if error is not None and not isinstance(error, OperationCancelled):
+            QMessageBox.critical(self, "Could not close the analysis", str(error))
+            return False
+        return error is None
 
     # ---- recent files & drag-and-drop -------------------------------------
     def _recent(self) -> list:
@@ -720,20 +1018,33 @@ class MainWindow(QMainWindow):
         self._open_path(kind, path)
 
     def _open_path(self, kind: str, payload) -> None:
-        """Open what File → Open Recent or a drop names (asking about unsaved work first)."""
+        """Open what File → Open Recent or a drop names; everything but a tracker file opens as
+        a new analysis (the open ones stay open)."""
         if kind == "trackers":
             self._load_trackers_file(payload)
-            return
-        if not self._confirm_unsaved("opening another project"):
-            return
-        if kind == "project":
+        elif kind == "project":
             self._open_project_file(payload)
         elif kind == "folder":
             self._open_directory_path(payload)
         elif kind == "pair_setup":
             self._open_pair_setup_file(payload)
         elif kind == "files":
-            self._run_load(self.session.open_files, payload)
+            self._run_load(self.session.open_files, payload, new_analysis=True)
+        elif kind == "analyses":
+            usable = [p for p in payload if not os.path.isdir(p) or self._has_images(p)]
+            if not usable:
+                QMessageBox.warning(self, "No images", "None of the dropped folders contains supported images.")
+            elif self._add_analyses(usable) and len(usable) < len(payload):
+                skipped = len(payload) - len(usable)
+                self.statusBar().showMessage(
+                    f"Skipped {skipped} {'folder' if skipped == 1 else 'folders'} without images.", 6000)
+
+    @staticmethod
+    def _has_images(folder) -> bool:
+        try:
+            return bool(discover(folder))
+        except OSError:
+            return False
 
     def dragEnterEvent(self, event) -> None:
         urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
@@ -756,23 +1067,23 @@ class MainWindow(QMainWindow):
 
     # ---- sequence loading ----------------------------------------------
     def _open_directory(self) -> None:
-        if not self._confirm_unsaved("opening other images"):
-            return
         start = self.state.source_dir or ""
         directory = QFileDialog.getExistingDirectory(self, "Open Image Directory", start)
         if directory:
             self._open_directory_path(directory)
 
     def _open_directory_path(self, directory) -> None:
-        if not discover(directory):
-            QMessageBox.warning(self, "No images", "No supported images were found.")
-            return
-        if self._run_load(self.session.open_directory, directory):
-            self._remember_recent("folder", directory)
+        """Open a folder of images as an analysis (with the project kept in it, if any). A
+        folder without images of its own lists its image subfolders to choose from."""
+        if self._has_images(directory):
+            if self._open_analysis(directory):
+                self._remember_recent("folder", directory)
+        elif os.path.isdir(directory):
+            self._choose_folders(directory)
+        else:
+            QMessageBox.warning(self, "Not found", f"{directory}\n\nis not a folder.")
 
     def _open_files(self) -> None:
-        if not self._confirm_unsaved("opening other images"):
-            return
         start = self.state.source_dir or ""
         files, _ = QFileDialog.getOpenFileNames(
             self,
@@ -785,7 +1096,7 @@ class MainWindow(QMainWindow):
         if not discover(files):
             QMessageBox.warning(self, "No images", "No supported images were found.")
             return
-        self._run_load(self.session.open_files, files)
+        self._run_load(self.session.open_files, files, new_analysis=True)
 
     def _run_load(self, command, *args, **kwargs) -> bool:
         """Run a session loading command with the GUI's error reporting; True on success."""
@@ -804,10 +1115,10 @@ class MainWindow(QMainWindow):
     def load_sequence_from_paths(self, paths, source_dir) -> bool:
         """Public entry to load an explicit, pre-ordered image-path list.
 
-        Order is preserved verbatim (``ImageSequence`` does not re-sort). Resets all downstream
-        state and emits ``sequence_changed``, exactly like File -> Open (which also means asking
-        about unsaved work first; False if the user cancels). Used by loader plugins that order
-        frames by an acquisition log rather than by filename."""
+        Order is preserved verbatim (``ImageSequence`` does not re-sort). The images replace the
+        active analysis's (all downstream state is reset and ``sequence_changed`` emitted), so
+        its unsaved work is asked about first (False if the user cancels). Used by loader plugins
+        that order frames by an acquisition log rather than by filename."""
         if not self._confirm_unsaved("loading other images"):
             return False
         return self._load_paths(paths, source_dir)
@@ -828,10 +1139,11 @@ class MainWindow(QMainWindow):
         self._commit_sequence(sequence, source_dir, setup_path=setup_path)
         return True
 
-    def _commit_sequence(self, sequence, source_dir, *, setup_path=None) -> None:
+    def _commit_sequence(self, sequence, source_dir, *, setup_path=None, new_analysis=False) -> None:
         # Commit only after every frame has decoded and passed the common-shape check. A failed
         # candidate therefore leaves the existing project completely untouched.
-        self.session.adopt_sequence(sequence, source_dir, setup_path=setup_path)
+        self.session.adopt_sequence(sequence, source_dir, setup_path=setup_path,
+                                    new_analysis=new_analysis)
 
     @contextmanager
     def _progress_dialog(self, label: str, total: int, delay_ms: int):
@@ -862,7 +1174,7 @@ class MainWindow(QMainWindow):
         if kinds & {SEQUENCE, RANGE}:
             self._teardown_session_ui()
             return
-        if kinds - {FRAME, PARAMS, DISPLAY, PAIR, PROJECT}:
+        if kinds - {FRAME, PARAMS, DISPLAY, PAIR, PROJECT, WORKSPACE}:
             self._cancel_roi_definition(silent=True)
         if RESULT in kinds:
             if self._cleanup_dialog is not None:
@@ -885,6 +1197,8 @@ class MainWindow(QMainWindow):
         self._update_window_title()  # project name and the unsaved-changes marker
         self._update_status()
         self._update_tool_states()
+        if kinds - {FRAME, DISPLAY}:
+            self._refresh_analyses()  # the list, and the active row's counts and unsaved marker
         if SEQUENCE in kinds:
             self.signals.sequence_changed.emit()
         else:
@@ -925,8 +1239,6 @@ class MainWindow(QMainWindow):
         box.show()
 
     def _open_image_pair(self) -> None:
-        if not self._confirm_unsaved("opening other images"):
-            return
         chooser = ImagePairDialog(self.state.source_dir or "", self)
         try:
             if chooser.exec() != QDialog.DialogCode.Accepted:
@@ -989,17 +1301,22 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Alignment failed", str(exc))
             return
         setup_path = self.state.pair_setup_path if editing else None
-        self._commit_sequence(candidate, os.path.dirname(sequence.paths[0]), setup_path=setup_path)
+        if self.session.busy:
+            return  # another load runs (its progress dialog pumps events)
+        try:
+            self._commit_sequence(candidate, os.path.dirname(sequence.paths[0]), setup_path=setup_path,
+                                  new_analysis=not editing)
+        except (OSError, ValueError) as exc:  # the current analysis could not be stored
+            QMessageBox.critical(self, "Alignment failed", str(exc))
+            return
         if editing:
             self.session.record_command("session", "set_pair_alignment", **_alignment_kwargs(alignment))
         else:
             self.session.record_command("session", "open_image_pair", *candidate.paths,
-                                        **_alignment_kwargs(alignment))
+                                        new_analysis=True, **_alignment_kwargs(alignment))
         self.statusBar().showMessage("Aligned pair loaded. Use File → Save Pair Setup to save this alignment.", 6000)
 
     def _open_pair_setup(self) -> None:
-        if not self._confirm_unsaved("opening other images"):
-            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Pair Setup", self.state.source_dir or "",
             "Image pair setup (*.ecmpair.json)",
@@ -1009,7 +1326,7 @@ class MainWindow(QMainWindow):
 
     def _open_pair_setup_file(self, path) -> None:
         try:
-            self.session.open_pair_setup(path)
+            self.session.open_pair_setup(path, new_analysis=True)
         except (OSError, ValueError, cv2.error) as exc:
             QMessageBox.critical(self, "Open pair setup failed", str(exc))
             return
@@ -1058,7 +1375,7 @@ class MainWindow(QMainWindow):
             self.scripting.request_stop()
             event.ignore()
             return
-        if not self._confirm_unsaved("quitting") or not self.scripting.confirm_quit():
+        if not self._confirm_quit() or not self.scripting.confirm_quit():
             event.ignore()
             return
         self._stop_playback()

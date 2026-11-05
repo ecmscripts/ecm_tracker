@@ -175,6 +175,19 @@ QPushButton#pluginManageButton {
 }
 QPushButton#pluginManageButton:hover { background: transparent; color: #1d4ed8; text-decoration: underline; }
 
+/* ---- Analyses card (side pane): the open analyses, one two-line row each --- */
+QListWidget#analysisList {
+    background: #ffffff;
+    border: 1px solid #d6dade;
+    border-radius: 6px;
+    padding: 2px;
+    outline: none;
+}
+QListWidget#analysisList::item { border-radius: 4px; }
+QListWidget#analysisList::item:hover { background: #f0f2f5; }
+QListWidget#analysisList::item:selected { background: #e7efff; }
+QLabel#analysisEmpty { color: #8a9099; }
+
 /* ---- Plugin Manager window -------------------------------------------- */
 QListWidget#pluginList {
     background: #ffffff;

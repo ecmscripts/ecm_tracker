@@ -435,7 +435,7 @@ def test_gui_actions_record_a_replayable_macro():
     script = macro.toPlainText()
     body = [line for line in script.splitlines() if line.startswith("session.")]
     names = [line.split("(")[0] for line in body]
-    assert names == ["session.open_directory", "session.set_frame_range", "session.set_roi_rectangle",
+    assert names == ["session.open_analysis", "session.set_frame_range", "session.set_roi_rectangle",
                      "session.detect_corners", "session.track", "session.cleanup",
                      "session.remove_points", "session.export_npy"], names
     assert "session.set_roi_rectangle(60.12, 50.46, 240.0, 180.0)" in script

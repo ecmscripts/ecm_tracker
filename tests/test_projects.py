@@ -240,18 +240,39 @@ class WindowProjects(_TempDirs):
         window = self.tracked_window()
         self.assertTrue(window.isWindowModified())
         self.assertIn("[*]", window.windowTitle())
-        target = str(self.root / "saved.ecmproj")
-        with patch.object(QFileDialog, "getSaveFileName", return_value=(target, "")) as ask:
-            self.assertTrue(window._save_project())  # untitled: Save asks where
-        self.assertTrue(ask.called)
+        with patch.object(QFileDialog, "getSaveFileName") as ask:
+            self.assertTrue(window._save_project())  # untitled: saved next to its images
+        ask.assert_not_called()
+        target = self.images / "images.ecmproj"
+        self.assertTrue(target.is_file())
+        self.assertEqual(window.state.project_path, str(target))
         self.assertFalse(window.isWindowModified())
-        self.assertIn("saved.ecmproj", window.windowTitle())
+        self.assertIn("images.ecmproj", window.windowTitle())
         window.session.cleanup(fb_mean=0.001)
         self.assertTrue(window.isWindowModified())
         with patch.object(QFileDialog, "getSaveFileName") as ask:
             self.assertTrue(window._save_project())  # titled: saves in place
         ask.assert_not_called()
         self.assertFalse(window.isWindowModified())
+
+    def test_untitled_save_falls_back_to_save_as_when_the_folder_refuses(self):
+        window = self.tracked_window()
+        real, calls = window.session.save_project, []
+
+        def save(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise PermissionError("read-only folder")
+            return real(path)
+
+        target = str(self.root / "elsewhere.ecmproj")
+        with patch.object(window.session, "save_project", side_effect=save), \
+                patch.object(QMessageBox, "critical") as report, \
+                patch.object(QFileDialog, "getSaveFileName", return_value=(target, "")):
+            self.assertTrue(window._save_project())
+        self.assertTrue(report.called)
+        self.assertEqual(calls, [str(self.images / "images.ecmproj"), target])
+        self.assertEqual(window.state.project_path, target)
 
     def test_saving_during_an_roi_redefinition_keeps_the_real_roi(self):
         window = self.window()
@@ -262,9 +283,8 @@ class WindowProjects(_TempDirs):
         window._begin_roi_definition("rectangle")  # the half-drawn ROI replaces the real one
         self.assertTrue(window.define_roi_action.isChecked())
         self.assertFalse(window._can_autosave())
-        target = str(self.root / "mid-roi.ecmproj")
-        with patch.object(QFileDialog, "getSaveFileName", return_value=(target, "")):
-            self.assertTrue(window._save_project())
+        target = str(self.images / "images.ecmproj")
+        self.assertTrue(window._save_project())
         self.assertFalse(window.define_roi_action.isChecked())
         self.assertEqual(window.session.roi_corners, roi)
         reopened = Session()
@@ -290,26 +310,26 @@ class WindowProjects(_TempDirs):
         with patch.object(QMessageBox, "question", return_value=Cancel) as ask:
             self.assertFalse(window.close())
         self.assertTrue(ask.called and window.isVisible())
-        target = str(self.root / "on-close.ecmproj")
-        with patch.object(QMessageBox, "question", return_value=Save), \
-                patch.object(QFileDialog, "getSaveFileName", return_value=(target, "")):
+        with patch.object(QMessageBox, "question", return_value=Save):
             self.assertTrue(window.close())
-        self.assertTrue(os.path.isfile(target))
+        self.assertTrue((self.images / "images.ecmproj").is_file())  # saved next to its images
 
-    def test_opening_other_images_asks_first(self):
+    def test_opening_other_images_keeps_the_current_analysis(self):
         window = self.tracked_window()
         other = self.root / "other"
         make_sequence(str(other), n_frames=3)
-        with patch.object(QMessageBox, "question", return_value=Cancel), \
-                patch.object(QFileDialog, "getExistingDirectory") as choose:
-            window._open_directory()
-        choose.assert_not_called()
-        self.assertEqual(window.state.total_images, 8)
-        with patch.object(QMessageBox, "question", return_value=Discard), \
+        with patch.object(QMessageBox, "question") as ask, \
                 patch.object(QFileDialog, "getExistingDirectory", return_value=str(other)):
             window._open_directory()
+        ask.assert_not_called()  # nothing is replaced, so there is nothing to ask about
         self.assertEqual(window.state.total_images, 3)
         self.assertFalse(window.session.has_unsaved_changes)
+        first, second = window.session.analyses
+        self.assertEqual((first.label, second.label), ("images", "other"))
+        self.assertTrue(first.unsaved and first.n_points == 30 and second.active)
+        self.assertTrue(window._switch_analysis(0))
+        self.assertEqual(window.state.total_images, 8)
+        self.assertTrue(window.session.has_result and window.session.has_unsaved_changes)
 
     def test_recent_files_menu(self):
         window = self.window()
@@ -345,7 +365,9 @@ class WindowProjects(_TempDirs):
         self.assertEqual(classify_drop([str(trackers)]), ("trackers", str(trackers)))
         self.assertEqual(classify_drop(images[:3])[0], "files")
         self.assertIsNone(classify_drop([images[0], str(text)]))
-        self.assertIsNone(classify_drop([str(self.images), str(self.root)]))
+        self.assertIsNone(classify_drop([images[0], str(self.images)]))
+        self.assertEqual(classify_drop([str(self.images), project]),
+                         ("analyses", [str(self.images), project]))
 
         window = self.window()
         window._open_path("project", project)
@@ -366,23 +388,28 @@ class Recovery(_TempDirs):
         self.addCleanup(close_discarding, window)
         return window
 
+    @staticmethod
+    def copies(window):
+        """The project copies in the window's recovery folder."""
+        return sorted(Path(window.autosave.directory).glob("*" + project_io.SUFFIX))
+
     def test_autosave_writes_only_unsaved_work_and_cleans_up(self):
         from app.gui import autosave
         window = self.window()
         window.session.open_directory(self.images)
         window.autosave.tick()
-        self.assertFalse(os.path.exists(window.autosave.path))  # nothing worth protecting
+        self.assertEqual(self.copies(window), [])  # nothing worth protecting
         window.session.set_roi_rectangle(60, 50, 240, 180)
         window.session.detect_corners(maxCorners=20)
         window.autosave.tick()
-        self.assertTrue(os.path.isfile(window.autosave.path))
+        [copy] = self.copies(window)
+        self.assertTrue(project_io.read_manifest(copy)["unsaved"])
         self.assertEqual(autosave.find_orphans(), [])  # locked by this running window
-        with patch.object(window.session, "save_project_copy") as write:
+        with patch.object(window.session, "_write_project") as write:
             window.autosave.tick()  # unchanged since the last copy
         write.assert_not_called()
-        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(self.root / "s.ecmproj"), "")):
-            window._save_project()
-        self.assertFalse(os.path.exists(window.autosave.path))  # saved: the copy is gone
+        window._save_project()
+        self.assertEqual(self.copies(window), [])  # saved: the copy is gone
 
     def test_autosave_waits_while_busy_and_reports_errors(self):
         window = self.window()
@@ -390,47 +417,56 @@ class Recovery(_TempDirs):
         window.session.add_seeds([(50, 50), (100, 80)])
         with patch.object(type(window.session), "busy", new=True):
             window.autosave.tick()
-        self.assertFalse(os.path.exists(window.autosave.path))
+        self.assertFalse(os.path.exists(window.autosave.directory))
         messages = []
         window.autosave.failed.connect(messages.append)
-        with patch.object(window.session, "save_project_copy", side_effect=OSError("disk full")):
+        with patch.object(window.session, "_write_project", side_effect=OSError("disk full")):
             window.autosave.tick()
             window.autosave.tick()
         self.assertEqual(messages, ["Autosave failed: disk full"])  # reported once
 
     def test_crashed_instance_work_is_offered_and_restored(self):
         from app.gui import autosave
+        other = self.root / "other"
+        make_sequence(str(other), n_frames=3)
         crashed = self.window()
         crashed.session.open_directory(self.images)
         crashed.session.add_seeds([(50, 50), (100, 80), (150, 60)])
+        crashed.session.open_analysis(other)  # the first analysis waits on disk, unsaved
+        crashed.session.add_seeds([(20, 20)])
         crashed.autosave.tick()
-        orphan = crashed.autosave.path
-        crashed.autosave._lock.unlock()  # what a crash leaves: the file, but no live lock
+        folder = crashed.autosave.directory
+        crashed.autosave._lock.unlock()  # what a crash leaves: the folder, but no live lock
         crashed.autosave._lock = None
-        self.assertEqual(autosave.find_orphans(), [orphan])
+        [orphan] = autosave.find_orphans()
+        self.assertEqual(len(orphan.files), 2)
 
         fresh = self.window()
         with patch.object(fresh, "_ask_recovery", return_value="later") as ask:
             fresh.offer_recovery()
-        self.assertTrue(ask.called and os.path.exists(orphan))
-        # The old copy survives until this session has written its own.
-        with patch.object(fresh, "_ask_recovery", return_value="restore"), \
-                patch.object(fresh.autosave, "save_now", return_value=False):
-            fresh.offer_recovery()
-        self.assertTrue(os.path.exists(orphan))
+        self.assertTrue(ask.called and os.path.isdir(folder))
         with patch.object(fresh, "_ask_recovery", return_value="restore"):
             fresh.offer_recovery()
-        self.assertEqual(fresh.session.n_seeds, 3)
+        self.assertFalse(os.path.exists(folder))  # copied into the fresh window's own folder
+        self.assertEqual(len(self.copies(fresh)), 2)
+        infos = {info.label: info for info in fresh.session.analyses}
+        self.assertEqual(set(infos), {"images", "other"})
+        self.assertTrue(all(info.recovered and info.unsaved for info in infos.values()))
+        self.assertEqual((infos["images"].n_seeds, infos["other"].n_seeds), (3, 1))
+        self.assertIsNotNone(fresh.session.active_analysis)
         self.assertIsNone(fresh.state.project_path)
         self.assertTrue(fresh.session.has_unsaved_changes)  # restored work still needs a save
-        self.assertTrue(os.path.isfile(fresh.autosave.path))
-        self.assertFalse(os.path.exists(orphan))
+        self.assertTrue(fresh._save_all())
+        self.assertTrue((self.images / "images.ecmproj").is_file())
+        self.assertTrue((other / "other.ecmproj").is_file())
+        self.assertEqual(self.copies(fresh), [])
+        self.assertFalse(any(info.unsaved or info.recovered for info in fresh.session.analyses))
 
     def test_discarding_or_unreadable_orphans_removes_them(self):
         from app.gui import autosave
         directory = autosave.recovery_dir()
         os.makedirs(directory)
-        junk = os.path.join(directory, "autosave-junk.ecmproj")
+        junk = os.path.join(directory, "autosave-junk.ecmproj")  # the earlier one-file layout
         Path(junk).write_text("not a project")
         window = self.window()
         with patch.object(window, "_ask_recovery") as ask:
@@ -441,20 +477,37 @@ class Recovery(_TempDirs):
         session = Session()
         session.open_directory(self.images)
         session.add_seeds([(50, 50)])
-        orphan = session.save_project_copy(os.path.join(directory, "autosave-x.ecmproj"))
-        with patch.object(window, "_ask_recovery", return_value="discard"):
+        legacy = session.save_project_copy(os.path.join(directory, "autosave-x.ecmproj"))
+        folder = os.path.join(directory, "0123abcd")
+        session.save_project_copy(os.path.join(folder, "a.ecmproj"))
+        with patch.object(window, "_ask_recovery", return_value="discard") as ask:
             window.offer_recovery()
-        self.assertFalse(os.path.exists(orphan))
+        self.assertIn("images", ask.call_args.args[0])
+        self.assertFalse(os.path.exists(legacy) or os.path.exists(folder))
 
-    def test_normal_close_removes_the_recovery_file(self):
+    def test_saved_work_is_not_offered(self):
+        from app.gui import autosave
+        session = Session()
+        session.open_directory(self.images)
+        session.add_seeds([(50, 50)])
+        session.save_project(self.root / "p.ecmproj")
+        folder = os.path.join(autosave.recovery_dir(), "feed")
+        session.save_project_copy(os.path.join(folder, "a.ecmproj"))  # "unsaved": false
+        window = self.window()
+        with patch.object(window, "_ask_recovery") as ask:
+            window.offer_recovery()
+        ask.assert_not_called()
+        self.assertFalse(os.path.exists(folder))
+
+    def test_normal_close_removes_the_recovery_folder(self):
         window = self.window()
         window.session.open_directory(self.images)
         window.session.add_seeds([(50, 50)])
         window.autosave.tick()
-        path = window.autosave.path
-        self.assertTrue(os.path.isfile(path))
+        folder = window.autosave.directory
+        self.assertTrue(os.path.isdir(folder))
         close_discarding(window)
-        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(folder) or os.path.exists(folder + ".lock"))
 
 
 if __name__ == "__main__":

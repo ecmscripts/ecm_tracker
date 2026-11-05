@@ -91,7 +91,9 @@ Rules (the `--check-plugin` command verifies the mechanical ones):
    `ctx.subscribe(engine, callback)` and receives the `frozenset` of kinds once per outermost
    command, whoever called it (window, console, script).
 9. **Host changes.** Override `on_session_changed(kinds)` (kinds: `Change.SEQUENCE`,
-   `RANGE`, `FRAME`, `ROI`, `SEEDS`, `RESULT`, `MASK`, `PARAMS`, `DISPLAY`, `PAIR`, `PROJECT`). It
+   `RANGE`, `FRAME`, `ROI`, `SEEDS`, `RESULT`, `MASK`, `PARAMS`, `DISPLAY`, `PAIR`, `PROJECT`,
+   `WORKSPACE`). Switching to another open analysis (the app can hold several experiments) arrives
+   as `SEQUENCE`, like loading new images: reset what belonged to the old images. It
    receives only the changes made by **others** (the user, a script, another plugin); do the
    follow-up of your own session changes inside the command that made them. It runs before the
    GUI refreshes and before windows hear about the change. Changes you make there are
@@ -107,7 +109,8 @@ engine is recorded as the GUI-only `app.launch_plugin("id")`.
 
 Before a window action runs a command that **replaces the images** (`ctx.session.load_sequence`
 inside an engine command), the window calls `if not self.ctx.confirm_unsaved(): return`, so the
-user can save unsaved seed points and tracking first, exactly as File → Open offers. Engines
+user can save the active analysis's unsaved seed points and tracking first. (Those commands
+replace the active analysis's images; File → Open adds a new analysis and asks nothing.) Engines
 never ask (scripts and macros run unattended).
 
 ## Data: one coherent snapshot

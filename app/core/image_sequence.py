@@ -140,6 +140,25 @@ class ImageSequence:
         """Return the frame at `index` as a single-channel uint8 grayscale array."""
         return cv2.cvtColor(self.load_bgr(index), cv2.COLOR_BGR2GRAY)
 
+    def unchanged_on_disk(self) -> bool:
+        """True if the sequence was validated and every file still has the size and
+        modification time it had then (a cheap check: nothing is decoded)."""
+        if self._file_signatures is None:
+            return False
+        for path, signature in zip(self.paths, self._file_signatures):
+            try:
+                stat = os.stat(path)
+            except OSError:
+                return False
+            if (stat.st_size, stat.st_mtime_ns) != signature:
+                return False
+        return True
+
+    def release_frames(self) -> None:
+        """Drop the cached decoded frames; they are decoded again when next needed. The
+        validation (fingerprint and file signatures) is kept."""
+        self._cache.clear()
+
     def validate_all(self, progress_cb=None) -> bool:
         """Decode every frame, enforce a common shape, and compute an ordered content fingerprint.
 

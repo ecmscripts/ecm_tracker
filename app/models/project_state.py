@@ -106,6 +106,9 @@ class ProjectState:
         """``use_saved_defaults=False`` ignores the per-user parameter defaults in settings.json
         and starts from the built-in ones, so headless scripts behave the same on every machine."""
         self.revision = 0
+        # Advanced by parameter (and pair editor) changes, which do not touch `revision`: with it,
+        # (revision, settings_revision) identifies everything a project file stores.
+        self.settings_revision = 0
         self.sequence: Optional[ImageSequence] = None
         self.source_dir: Optional[str] = None
         self.pair_setup_path: Optional[str] = None
@@ -139,6 +142,10 @@ class ProjectState:
     def touch(self) -> None:
         """Advance scientific state; display-only navigation does not change this revision."""
         self.revision += 1
+
+    def touch_settings(self) -> None:
+        """Detection / tracking parameters changed (they are saved in projects)."""
+        self.settings_revision += 1
 
     @property
     def has_unsaved_changes(self) -> bool:
@@ -185,6 +192,19 @@ class ProjectState:
         self.reference_index = 0
         self.last_index = len(sequence) - 1
         self.current_index = 0
+        self.roi = None
+        self.features = None
+        self.result = None
+        self.active_mask = None
+        self.undo_stack = []
+
+    def unload(self) -> None:
+        """Back to no sequence at all (the last open analysis was closed); parameters stay."""
+        self.touch()
+        self.sequence = None
+        self.source_dir = self.pair_setup_path = self.project_path = None
+        self.saved_revision = None
+        self.reference_index = self.last_index = self.current_index = 0
         self.roi = None
         self.features = None
         self.result = None

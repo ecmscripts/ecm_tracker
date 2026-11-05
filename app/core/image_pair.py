@@ -140,6 +140,13 @@ class AlignedImagePairSequence(ImageSequence):
             self._cache[index] = image
         return self._cache[index]
 
+    def unchanged_on_disk(self):
+        return self.fingerprint is not None and self._sources.unchanged_on_disk()
+
+    def release_frames(self):
+        super().release_frames()
+        self._sources.release_frames()
+
     def validate_all(self, progress_cb=None):
         if not self._sources.validate_all():
             return False

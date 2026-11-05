@@ -42,6 +42,7 @@ from app.scripting.session import (
     ROI_KIND,
     SEEDS,
     SEQUENCE,
+    WORKSPACE,
     OperationCancelled,
     SessionError,
     StaleResultError,
@@ -78,7 +79,9 @@ class Change:
     tracking result was installed or discarded (resets the mask); ``MASK`` the active keep-mask
     changed; ``PARAMS`` detection/tracking parameters; ``DISPLAY`` marker display preferences;
     ``PAIR`` image-pair editor settings; ``PROJECT`` the project file or the saved/unsaved state
-    (a save, or a project opened).
+    (a save, or a project opened); ``WORKSPACE`` the list of open analyses changed (one added,
+    saved or closed). Switching to another analysis also reports ``SEQUENCE``: to an engine it is
+    a new image sequence.
     """
 
     SEQUENCE = SEQUENCE
@@ -92,6 +95,7 @@ class Change:
     DISPLAY = DISPLAY
     PAIR = PAIR
     PROJECT = PROJECT
+    WORKSPACE = WORKSPACE
 
 
 def require_int(value, name: str) -> int:

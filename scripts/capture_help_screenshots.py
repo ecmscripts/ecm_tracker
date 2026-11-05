@@ -102,6 +102,21 @@ def capture(scratch):
     host._run_tracking()
     assert host.state.result is not None
     host._go_to_frame(11)
+    # Two more experiments in the Analyses list: one only listed, one with a saved project.
+    from app.scripting import Session
+    extra = []
+    for number in (2, 3):
+        folder = scratch / f"specimen_{number:02d}"
+        folder.mkdir()
+        for t in range(12):
+            assert cv2.imwrite(str(folder / f"frame_{t:02d}.png"), base)
+        extra.append(folder)
+    seeded = Session()
+    seeded.open_directory(extra[1])
+    seeded.set_roi_rectangle(65, 55, 575, 365)
+    seeded.detect_grid(spacing_x=40, spacing_y=40)
+    seeded.save_project(extra[1] / "specimen_03.ecmproj")
+    host.session.add_analyses(extra)
     host.statusBar().clearMessage()
     shot(host, "workspace.png")
 

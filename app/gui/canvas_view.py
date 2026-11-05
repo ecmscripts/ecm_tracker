@@ -66,6 +66,7 @@ class CanvasView(QWidget):
         self._transform = QTransform()
         self._preview_keep_mask = None  # set by cleanup preview: bool (P,) over active points
         self._scale_cache = (None, {})  # ((id(result), revision), {color mode: scale})
+        self._empty_hint = EMPTY_HINT  # shown without an image
         # Plugin extension points (see app/plugins/api.py). Overlays are callables
         # fn(painter, canvas) drawn in screen space after the built-in overlays; the optional
         # interaction handler receives image-space mouse events while installed.
@@ -80,6 +81,12 @@ class CanvasView(QWidget):
         self.setMinimumSize(320, 240)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
+
+    def set_empty_hint(self, text: str) -> None:
+        """The text shown while no image is loaded."""
+        if text != self._empty_hint:
+            self._empty_hint = text
+            self.update()
 
     def reset_view(self) -> None:
         self._zoom = 1.0
@@ -325,7 +332,7 @@ class CanvasView(QWidget):
         painter.fillRect(self.rect(), QColor(30, 30, 30))
         if self._qimage.isNull():
             painter.setPen(QColor(150, 154, 160))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, EMPTY_HINT)
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._empty_hint)
             return
         self._transform = self._build_transform()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)

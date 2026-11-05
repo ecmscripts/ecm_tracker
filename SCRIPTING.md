@@ -104,6 +104,17 @@ session.save_project_copy(path)           # a backup; not recorded, changes noth
 session.project_path                      # the open project file (None: untitled)
 session.has_unsaved_changes               # seeds/result differ from the last save or load
 
+# several analyses (one per experiment folder; every command above works on the active one)
+session.add_analyses([folder_a, folder_b, "c.ecmproj"])  # list them; nothing is decoded yet
+session.open_analysis(folder)             # add (or find) one and make it active
+session.switch_analysis(folder)           # or an index; the current one waits on disk, unsaved
+                                          # work included
+session.analyses / session.active_analysis  # what is open (label, folder, counts, unsaved, ...)
+session.save_analysis(i) / session.save_all_projects()  # never-saved ones go next to their images
+session.default_project_path()            # <image folder>/<folder name>.ecmproj (numbered if taken)
+session.close_analysis(i)                 # discards its unsaved work
+session.open_files(paths, new_analysis=True)  # every open_* command takes new_analysis=True
+
 # parameters
 session.corner_params / grid_params / lk_params           # read (copies)
 session.set_corner_params(...) / set_grid_params(...) / set_lk_params(...)
@@ -141,6 +152,41 @@ Rules the kernel enforces (the same ones the GUI enforces):
   be undone with `undo_cleanup()`.
 * Long commands report progress (a cancellable dialog in the GUI, a one-line counter
   headless). Cancelling raises `OperationCancelled`.
+
+## Several analyses at once
+
+A session can hold many analyses, one per experiment folder, project or image pair. One is
+*active*: it is what every other command works on. The others keep almost nothing in memory.
+A *listed* analysis is just its folder until you switch to it. A parked one keeps its verified
+image list (no decoded frames) and waits on disk, in its own project when that is saved and
+unchanged, otherwise in a scratch copy in a temporary folder (in the GUI, its crash-recovery
+folder). Switching back is fast: the images are not decoded again.
+
+```python
+from pathlib import Path
+
+folders = sorted(p for p in Path(r"C:/data/batch_3").iterdir() if p.is_dir())
+for index in session.add_analyses(folders):   # a folder that keeps a project opens with it
+    session.switch_analysis(index)
+    if not session.has_result:
+        session.set_roi_rectangle(60, 50, 240, 180)
+        session.detect_corners(maxCorners=300)
+        session.track()
+session.save_all_projects()                    # exp_1/exp_1.ecmproj, exp_2/exp_2.ecmproj, ...
+```
+
+* A folder that contains `.ecmproj` files opens its most recently saved project (tracking,
+  cleanup, range and parameters included). `switch_analysis(i, without_project=True)` and
+  `open_analysis(folder, without_project=True)` open the images alone.
+* `open_directory`, `open_files`, `load_sequence`, `open_image_pair`, `open_pair_setup` and
+  `open_project` replace the active analysis's content, as they always did; pass
+  `new_analysis=True` to add a new analysis instead.
+* `switch_analysis`, `close_analysis` and `save_analysis` take an index of `session.analyses`
+  or the folder / project path an analysis was opened as (`session.analyses[i].key`). The GUI
+  records the path, so a macro finds the same experiment again (one that is not open yet is
+  opened) and replays headless.
+* Plugin engines see a switch as a new image sequence (`SEQUENCE`). The list itself changing
+  is the `WORKSPACE` change kind.
 
 ## Plugins
 

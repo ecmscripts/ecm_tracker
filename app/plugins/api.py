@@ -188,11 +188,11 @@ class PluginContext(EngineContext):
         self._window.statusBar().showMessage(message, timeout)
 
     def confirm_unsaved(self, action: str = "loading other images") -> bool:
-        """Before a window action replaces the session's images (an engine command that loads a
-        sequence): offer to save unsaved seed points, tracking and cleanup, like File -> Open
-        does. Asks Save / Discard / Cancel only when there is unsaved work; returns True to go
-        ahead, False if the user cancelled (or saving failed). ``action`` completes "Save the
-        changes before ...?"."""
+        """Before a window action replaces the active analysis's images (an engine command that
+        loads a sequence): offer to save its unsaved seed points, tracking and cleanup. Asks
+        Save / Discard / Cancel only when there is unsaved work; returns True to go ahead, False
+        if the user cancelled (or saving failed). ``action`` completes "Save the changes
+        before ...?"."""
         return self._window._confirm_unsaved(action)
 
     def request_redraw(self) -> None:
@@ -235,12 +235,13 @@ class PluginContext(EngineContext):
         """Load an explicit, pre-ordered list of image paths as the active sequence.
 
         Order is preserved verbatim (no filename sort) — pass the paths in the exact order you
-        want them indexed (e.g. acquisition-log order). Resets all downstream state (ROI, seed
-        features, result, mask) and emits ``signals.sequence_changed``, just like File -> Open.
-        ``source_dir`` is remembered as the default save/open directory. Like File -> Open, it
-        first offers to save unsaved work (False if the user cancels). Errors are shown in a
-        message box and return False. Engines use the raising ``ctx.session.load_sequence``
-        (a window calls :meth:`confirm_unsaved` before such a command).
+        want them indexed (e.g. acquisition-log order). The images replace the active analysis's:
+        all downstream state (ROI, seed features, result, mask) is reset and
+        ``signals.sequence_changed`` emitted. ``source_dir`` is remembered as the default
+        save/open directory. It first offers to save the active analysis's unsaved work (False
+        if the user cancels). Errors are shown in a message box and return False. Engines use
+        the raising ``ctx.session.load_sequence`` (a window calls :meth:`confirm_unsaved` before
+        such a command).
         """
         return self._window.load_sequence_from_paths(list(paths), source_dir)
 

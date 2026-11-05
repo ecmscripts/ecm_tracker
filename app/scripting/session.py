@@ -28,9 +28,13 @@ plugin's *engine* (:class:`~app.plugins.base.PluginEngine`), whose ``@command`` 
 this module's event batching and recording (recorded as
 ``session.plugin('mts_uniaxial').set_crop(0, 120)``). See :mod:`app.scripting.plugins`.
 
+A session can hold several analyses (one per experiment folder, project or image pair) and
+works on one of them at a time: see :attr:`Session.analyses`, :meth:`Session.open_analysis` and
+:mod:`app.scripting.workspace`.
+
 Observers learn about state changes through :meth:`Session.add_listener`; callbacks receive a
 ``frozenset`` of change kinds (``SEQUENCE``, ``RANGE``, ``FRAME``, ``ROI``, ``SEEDS``,
-``RESULT``, ``MASK``, ``PARAMS``, ``DISPLAY``, ``PAIR``). ``before`` callbacks run just before
+``RESULT``, ``MASK``, ``PARAMS``, ``DISPLAY``, ``PAIR``, ``PROJECT``, ``WORKSPACE``). ``before`` callbacks run just before
 a change is applied (the GUI tears down editors bound to the old state there), ``after``
 callbacks once the outermost command has finished. Plugin engines are notified before these
 listeners, so the GUI and plugin windows always observe engines that already reacted.
@@ -46,8 +50,12 @@ import inspect
 import io
 import math
 import os
+import shutil
+import tempfile
+import weakref
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -60,7 +68,6 @@ from app.core.image_pair import (
     AlignedImagePairSequence,
     load_pair_setup,
     pair_from_setup,
-    pair_setup_metadata,
     save_pair_setup,
 )
 from app.core.image_sequence import ImageSequence, discover
@@ -76,6 +83,7 @@ from app.models.project_state import (
     validate_shi_tomasi,
     validate_tracking_method,
 )
+from app.scripting.workspace import Analysis, AnalysisInfo, file_signature, folder_label, sequence_label
 
 # Change kinds delivered to listeners.
 SEQUENCE = "sequence"  # a new sequence replaced everything downstream
@@ -89,9 +97,28 @@ PARAMS = "params"  # detection / tracking parameters changed
 DISPLAY = "display"  # marker display preferences changed
 PAIR = "pair"  # aligned-pair editor settings changed without touching geometry
 PROJECT = "project"  # the project file or the saved/unsaved state changed (save, open)
+WORKSPACE = "workspace"  # analyses were added, closed, saved or switched (see Session.analyses)
+
+# Switching analyses replaces all of this at once.
+_ANALYSIS_KINDS = (SEQUENCE, RANGE, FRAME, ROI_KIND, SEEDS, RESULT, MASK, PARAMS, PAIR, PROJECT,
+                   WORKSPACE)
 
 # ProgressCb: (done, total) -> True to cancel.
 ProgressCb = Callable[[int, int], bool]
+
+
+@dataclass
+class _Loaded:
+    """A verified analysis, ready to install (nothing in the session has changed yet)."""
+
+    sequence: ImageSequence
+    source_dir: Optional[str]
+    path: Optional[str] = None  # the project file it was read from (None: only images)
+    manifest: Optional[dict] = None
+    bundle: Optional[dict] = None  # the tracker snapshot; authoritative when present
+    result: Optional[TrackerResult] = None
+    roi: Optional[ROI] = None
+    from_scratch: bool = False  # read from the analysis's own scratch copy
 
 
 class SessionError(ValueError):
@@ -252,6 +279,15 @@ class Session:
         self._metrics_cache = None
         self._export_cache = None
         self._plugins = None  # PluginRegistry, created on first use of `plugins`
+        # The workspace: every open analysis, and the one the live state holds.
+        self._analyses: List[Analysis] = []
+        self._active: Optional[Analysis] = None
+        #: Where inactive analyses keep their data: a callable returning a directory (the GUI's
+        #: crash-recovery folder), or None for a private temporary directory that is removed
+        #: when the session is garbage collected or Python exits.
+        self.storage_dir: Optional[Callable[[], str]] = None
+        self._temporary_storage = None
+        self._transitioning = 0  # an analysis is being parked / installed (see _transition)
 
     def _command_host(self):
         """``(session, recorded target, origin)`` for the ``@command`` decorator."""
@@ -641,6 +677,10 @@ class Session:
             )
         else:
             lines.append("  tracking : none")
+        if len(self._analyses) > 1:
+            active = self.active_analysis
+            lines.append(f"  analyses : {len(self._analyses)} open"
+                         + (f", this is #{active}" if active is not None else ", none active"))
         if self._plugins is not None and self._plugins.loaded():
             lines.append(f"  plugins  : {', '.join(self._plugins.loaded())} (engines in use)")
         lines.append(f"  recording: {'on' if self.is_recording else 'off'}")
@@ -702,25 +742,33 @@ class Session:
 
     # ============================================================ sequence loading
     @command
-    def open_directory(self, path, *, progress: Optional[ProgressCb] = None) -> int:
+    def open_directory(self, path, *, new_analysis: bool = False,
+                       progress: Optional[ProgressCb] = None) -> int:
         """Load every supported image in folder ``path`` (natural filename order).
-        Returns the number of frames. Resets ROI, seeds and tracking."""
+        Returns the number of frames. Resets ROI, seeds and tracking.
+
+        Like every ``open_*`` command, this replaces the active analysis's content;
+        ``new_analysis=True`` adds it as a new analysis instead (the current one stays open, see
+        :meth:`open_analysis`, which also opens a project kept in the folder)."""
         path = os.fspath(path)
         paths = discover(path)
         if not paths:
             raise SessionError(f"No supported images were found in {path}")
-        return self.load_sequence(paths, path, progress=progress)
+        return self.load_sequence(paths, path, new_analysis=new_analysis, progress=progress)
 
     @command
-    def open_files(self, paths: Sequence, *, progress: Optional[ProgressCb] = None) -> int:
+    def open_files(self, paths: Sequence, *, new_analysis: bool = False,
+                   progress: Optional[ProgressCb] = None) -> int:
         """Load the given image files, sorted in natural filename order."""
         files = discover([os.fspath(p) for p in paths])
         if not files:
             raise SessionError("None of the given files is a supported image.")
-        return self.load_sequence(files, os.path.dirname(files[0]), progress=progress)
+        return self.load_sequence(files, os.path.dirname(files[0]), new_analysis=new_analysis,
+                                  progress=progress)
 
     @command
-    def load_sequence(self, paths: Sequence, source_dir=None, *, progress: Optional[ProgressCb] = None) -> int:
+    def load_sequence(self, paths: Sequence, source_dir=None, *, new_analysis: bool = False,
+                      progress: Optional[ProgressCb] = None) -> int:
         """Load an explicit, pre-ordered list of image paths (order is kept verbatim).
 
         Every frame is decoded and checked for a common size before anything changes, so a
@@ -731,21 +779,48 @@ class Session:
         sequence = ImageSequence(paths)
         if source_dir is None:
             source_dir = os.path.dirname(os.path.abspath(paths[0]))
-        self.adopt_sequence(sequence, os.fspath(source_dir), progress=progress)
+        self.adopt_sequence(sequence, os.fspath(source_dir), new_analysis=new_analysis,
+                            progress=progress)
         return len(sequence)
 
     @command(record=False)
     def adopt_sequence(self, sequence: ImageSequence, source_dir=None, *, setup_path=None,
-                       progress: Optional[ProgressCb] = None) -> None:
+                       new_analysis: bool = False, progress: Optional[ProgressCb] = None) -> None:
         """Install an already-constructed sequence object (validated first if needed).
 
-        Low-level entry for front ends and plugins that build their own sequence; not recorded
-        (record the high-level command that produced the sequence instead)."""
+        It replaces the active analysis's content, or with ``new_analysis`` becomes a new
+        analysis of the workspace. Low-level entry for front ends and plugins that build their
+        own sequence; not recorded (record the high-level command that produced the sequence
+        instead)."""
         if sequence.fingerprint is None:
             self.validate_sequence(sequence, progress)
+        current = self._active_entry()
+        with self._change(SEQUENCE, WORKSPACE), self._transition():
+            if current is not None and new_analysis:
+                self._park(current)  # raises (changing nothing) if it cannot be stored
+                self._active = None
+                try:
+                    self._install_sequence(sequence, source_dir, setup_path)
+                except BaseException:
+                    self._unload_live()  # the parked analysis is safe; none is half installed
+                    raise
+            else:
+                self._install_sequence(sequence, source_dir, setup_path)
+                if current is not None:
+                    # Its content was replaced: an old scratch copy and what it was opened as
+                    # no longer describe it.
+                    self._drop_scratch(current)
+                    current.origin = current.copy_of = current.error = current.saved_state = None
+                    current.recovered = False
+            if self._active is None:
+                self._active = Analysis()
+                self._analyses.append(self._active)
+
+    def _install_sequence(self, sequence, source_dir, setup_path=None) -> None:
         with self._change(SEQUENCE):
             self.state.load_sequence(sequence, source_dir)
             self.state.pair_setup_path = setup_path
+            self._metrics_cache = self._export_cache = None  # hold on to the old result
 
     def validate_sequence(self, sequence, progress: Optional[ProgressCb] = None) -> None:
         """Decode and fingerprint every frame of ``sequence`` (no state change). Raises
@@ -762,7 +837,8 @@ class Session:
             raise OperationCancelled("Image loading cancelled.")
 
     @command
-    def open_image_pair(self, reference_path, destination_path, **alignment) -> None:
+    def open_image_pair(self, reference_path, destination_path, *, new_analysis: bool = False,
+                        **alignment) -> None:
         """Load two images as an aligned pair (frame 0 = reference, 1 = destination).
 
         ``alignment`` keywords build a :class:`~app.core.pair_transform.PairAlignment`
@@ -773,7 +849,7 @@ class Session:
         self.validate_sequence(sequence, None)
         sequence.source_bgr(0)
         sequence.source_bgr(1)
-        self.adopt_sequence(sequence, os.path.dirname(sequence.paths[0]))
+        self.adopt_sequence(sequence, os.path.dirname(sequence.paths[0]), new_analysis=new_analysis)
 
     @command
     def set_pair_alignment(self, **alignment) -> None:
@@ -787,6 +863,7 @@ class Session:
             if new != sequence.alignment:
                 with self._change(PAIR):
                     self.state.sequence = sequence.with_editor_settings(new)
+                    self.state.touch_settings()
             return
         candidate = sequence.with_alignment(new)
         self.validate_sequence(candidate, None)
@@ -796,11 +873,11 @@ class Session:
                             setup_path=self.state.pair_setup_path)
 
     @command
-    def open_pair_setup(self, path) -> None:
+    def open_pair_setup(self, path, *, new_analysis: bool = False) -> None:
         """Load an image pair from a saved ``.ecmpair.json`` setup (sources are re-verified)."""
         sequence = load_pair_setup(path)
         self.adopt_sequence(sequence, os.path.dirname(sequence.paths[0]),
-                            setup_path=os.path.abspath(os.fspath(path)))
+                            setup_path=os.path.abspath(os.fspath(path)), new_analysis=new_analysis)
 
     @command
     def save_pair_setup(self, path) -> str:
@@ -899,6 +976,7 @@ class Session:
         if merged != self.state.shi_tomasi_params:
             with self._change(PARAMS):
                 self.state.shi_tomasi_params = merged
+                self.state.touch_settings()
         return dict(merged)
 
     @command
@@ -908,6 +986,7 @@ class Session:
         if merged != self.state.grid_params:
             with self._change(PARAMS):
                 self.state.grid_params = merged
+                self.state.touch_settings()
         return dict(merged)
 
     def _update_tracking(self, method: str, params: dict, *, select: bool) -> dict:
@@ -919,6 +998,7 @@ class Session:
                 if select:
                     self.state.tracking_method = algorithm.id
                 self.state.tracking_param_sets[algorithm.id] = merged
+                self.state.touch_settings()
         return dict(merged)
 
     @command
@@ -1203,8 +1283,9 @@ class Session:
             raise SessionError("No reference points to save.")
         written = tracker_io.save_trackers(path, **self._tracker_snapshot())
         if s.project_path is None:
-            with self._change(PROJECT):
+            with self._change(PROJECT, WORKSPACE):
                 s.saved_revision = s.revision
+                self._drop_scratch(self._active_entry())  # its recovery copy is obsolete
         return written
 
     @command
@@ -1215,7 +1296,7 @@ class Session:
         self._require_sequence()
         bundle = tracker_io.load_trackers(path)
         self._check_bundle(bundle, s.sequence, expected_range)
-        self._apply_bundle(bundle, saved=s.project_path is None)
+        self._apply_bundle(bundle, self._bundle_result(bundle), saved=s.project_path is None)
         return bundle
 
     @staticmethod
@@ -1235,15 +1316,22 @@ class Session:
         if expected_range is not None and tuple(expected_range) != (bundle["reference_index"], bundle["last_index"]):
             raise ValueError("Saved tracker range does not match the expected project reference.")
 
-    def _apply_bundle(self, bundle: dict, *, saved: bool) -> None:
-        """Install a checked tracker snapshot; ``saved`` marks it as the saved state."""
+    @staticmethod
+    def _bundle_result(bundle: dict) -> Optional[TrackerResult]:
+        """The tracking result of a checked tracker snapshot (None if it has none)."""
+        if not bundle["has_result"]:
+            return None
+        return TrackerResult(reference_index=bundle["reference_index"],
+                             last_index=bundle["last_index"], win_size=bundle["win_size"],
+                             error_kind=bundle.get("error_kind", "unknown"),
+                             tracking_params=bundle.get("tracking_params", {}),
+                             tracking_method=bundle["tracking_method"],
+                             **bundle["result_arrays"])
+
+    def _apply_bundle(self, bundle: dict, candidate: Optional[TrackerResult], *, saved: bool) -> None:
+        """Install a checked tracker snapshot and its result (:meth:`_bundle_result`);
+        ``saved`` marks it as the saved state."""
         s = self.state
-        candidate = (TrackerResult(reference_index=bundle["reference_index"],
-                                   last_index=bundle["last_index"], win_size=bundle["win_size"],
-                                   error_kind=bundle.get("error_kind", "unknown"),
-                                   tracking_params=bundle.get("tracking_params", {}),
-                                   tracking_method=bundle["tracking_method"],
-                                   **bundle["result_arrays"]) if bundle["has_result"] else None)
         with self._change(RANGE, SEEDS, ROI_KIND, RESULT, MASK, FRAME, PARAMS, PROJECT):
             s.touch()
             s.undo_stack = []
@@ -1260,6 +1348,7 @@ class Session:
             s.lk_params = validate_lk(bundle["lk_params"])
             if saved:
                 s.saved_revision = s.revision
+                self._drop_scratch(self._active_entry())  # its recovery copy is obsolete
 
     def _restore_params(self, param_sets: dict, method, shi_tomasi, grid) -> None:
         """Saved detection/tracking parameters, merged over the built-ins (like ProjectState).
@@ -1273,23 +1362,20 @@ class Session:
         s.grid_params = validate_grid(grid)
 
     # ================================================================== projects
+    def _summary(self) -> dict:
+        """The project's ``summary`` counts (shown for a project before it is opened)."""
+        return {"seeds": self.n_seeds, "points": self.n_points, "active": self.n_active}
+
     def _project_manifest(self, base_dir: str) -> dict:
         """The ``project.json`` contents for the current state (paths relative to ``base_dir``)."""
         s = self.state
         sequence = self._require_sequence()
         if sequence.fingerprint is None:
             raise SessionError("The image sequence has not been verified yet.")
-        if isinstance(sequence, AlignedImagePairSequence):
-            spec = {"kind": "pair", "setup": pair_setup_metadata(sequence, base_dir),
-                    "sources": project_io.path_entry(sequence.paths, base_dir)}
-        else:
-            source_dir = s.source_dir or os.path.dirname(os.path.abspath(sequence.paths[0]))
-            spec = {"kind": "images", "images": project_io.path_entry(sequence.paths, base_dir),
-                    "source_dir": project_io.path_entry([source_dir], base_dir)}
-        spec["fingerprint"] = sequence.fingerprint
         roi = s.roi if s.roi is not None and s.roi.is_complete else None
         return {
-            "sequence": spec,
+            "sequence": project_io.sequence_spec(sequence, s.source_dir, base_dir),
+            "summary": self._summary(),
             "frames": {"total": s.total_images, "reference": s.reference_index,
                        "last": s.last_index, "current": s.current_index},
             "roi": None if roi is None else [[float(x), float(y)] for x, y in roi.corners],
@@ -1316,15 +1402,21 @@ class Session:
         and cleanup mask. The session becomes that project; returns the written path."""
         s = self.state
         written = self._write_project(path)
-        with self._change(PROJECT):
+        with self._change(PROJECT, WORKSPACE):
             s.project_path = written
             s.saved_revision = s.revision
+            entry = self._active_entry()
+            self._drop_scratch(entry)  # its crash-recovery copy is obsolete now
+            entry.saved_state = (self._content_key(), file_signature(written))
+            entry.copy_of = None
+            entry.recovered = False
         return written
 
     def save_project_copy(self, path) -> str:
         """Write the session to a project file without making it the session's project or
         marking anything saved (backups, autosave). Not a command, so never recorded."""
-        return self._write_project(path, copy_of=self.state.project_path)
+        return self._write_project(path, copy_of=self.state.project_path,
+                                   unsaved=self.state.has_unsaved_changes)
 
     def _project_sequence(self, project, progress):
         """``(sequence, source_dir)`` of a project: its images, validated and verified against the
@@ -1355,40 +1447,604 @@ class Session:
                                  "no longer matches the saved fingerprint).")
         raise error
 
+    def _load_project_file(self, path, progress, known=None) -> _Loaded:
+        """Read and verify a project file without changing the session.
+
+        ``known`` is ``(sequence, source_dir)`` of an already verified sequence, used instead of
+        decoding the images again when it is the project's (a parked analysis)."""
+        project = project_io.read_project(path)
+        manifest = project.manifest
+        spec = manifest["sequence"]
+        if (known is not None and known[0].fingerprint == spec["fingerprint"]
+                and len(known[0]) == manifest["frames"]["total"]
+                and (spec["kind"] == "pair") == isinstance(known[0], AlignedImagePairSequence)):
+            sequence, source_dir = known
+        else:
+            sequence, source_dir = self._project_sequence(project, progress)
+        loaded = _Loaded(sequence, source_dir, path=project.path, manifest=manifest)
+        if project.trackers is not None:
+            loaded.bundle = tracker_io.load_trackers(io.BytesIO(project.trackers))
+            self._check_bundle(loaded.bundle, sequence)
+            loaded.result = self._bundle_result(loaded.bundle)
+        elif manifest["roi"] is not None:
+            loaded.roi = ROI([(float(x), float(y)) for x, y in manifest["roi"]])
+            if not loaded.roi.is_complete:
+                raise SessionError("The project's ROI is invalid.")
+        return loaded
+
+    def _load_images(self, folder, progress) -> _Loaded:
+        """The verified images of ``folder`` (no state change)."""
+        paths = discover(folder)
+        if not paths:
+            raise SessionError(f"No supported images were found in {folder}")
+        sequence = ImageSequence(paths)
+        self.validate_sequence(sequence, progress)
+        return _Loaded(sequence, os.path.abspath(folder))
+
+    def _apply_loaded(self, loaded: _Loaded) -> None:
+        """Restore a loaded project's state onto its just installed sequence."""
+        s = self.state
+        if loaded.bundle is not None:
+            self._apply_bundle(loaded.bundle, loaded.result, saved=False)
+        elif loaded.manifest is not None:
+            frames, parameters = loaded.manifest["frames"], loaded.manifest["parameters"]
+            with self._change(RANGE, ROI_KIND, FRAME, PARAMS):
+                s.touch()
+                s.reference_index, s.last_index = frames["reference"], frames["last"]
+                s.set_current(frames["current"])
+                s.roi = loaded.roi
+                self._restore_params(parameters["tracking_param_sets"], parameters["tracking_method"],
+                                     parameters["shi_tomasi"], parameters["grid"])
+
     @command
-    def open_project(self, path, *, as_new: bool = False, progress: Optional[ProgressCb] = None) -> int:
+    def open_project(self, path, *, as_new: bool = False, new_analysis: bool = False,
+                     progress: Optional[ProgressCb] = None) -> int:
         """Open a project saved with :meth:`save_project`.
 
         The images are reloaded and verified against the saved fingerprint, then the frame
         range, ROI, seeds, parameters, tracking result and cleanup mask are restored. Nothing
         changes if any of that fails. ``as_new`` opens the contents as a new, unsaved project
-        (no project path), as when restoring an autosave. Returns the number of frames."""
+        (no project path), as when restoring an autosave. ``new_analysis`` adds it as a new
+        analysis instead of replacing the active one's content (see :meth:`open_analysis`).
+        Returns the number of frames."""
         s = self.state
-        project = project_io.read_project(path)
-        manifest = project.manifest
-        sequence, source_dir = self._project_sequence(project, progress)
-        bundle = roi = None
-        if project.trackers is not None:
-            bundle = tracker_io.load_trackers(io.BytesIO(project.trackers))
-            self._check_bundle(bundle, sequence)
-        elif manifest["roi"] is not None:
-            roi = ROI([(float(x), float(y)) for x, y in manifest["roi"]])
-            if not roi.is_complete:
-                raise SessionError("The project's ROI is invalid.")
+        loaded = self._load_project_file(path, progress)
         # Everything is verified: only now does the session change.
-        self.adopt_sequence(sequence, source_dir)
-        if bundle is not None:
-            self._apply_bundle(bundle, saved=False)
-        else:
-            frames, parameters = manifest["frames"], manifest["parameters"]
-            with self._change(RANGE, ROI_KIND, FRAME, PARAMS):
-                s.touch()
-                s.reference_index, s.last_index = frames["reference"], frames["last"]
-                s.set_current(frames["current"])
-                s.roi = roi
-                self._restore_params(parameters["tracking_param_sets"], parameters["tracking_method"],
-                                     parameters["shi_tomasi"], parameters["grid"])
+        self.adopt_sequence(loaded.sequence, loaded.source_dir, new_analysis=new_analysis)
+        self._apply_loaded(loaded)
         with self._change(PROJECT):
-            s.project_path = None if as_new else project.path
+            s.project_path = None if as_new else loaded.path
             s.saved_revision = None if as_new else s.revision
-        return len(sequence)
+            self._active.saved_state = (None if as_new else
+                                        (self._content_key(), file_signature(loaded.path)))
+        return len(loaded.sequence)
+
+    # ================================================================= workspace
+    # Commands that act on one analysis take ``analysis``: None (the active one), an index of
+    # :attr:`analyses`, or the folder / project path it was opened as (AnalysisInfo.key). The GUI
+    # passes the path where there is one, so recorded macros find the same analysis again.
+
+    @property
+    def analyses(self) -> List[AnalysisInfo]:
+        """The analyses open in this session, in list order (see :mod:`app.scripting.workspace`).
+
+        One is active (the one every other command works on); the others keep only a little in
+        memory. Open more with :meth:`open_analysis` / :meth:`add_analyses`."""
+        active = self._active_entry()
+        return [self._info(entry, entry is active) for entry in self._analyses]
+
+    @property
+    def active_analysis(self) -> Optional[int]:
+        """Index of the active analysis in :attr:`analyses` (None: no sequence is loaded)."""
+        active = self._active_entry()
+        return None if active is None else self._analyses.index(active)
+
+    def find_analysis(self, path) -> Optional[int]:
+        """Index of the open analysis that the image folder or project file ``path`` is (the
+        one :meth:`open_analysis` would switch to rather than add), or None."""
+        try:
+            candidate = self._new_analysis(os.path.abspath(os.fspath(path)))
+        except (OSError, ValueError):
+            return None
+        self._active_entry()
+        entry = self._find_analysis(candidate)
+        return None if entry is None else self._analyses.index(entry)
+
+    def default_project_path(self, analysis=None) -> Optional[str]:
+        """Where an analysis (default: the active one) is saved: its project file or, for one
+        never saved, a new file in its image folder named after the folder
+        (``<folder>/<folder>.ecmproj``; ``-2``, ``-3`` ... are appended rather than overwriting
+        an existing file). None when there is no analysis."""
+        entry = self._target(analysis)
+        if entry is None:
+            return None
+        project = self.state.project_path if entry is self._active else entry.project_path
+        return project or self._default_path(entry)
+
+    @command
+    def add_analyses(self, paths) -> List[int]:
+        """Add image folders and/or project files (``.ecmproj``) as analyses without opening
+        them: nothing is decoded until :meth:`switch_analysis`. A folder that keeps a project
+        of its images (the most recently saved one) opens as that project, with its tracking
+        and settings. Folders and projects that are already open are not added twice. Returns
+        the index of each in :attr:`analyses`."""
+        if isinstance(paths, (str, os.PathLike)):
+            paths = [paths]
+        self._active_entry()
+        candidates = [self._new_analysis(os.path.abspath(os.fspath(p))) for p in paths]
+        indices = []
+        with self._change(WORKSPACE):
+            for candidate in candidates:
+                entry = self._find_analysis(candidate)
+                if entry is None:
+                    self._analyses.append(candidate)
+                    entry = candidate
+                indices.append(self._analyses.index(entry))
+        return indices
+
+    @command
+    def open_analysis(self, path, *, without_project: bool = False,
+                      progress: Optional[ProgressCb] = None) -> int:
+        """Open an image folder or a project file as an analysis and make it the active one;
+        the current analysis stays open in the workspace. An already open folder or project is
+        switched to. ``without_project`` opens a folder's images without the project kept in it.
+        Returns its index in :attr:`analyses`. Nothing changes if it cannot be opened."""
+        self._active_entry()
+        count = len(self._analyses)
+        [index] = self.add_analyses([path])
+        try:
+            self.switch_analysis(index, without_project=without_project, progress=progress)
+        except BaseException:
+            if index >= count:  # added by this call: do not leave it behind
+                with self._change(WORKSPACE):
+                    self._analyses.pop(index)
+            raise
+        return index
+
+    @command
+    def switch_analysis(self, analysis, *, without_project: bool = False,
+                        progress: Optional[ProgressCb] = None) -> None:
+        """Make an analysis the active one: an index of :attr:`analyses`, or the folder or
+        project path it was opened as (one that is not open yet is opened, as by
+        :meth:`open_analysis`).
+
+        The current analysis is kept as it is (unsaved changes included; its data waits on disk).
+        An analysis opened before comes back exactly as it was left, without decoding its
+        images again; one that was only listed is opened now (its images are verified, and the
+        project kept in its folder is restored). ``without_project`` opens a listed folder's
+        images without that project. If it cannot be opened the active analysis is unchanged and
+        the reason is kept as the analysis's ``error``."""
+        if isinstance(analysis, (str, os.PathLike)) and self._entry_by_key(analysis) is None:
+            self.open_analysis(analysis, without_project=without_project, progress=progress)
+            return
+        entry = self._target(analysis)
+        if entry is self._active:
+            if without_project:
+                raise SessionError("This analysis is already open.")
+            return
+        try:
+            loaded = self._prepare_analysis(entry, without_project, progress)
+        except (OSError, ValueError) as exc:
+            with self._change(WORKSPACE):
+                entry.error = str(exc)
+            raise
+        current = self._active_entry()
+        with self._change(*_ANALYSIS_KINDS), self._transition():
+            if current is not None:
+                self._park(current)  # raises (changing nothing) if it cannot be stored
+                self._active = None
+            try:
+                self._install_analysis(entry, loaded)
+            except BaseException as exc:
+                # The previous analysis is parked safely: leave none half installed.
+                self._unload_live()
+                entry.error = str(exc) or type(exc).__name__
+                raise
+
+    @command
+    def close_analysis(self, analysis=None) -> None:
+        """Close an analysis (default: the active one), discarding its unsaved changes (save
+        them first with :meth:`save_analysis`). Closing the active analysis activates the
+        nearest analysis that was opened before, or leaves the session without a sequence when
+        there is none."""
+        entry = self._target(analysis)
+        if entry is None:
+            raise SessionError("No analysis is open.")
+        if entry is not self._active:
+            with self._change(WORKSPACE):
+                self._drop_scratch(entry)
+                self._analyses.remove(entry)
+            return
+        position = self._analyses.index(entry)
+        candidates = sorted((e for e in self._analyses if e.opened),
+                            key=lambda e: (abs(self._analyses.index(e) - position),
+                                           self._analyses.index(e) < position))
+        successor = loaded = None
+        for candidate in candidates:
+            try:
+                loaded = self._prepare_analysis(candidate, False, None)
+            except OperationCancelled:
+                continue
+            except (OSError, ValueError) as exc:
+                candidate.error = str(exc)  # reported by the WORKSPACE change below
+                continue
+            successor = candidate
+            break
+        with self._change(*_ANALYSIS_KINDS), self._transition():
+            self._drop_scratch(entry)
+            self._analyses.remove(entry)
+            self._active = None
+            if successor is None:
+                self._unload_live()
+            else:
+                try:
+                    self._install_analysis(successor, loaded)
+                except Exception as exc:  # the closing itself succeeded
+                    self._unload_live()
+                    successor.error = str(exc) or type(exc).__name__
+
+    @command
+    def save_analysis(self, analysis=None, path=None) -> str:
+        """Save an analysis (default: the active one) as a project without switching to it: to
+        ``path``, else to its project file, else to :meth:`default_project_path` (next to its
+        images). It becomes that project. Returns the written path."""
+        entry = self._target(analysis)
+        if entry is None:
+            raise SessionError("No analysis is open.")
+        if entry is self._active:
+            return self.save_project(self.default_project_path() if path is None else path)
+        if not (entry.opened or entry.recovered):
+            raise SessionError(f"{entry.label} has not been opened, so it has nothing to save.")
+        target = project_io.with_suffix(path) if path is not None else (
+            entry.project_path or self._default_path(entry))
+        if entry.file_signature is not None and file_signature(entry.file) != entry.file_signature:
+            raise SessionError(f"The project file of {entry.label} changed on disk since the "
+                               "analysis was last active. Open it to save it.")
+        project = project_io.read_project(entry.file)
+        base_dir = os.path.dirname(target)
+        if entry.opened:
+            manifest = {k: v for k, v in project.manifest.items() if k not in ("copy_of", "unsaved")}
+            try:
+                manifest["sequence"] = project_io.sequence_spec(entry.sequence, entry.source_dir, base_dir)
+            finally:
+                entry.sequence.release_frames()  # a pair's setup re-reads its two images
+        else:
+            manifest = project_io.rebase_manifest(project.manifest, base_dir)
+        written = project_io.write_project(target, manifest, tracker_bytes=project.trackers)
+        with self._change(WORKSPACE):
+            self._drop_scratch(entry)
+            entry.project_path = entry.file = written
+            entry.file_is_scratch = False
+            entry.file_signature = file_signature(written) if entry.opened else None
+            entry.dirty = entry.unsaved = entry.recovered = False
+            entry.copy_of = None
+        return written
+
+    @command
+    def save_all_projects(self) -> List[str]:
+        """Save every analysis that has unsaved changes (see :meth:`save_analysis`; one never
+        saved goes next to its images). Returns the written paths. If some cannot be saved, the
+        others still are, and a SessionError lists the failures."""
+        active = self._active_entry()
+        written, failed = [], []
+        for entry in list(self._analyses):
+            if not (self.state.has_unsaved_changes if entry is active else entry.unsaved):
+                continue
+            label = self._info(entry, entry is active).label
+            try:
+                written.append(self.save_analysis(self._analyses.index(entry)))
+            except (OSError, ValueError) as exc:
+                failed.append(f"{label}: {exc}")
+        if failed:
+            raise SessionError("Could not save " + ("this analysis" if len(failed) == 1 else
+                               f"{len(failed)} analyses") + ":\n" + "\n".join(failed))
+        return written
+
+    @command(record=False)
+    def recover_analyses(self, paths) -> List[int]:
+        """Add crash-recovery copies (project files holding unsaved work) as analyses with
+        unsaved changes; they open when switched to and save next to their original project.
+        Each file is copied into the session's storage first, so the originals can be deleted
+        afterwards. Returns their indices. Not recorded."""
+        self._active_entry()
+        entries = []
+        try:
+            for path in paths:
+                path = os.path.abspath(os.fspath(path))
+                manifest = project_io.read_manifest(path)
+                folder = project_io.manifest_folder(manifest, os.path.dirname(path))
+                spec = manifest["sequence"]
+                stem = ("-".join(os.path.splitext(os.path.basename(p))[0]
+                                 for p in spec["sources"]["absolute"])
+                        if spec["kind"] == "pair" else None)
+                entry = Analysis(folder=folder, label=self._manifest_label(manifest, folder),
+                                 n_frames=manifest["frames"]["total"],
+                                 summary=project_io.manifest_summary(manifest),
+                                 recovered=True, copy_of=manifest.get("copy_of"), stem=stem)
+                entry.file = self._scratch_path(entry)
+                entry.file_is_scratch = True
+                shutil.copyfile(path, entry.file)
+                entry.has_scratch = True
+                entries.append(entry)
+        except BaseException:
+            for entry in entries:
+                self._drop_scratch(entry)
+            raise
+        with self._change(WORKSPACE):
+            self._analyses.extend(entries)
+        return [self._analyses.index(entry) for entry in entries]
+
+    def checkpoint(self) -> None:
+        """Keep the active analysis's scratch copy (its crash-recovery copy) current: written
+        when it has unsaved changes the copy does not hold yet, removed when it has none.
+        Raises OSError / ValueError if it cannot be written. Not a command: call it between
+        commands (the GUI's autosave timer does, every minute)."""
+        entry = self._active_entry()
+        if entry is None:
+            return
+        if not self.state.has_unsaved_changes:
+            self._drop_scratch(entry)
+        elif not (entry.has_scratch and entry.scratch_key == self._content_key()):
+            self._write_scratch(entry)
+
+    # ---- workspace internals ------------------------------------------------------------
+    def _content_key(self) -> Tuple[int, int]:
+        """Identifies everything a project file stores about the live state."""
+        return self.state.revision, self.state.settings_revision
+
+    @contextmanager
+    def _transition(self):
+        """While one analysis is parked and another installed, the live state belongs to no
+        entry yet: :meth:`_active_entry` must not mistake it for a new analysis."""
+        self._transitioning += 1
+        try:
+            yield
+        finally:
+            self._transitioning -= 1
+
+    def _unload_live(self) -> None:
+        """No analysis is active (inside a change block): the session shows no sequence."""
+        self.state.unload()
+        self._active = None
+        self._metrics_cache = self._export_cache = None
+
+    def _active_entry(self) -> Optional[Analysis]:
+        """The active analysis (created for a sequence the workspace has not seen yet, e.g. a
+        ProjectState handed to ``Session()``); None without a sequence."""
+        if self._active is None and self.state.has_sequence and not self._transitioning:
+            self._active = Analysis()
+            self._analyses.append(self._active)
+        return self._active
+
+    def _analysis(self, index) -> Analysis:
+        self._active_entry()
+        index = _index(index, "analysis index")
+        if not 0 <= index < len(self._analyses):
+            raise IndexError(f"Analysis index {index} is outside 0..{len(self._analyses) - 1}"
+                             if self._analyses else "No analysis is open.")
+        return self._analyses[index]
+
+    def _keys(self, entry: Analysis) -> List[str]:
+        """The paths an analysis is found by: what it was opened as, and its project file."""
+        project = self.state.project_path if entry is self._active else entry.project_path
+        return [p for p in (entry.origin[1] if entry.origin else None, project) if p]
+
+    def _entry_by_key(self, path) -> Optional[Analysis]:
+        path = os.path.normcase(os.path.abspath(os.fspath(path)))
+        return next((entry for entry in self._analyses
+                     if any(os.path.normcase(os.path.abspath(k)) == path for k in self._keys(entry))),
+                    None)
+
+    def _target(self, analysis) -> Optional[Analysis]:
+        """The analysis an ``analysis`` argument names (None: the active one, if any)."""
+        active = self._active_entry()
+        if analysis is None:
+            return active
+        if isinstance(analysis, (str, os.PathLike)):
+            entry = self._entry_by_key(analysis)
+            if entry is None:
+                raise SessionError(f"No open analysis was opened from {os.fspath(analysis)}")
+            return entry
+        return self._analysis(analysis)
+
+    @staticmethod
+    def _folder_of(sequence, source_dir) -> str:
+        """The image folder of a sequence (an image pair: its reference image's folder)."""
+        if isinstance(sequence, AlignedImagePairSequence) or not source_dir:
+            return os.path.dirname(os.path.abspath(sequence.paths[0]))
+        return os.path.abspath(source_dir)
+
+    @staticmethod
+    def _manifest_label(manifest: dict, folder: str) -> str:
+        spec = manifest["sequence"]
+        if spec["kind"] == "pair":
+            return " ↔ ".join(os.path.basename(p) for p in spec["sources"]["absolute"])
+        return folder_label(folder)
+
+    def _info(self, entry: Analysis, active: bool) -> AnalysisInfo:
+        keys = self._keys(entry)
+        key = keys[0] if keys else None
+        if active:
+            s = self.state
+            return AnalysisInfo(
+                label=sequence_label(s.sequence, s.source_dir),
+                folder=self._folder_of(s.sequence, s.source_dir), project_path=s.project_path,
+                active=True, opened=True, unsaved=s.has_unsaved_changes, n_frames=s.total_images,
+                n_seeds=self.n_seeds, n_points=self.n_points, n_active=self.n_active,
+                recovered=entry.recovered, key=key)
+        summary = entry.summary
+        return AnalysisInfo(
+            label=entry.label, folder=entry.folder, project_path=entry.project_path, active=False,
+            opened=entry.opened, unsaved=entry.unsaved, n_frames=entry.n_frames,
+            n_seeds=summary.get("seeds"), n_points=summary.get("points"),
+            n_active=summary.get("active"), recovered=entry.recovered, error=entry.error, key=key)
+
+    def _new_analysis(self, path: str) -> Analysis:
+        """A listed (not yet opened) analysis for an image folder or a project file."""
+        if os.path.isdir(path):
+            n_images = len(discover(path))
+            if not n_images:
+                raise SessionError(f"No supported images were found in {path}")
+            project = project_io.find_project(path)
+            summary = {}
+            if project is not None:
+                try:
+                    summary = project_io.manifest_summary(project_io.read_manifest(project))
+                except ValueError:
+                    pass  # reported when the analysis is opened
+            return Analysis(folder=path, project=project, file=project, n_frames=n_images,
+                            summary=summary, origin=("folder", path))
+        if path.lower().endswith(project_io.SUFFIX) and os.path.isfile(path):
+            manifest = project_io.read_manifest(path)
+            folder = project_io.manifest_folder(manifest, os.path.dirname(path))
+            return Analysis(folder=folder, project=path, file=path,
+                            label=self._manifest_label(manifest, folder),
+                            n_frames=manifest["frames"]["total"],
+                            summary=project_io.manifest_summary(manifest),
+                            origin=("project", path))
+        raise SessionError(f"Not an image folder or an ECM Tracker project: {path}")
+
+    def _find_analysis(self, candidate: Analysis) -> Optional[Analysis]:
+        """The open analysis that ``candidate`` (a new folder or project) already is, if any."""
+        kind, path = candidate.origin
+        path = os.path.normcase(path)
+        project = candidate.project_path and os.path.normcase(candidate.project_path)
+        for entry in self._analyses:
+            if entry.origin and entry.origin[0] == kind and os.path.normcase(entry.origin[1]) == path:
+                return entry
+            other = self.state.project_path if entry is self._active else entry.project_path
+            if project and other and os.path.normcase(os.path.abspath(other)) == project:
+                return entry
+        return None
+
+    def _default_path(self, entry: Analysis) -> str:
+        if entry.copy_of:
+            directory = os.path.dirname(entry.copy_of)
+            stem = os.path.splitext(os.path.basename(entry.copy_of))[0]
+        else:
+            if entry is self._active:
+                sequence, source_dir = self.state.sequence, self.state.source_dir
+            else:
+                sequence, source_dir = entry.sequence, entry.source_dir
+            if isinstance(sequence, AlignedImagePairSequence):
+                directory = os.path.dirname(os.path.abspath(sequence.paths[0]))
+                stem = "-".join(os.path.splitext(os.path.basename(p))[0] for p in sequence.paths)
+            else:
+                directory = self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
+                stem = entry.stem or os.path.basename(os.path.normpath(directory)) or "project"
+        taken = [self.state.project_path if e is self._active else e.project_path
+                 for e in self._analyses if e is not entry]
+        return project_io.free_project_path(directory, stem, [p for p in taken if p])
+
+    def _storage(self) -> str:
+        if self.storage_dir is not None:
+            return os.path.abspath(self.storage_dir())
+        if self._temporary_storage is None:
+            path = tempfile.mkdtemp(prefix="ecmtracker-analyses-")
+            weakref.finalize(self, shutil.rmtree, path, True)
+            self._temporary_storage = os.path.abspath(path)
+        return self._temporary_storage
+
+    def _scratch_path(self, entry: Analysis) -> str:
+        return os.path.join(self._storage(), entry.uid + project_io.SUFFIX)
+
+    def _write_scratch(self, entry: Analysis) -> None:
+        """Write the live state (``entry`` is active) to its scratch copy."""
+        s = self.state
+        self._write_project(self._scratch_path(entry), copy_of=s.project_path or entry.copy_of,
+                            unsaved=s.has_unsaved_changes)
+        entry.has_scratch, entry.scratch_key = True, self._content_key()
+
+    def _drop_scratch(self, entry: Optional[Analysis]) -> None:
+        if entry is None or not entry.has_scratch:
+            return
+        try:
+            os.remove(self._scratch_path(entry))
+        except OSError:
+            pass  # already gone, or removed with the storage directory later
+        entry.has_scratch, entry.scratch_key = False, None
+
+    def _park(self, entry: Analysis) -> None:
+        """Take the active analysis out of the live state: its data to disk (its own project
+        file when that is still exactly the live state, else its scratch copy), its verified
+        images (no decoded frames) and cleanup history into ``entry``. Raises, changing
+        nothing, if the scratch copy cannot be written."""
+        s = self.state
+        key = self._content_key()
+        own = (s.project_path is not None and entry.saved_state is not None
+               and entry.saved_state == (key, file_signature(s.project_path)))
+        if own:  # saved, and neither the state nor the file changed since
+            self._drop_scratch(entry)
+            entry.file, entry.file_is_scratch = s.project_path, False
+            entry.file_signature = entry.saved_state[1]
+        else:
+            if not (entry.has_scratch and entry.scratch_key == key):
+                self._write_scratch(entry)
+            entry.file, entry.file_is_scratch = self._scratch_path(entry), True
+            entry.file_signature = None
+        entry.sequence, entry.source_dir = s.sequence, s.source_dir
+        entry.pair_setup_path, entry.project_path = s.pair_setup_path, s.project_path
+        entry.folder = self._folder_of(s.sequence, s.source_dir)
+        entry.label = sequence_label(s.sequence, s.source_dir)
+        entry.current_index = s.current_index
+        entry.undo_stack = list(s.undo_stack)
+        entry.dirty = s.revision != s.saved_revision
+        entry.unsaved = s.has_unsaved_changes
+        entry.n_frames = s.total_images
+        entry.summary = self._summary()
+        entry.saved_state = None  # describes the live state only
+        entry.error = None
+        s.sequence.release_frames()
+
+    def _prepare_analysis(self, entry: Analysis, without_project: bool, progress) -> _Loaded:
+        """Read and verify what activating ``entry`` installs (no state change)."""
+        if entry.opened:
+            if without_project:
+                raise SessionError("This analysis is already open.")
+            known = (entry.sequence, entry.source_dir) if entry.sequence.unchanged_on_disk() else None
+            loaded = self._load_project_file(entry.file, progress, known)
+            loaded.from_scratch = entry.file_is_scratch
+            return loaded
+        if without_project:
+            if entry.recovered or entry.folder is None:
+                raise SessionError("Only an image folder can be opened without its project.")
+            return self._load_images(entry.folder, progress)
+        file = entry.file
+        if entry.origin is not None and entry.origin[0] == "folder":
+            # The folder's project now: it may have been saved or removed since it was listed.
+            file = entry.file = entry.project_path = project_io.find_project(entry.folder)
+        if file is None:
+            return self._load_images(entry.folder, progress)
+        loaded = self._load_project_file(file, progress)
+        loaded.from_scratch = entry.file_is_scratch  # a recovered copy
+        return loaded
+
+    def _install_analysis(self, entry: Analysis, loaded: _Loaded) -> None:
+        """Make ``entry`` the active analysis with the verified ``loaded`` as its content
+        (inside the caller's change block and transition, nothing active any more)."""
+        s = self.state
+        reused = entry.opened and loaded.sequence is entry.sequence
+        scratch = loaded.from_scratch
+        # The parked extras belong to exactly this content: its scratch copy, or its own project
+        # file unchanged since it was parked.
+        extras = entry.opened and (scratch or (entry.file_signature is not None
+                                               and file_signature(loaded.path) == entry.file_signature))
+        self._install_sequence(loaded.sequence, loaded.source_dir,
+                               entry.pair_setup_path if reused else None)
+        self._apply_loaded(loaded)
+        with self._change(FRAME, MASK, PROJECT, WORKSPACE):
+            if extras:
+                s.set_current(entry.current_index)
+                if s.result is not None:
+                    s.undo_stack = list(entry.undo_stack)
+            s.project_path = entry.project_path if scratch else loaded.path
+            s.saved_revision = None if scratch and entry.dirty else s.revision
+            key = self._content_key()
+            if scratch:
+                entry.scratch_key = key  # the copy holds exactly this state
+            entry.saved_state = ((key, file_signature(loaded.path))
+                                 if loaded.path is not None and not scratch else None)
+            entry.sequence = entry.file_signature = None
+            entry.undo_stack = []
+            entry.error = None
+            self._active = entry
