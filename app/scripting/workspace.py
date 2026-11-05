@@ -41,7 +41,7 @@ class AnalysisInfo:
     project_path: Optional[str]  # its project file (opened from, saved to, or found in the folder)
     active: bool
     opened: bool  # its images were verified in this session (False: only listed so far)
-    unsaved: bool  # seed points or tracking that are not saved in its project
+    unsaved: bool  # document changes, including parameters and deleted points, not yet saved
     n_frames: Optional[int]
     n_seeds: Optional[int]
     n_points: Optional[int]  # tracked points (0: not tracked)

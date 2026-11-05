@@ -42,7 +42,8 @@ Things to know about recording:
   macro doesn't depend on the saved defaults of the computer that replays it. Mouse-drawn ROIs
   and seed points are rounded to 0.01 px *before* they are applied, so the script holds exactly
   the values the GUI used.
-* Dragging a frame-range slider records one line (the final range), not one line per step.
+* Each committed frame-range edit is recorded separately. This preserves partial bound changes
+  and the clearing of seeds or tracking when a range is changed and then changed back.
 * Navigation (current frame, zoom, pan) and marker display settings are not recorded. They
   don't change results.
 * A recorded macro starts with `session = get_session()`. Inside the app that's the open

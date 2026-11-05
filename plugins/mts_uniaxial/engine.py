@@ -746,12 +746,12 @@ class MtsUniaxialEngine(PluginEngine):
         st = self.state
         path = os.path.join(project_io.project_dir(st.root), "trackers.npz")
         try:
-            self.ctx.session.save_trackers(path)
-            st.completed_through = int(Step.TRACK)
-            project_io.save_manifest(st)
+            with self.ctx.session.save_trackers_transaction(path):
+                st.completed_through = int(Step.TRACK)
+                project_io.save_manifest(st)
         except (OSError, ValueError) as exc:
-            # An old tracking file would be more dangerous than no resume at all.
-            self._wipe_artifacts(st.root, ["trackers.npz"])
+            # Keep the atomic snapshot available for manual recovery, but never advertise
+            # it as resumable until the manifest has committed. The live session stays dirty.
             st.completed_through = int(Step.REFERENCE)
             try:
                 project_io.save_manifest(st)

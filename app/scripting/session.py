@@ -888,7 +888,7 @@ class Session:
         return self.state.pair_setup_path
 
     # ============================================================== frame range
-    @command(coalesce=True)
+    @command
     def set_frame_range(self, reference: Optional[int] = None, last: Optional[int] = None) -> None:
         """Set the tracked range ``reference .. last`` (global indices; ``None`` keeps a bound).
 
@@ -1279,16 +1279,27 @@ class Session:
         """Save seeds, ROI, range, parameters and (if tracked) the full result + mask to one
         ``.npz``; returns the written path. Without an open project file this marks the session
         saved (with one, the project is the document: see :meth:`save_project`)."""
+        with self.save_trackers_transaction(path) as written:
+            return written
+
+    @contextmanager
+    def save_trackers_transaction(self, path):
+        """Write trackers and mark them saved only after the caller's dependent writes succeed.
+
+        Plugins with a separate manifest use this context manager to commit both files before
+        retiring recovery data. An exception preserves the prior dirty status and recovery data.
+        """
         s = self.state
         self._require_sequence()
         if s.features is None or len(s.features) == 0:
             raise SessionError("No reference points to save.")
         written = tracker_io.save_trackers(path, **self._tracker_snapshot())
-        if s.project_path is None:
+        key, entry = self._content_key(), self._active_entry()
+        yield written
+        if s.project_path is None and self._active_entry() is entry and self._content_key() == key:
             with self._change(PROJECT, WORKSPACE):
-                s.saved_revision = s.revision
-                self._drop_scratch(self._active_entry())  # its recovery copy is obsolete
-        return written
+                s.mark_saved()
+                self._drop_scratch(entry)  # its recovery copy is obsolete
 
     @command
     def load_trackers(self, path, *, expected_range=None) -> dict:
@@ -1349,7 +1360,7 @@ class Session:
                                  bundle["shi_tomasi_params"], bundle["grid_params"])
             s.lk_params = validate_lk(bundle["lk_params"])
             if saved:
-                s.saved_revision = s.revision
+                s.mark_saved()
                 self._drop_scratch(self._active_entry())  # its recovery copy is obsolete
 
     def _restore_params(self, param_sets: dict, method, shi_tomasi, grid) -> None:
@@ -1406,7 +1417,7 @@ class Session:
         written = self._write_project(path)
         with self._change(PROJECT, WORKSPACE):
             s.project_path = written
-            s.saved_revision = s.revision
+            s.mark_saved()
             entry = self._active_entry()
             self._drop_scratch(entry)  # its crash-recovery copy is obsolete now
             entry.saved_state = (self._content_key(), file_signature(written))
@@ -1516,7 +1527,10 @@ class Session:
         self._apply_loaded(loaded)
         with self._change(PROJECT):
             s.project_path = None if as_new else loaded.path
-            s.saved_revision = None if as_new else s.revision
+            if as_new:
+                s.mark_unsaved()
+            else:
+                s.mark_saved()
             self._active.saved_state = (None if as_new else
                                         (self._content_key(), file_signature(loaded.path)))
         return len(loaded.sequence)
@@ -1990,7 +2004,7 @@ class Session:
         entry.label = sequence_label(s.sequence, s.source_dir)
         entry.current_index = s.current_index
         entry.undo_stack = list(s.undo_stack)
-        entry.dirty = s.revision != s.saved_revision
+        entry.dirty = s.content_changed
         entry.unsaved = s.has_unsaved_changes
         entry.n_frames = s.total_images
         entry.summary = self._summary()
@@ -2040,7 +2054,10 @@ class Session:
                 if s.result is not None:
                     s.undo_stack = list(entry.undo_stack)
             s.project_path = entry.project_path if scratch else loaded.path
-            s.saved_revision = None if scratch and entry.dirty else s.revision
+            if scratch and entry.dirty:
+                s.mark_unsaved(has_work=entry.unsaved)
+            elif loaded.path is not None:
+                s.mark_saved()
             key = self._content_key()
             if scratch:
                 entry.scratch_key = key  # the copy holds exactly this state

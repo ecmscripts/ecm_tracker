@@ -249,12 +249,12 @@ def test_value_and_call_formatting():
     assert len(eval(long, ns)) == 20
 
 
-def test_recorder_coalesces_and_skips_nested_commands():
+def test_recorder_preserves_ranges_and_skips_nested_commands():
     s = Session()
     rec = s.start_recording()
     s.open_directory(_sequence_dir(8))  # nested load_sequence is not recorded
     for last in (6, 5, 4):
-        s.set_frame_range(0, last)  # a dragged slider -> one line
+        s.set_frame_range(0, last)  # each edit can discard state and must replay
     s.set_current_frame(2)  # navigation is not recorded
     s.set_roi_rectangle(60, 50, 240, 180)  # nested set_roi is not recorded
     s.detect_corners(maxCorners=60)
@@ -266,20 +266,22 @@ def test_recorder_coalesces_and_skips_nested_commands():
     assert names == [
         "session.open_directory",
         "session.set_frame_range",
+        "session.set_frame_range",
+        "session.set_frame_range",
         "session.set_roi_rectangle",
         "session.detect_corners",
         "session.track",
         "session.remove_points",
     ], names
-    assert lines[1] == "session.set_frame_range(0, 4)"
+    assert lines[1:4] == [f"session.set_frame_range(0, {last})" for last in (6, 5, 4)]
     removed = eval(rec.entries[-1].split("(", 1)[1].rsplit(")", 1)[0])
     assert removed == [i for i in range(s.n_points) if i % 3 == 0]
     with s.suspend_recording():
         s.clear_tracking()
-    assert len(rec.entries) == 6
+    assert len(rec.entries) == 8
     assert s.stop_recording() is rec and not s.is_recording
     s.clear_roi()
-    assert len(rec.entries) == 6
+    assert len(rec.entries) == 8
 
 
 def test_recorded_macro_replays_identically():

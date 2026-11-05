@@ -113,9 +113,11 @@ class ProjectState:
         self.source_dir: Optional[str] = None
         self.pair_setup_path: Optional[str] = None
         # The .ecmproj file this session was opened from / last saved to (None: untitled), and the
-        # revision at the last save or load (None: never), behind has_unsaved_changes.
+        # revisions at the last save or load (None: never), behind has_unsaved_changes.
         self.project_path: Optional[str] = None
         self.saved_revision: Optional[int] = None
+        self.saved_settings_revision: Optional[int] = None
+        self._has_document_work = False
         self.reference_index: int = 0
         self.last_index: int = 0
         self.current_index: int = 0
@@ -141,6 +143,7 @@ class ProjectState:
 
     def touch(self) -> None:
         """Advance scientific state; display-only navigation does not change this revision."""
+        self._has_document_work |= self._has_work
         self.revision += 1
 
     def touch_settings(self) -> None:
@@ -148,13 +151,31 @@ class ProjectState:
         self.settings_revision += 1
 
     @property
-    def has_unsaved_changes(self) -> bool:
-        """True when seed points or a tracking result exist that differ from the last save.
+    def _has_work(self) -> bool:
+        return (self.features is not None and len(self.features) > 0) or self.result is not None
 
-        Saving or loading a project or a tracker file marks the session saved. An open sequence
-        with at most an ROI has nothing worth asking about."""
-        has_work = (self.features is not None and len(self.features) > 0) or self.result is not None
-        return self.has_sequence and has_work and self.revision != self.saved_revision
+    @property
+    def content_changed(self) -> bool:
+        return (self.revision, self.settings_revision) != (self.saved_revision, self.saved_settings_revision)
+
+    def mark_saved(self) -> None:
+        """Remember the complete persisted state, including a deliberately empty document."""
+        self.saved_revision = self.revision
+        self.saved_settings_revision = self.settings_revision
+        self._has_document_work = True
+
+    def mark_unsaved(self, *, has_work: bool = True) -> None:
+        """Restore dirty state from a recovery/workspace copy, even after all seeds were deleted."""
+        self.saved_revision = self.saved_settings_revision = None
+        self._has_document_work = has_work
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """Protect changed documents, including parameters and deletion of their last points.
+
+        A fresh sequence with only an ROI does not prompt until it has held seeds or was saved.
+        """
+        return self.has_sequence and (self._has_document_work or self._has_work) and self.content_changed
 
     def _saved_section(self, section: str):
         return settings.get_section(section) if self._use_saved_defaults else None
@@ -189,6 +210,7 @@ class ProjectState:
         self.source_dir = source_dir
         self.pair_setup_path = None
         self.project_path = None
+        self.mark_unsaved(has_work=False)
         self.reference_index = 0
         self.last_index = len(sequence) - 1
         self.current_index = 0
@@ -203,7 +225,7 @@ class ProjectState:
         self.touch()
         self.sequence = None
         self.source_dir = self.pair_setup_path = self.project_path = None
-        self.saved_revision = None
+        self.mark_unsaved(has_work=False)
         self.reference_index = self.last_index = self.current_index = 0
         self.roi = None
         self.features = None

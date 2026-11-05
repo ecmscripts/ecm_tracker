@@ -70,6 +70,7 @@ class StrainSeries:
     epsilon_2: np.ndarray
     mean: np.ndarray
     n_valid_points: np.ndarray
+    provenance: dict = field(default_factory=dict)
 
     def values(self, mode: str) -> np.ndarray:
         if mode not in STRAIN_MODES:
@@ -244,15 +245,27 @@ def _clock_text(epoch_s: float) -> str:
         return f"{epoch_s:.3f} s since epoch"
 
 
-def compute_principal_strains(coords, status=None) -> StrainSeries:
-    """Fit one homogeneous affine map per cut frame and return principal linear strains."""
+def compute_principal_strains(coords, status=None, *, alignment_affines=None) -> StrainSeries:
+    """Fit principal strains, restoring any scale/shear removed by image-pair alignment.
+
+    ``alignment_affines`` are the cut-indexed restoration matrices. Transforming both ends
+    of a fit gives C_current @ F @ inv(C_reference); translations do not affect strain.
+    """
     from app.plugins.analysis import compute_series
     coords = np.asarray(coords, dtype=np.float64)
     if coords.ndim != 3:
         raise ValueError("coords must have shape (frames, points, 2)")
+    provenance = {}
+    if alignment_affines is not None:
+        correction = np.asarray(alignment_affines, dtype=np.float64)
+        if correction.shape != (coords.shape[0], 2, 2) or not np.isfinite(correction).all():
+            raise ValueError("alignment_affines must be finite (frames, 2, 2) matrices")
+        coords = np.einsum("fij,fpj->fpi", correction, coords)
+        provenance = {"alignment_affines": correction.tolist(),
+                      "strain_coordinates": "alignment_scale_shear_restored"}
     series = compute_series(coords, np.arange(coords.shape[0], dtype=float), status)
     return StrainSeries(series.eps_1, series.eps_2,
-                        (series.eps_1 + series.eps_2) / 2, series.n_points)
+                        (series.eps_1 + series.eps_2) / 2, series.n_points, provenance)
 
 
 def build_plot_series(
@@ -291,7 +304,7 @@ def build_plot_series(
         n_valid_points=strains.n_valid_points.copy(),
         strain_mode=strain_mode,
         pressure_zeroed=bool(zero_pressure),
-        provenance={**aligned.provenance, "reference_global": reference_index,
+        provenance={**aligned.provenance, **strains.provenance, "reference_global": reference_index,
                     "last_global": last_index, "reference_pressure_mbar": float(aligned.pressure_mbar[reference_index])},
     )
 

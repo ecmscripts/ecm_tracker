@@ -256,7 +256,8 @@ class PluginManagerDialog(QDialog):
         self.list.setCurrentItem(item)
         # Deferred: applying the change rebuilds this list, which must not happen while the
         # item is still emitting its own change signal.
-        QTimer.singleShot(0, self, lambda: self._manager.set_enabled(plugin_id, enabled))
+        QTimer.singleShot(0, self, lambda: (
+            self._manager.set_enabled(plugin_id, enabled) if self.isEnabled() else self.refresh()))
 
     def _remove(self) -> None:
         rec = self._current_record()

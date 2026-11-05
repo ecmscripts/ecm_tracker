@@ -81,7 +81,9 @@ class PressureStrainEngine(PluginEngine):
         revision = ctx.revision
         if self._strain_cache is None or self._strain_cache[0] != revision:
             coords, status = ctx.coords(active_only=True), ctx.track_status(active_only=True)
-            self._strain_cache = (revision, analysis.compute_principal_strains(coords, status))
+            corrections = [ctx.alignment_affine(ctx.cut_to_global(i)) for i in range(len(coords))]
+            self._strain_cache = (revision, analysis.compute_principal_strains(
+                coords, status, alignment_affines=corrections))
         return self._strain_cache[1]
 
     def plot_series_or_reason(self, strain_mode: str = "epsilon_1",

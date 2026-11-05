@@ -182,9 +182,7 @@ class _AffineLkPass:
         """IC-GN on the SSD, or with ``normalize`` the ZNSSD, criterion.
 
         Returns the warps, which points were lost (the window left the image or the update
-        degenerated) and the ZNCC of each match. The ZNCC is that of the last iteration, whose
-        update moved the window by less than ``epsilon`` (or was the last one allowed), which
-        saves sampling every window once more.
+        degenerated) and the ZNCC evaluated at the returned, fully updated warp.
         """
         f, fx, fy = self._gather(rows)
         f0 = f - self.f_mean[rows, None].astype(np.float32)
@@ -200,7 +198,6 @@ class _AffineLkPass:
             g_norm = np.sqrt(np.einsum("pn,pn->p", g0, g0, dtype=np.float64))
             usable &= g_norm > icgn.EPS
             g_norm = np.where(usable, g_norm, 1.0)
-            score = np.einsum("pn,pn->p", f0[active], g0, dtype=np.float64) / (f_norm[active] * g_norm)
             if self.normalize:
                 residual = f0[active] - (f_norm[active] / g_norm).astype(np.float32)[:, None] * g0
             else:
@@ -213,9 +210,22 @@ class _AffineLkPass:
             lost[active[~usable]] = True
             moved = active[usable]
             warp[moved] = icgn.compose(warp[moved], inverse[usable])
-            zncc[moved] = score[usable]
             done = usable & (icgn.step_size(dp, self.radius) < self.epsilon)
             active = active[usable & ~done]
+        # Even the final permitted update can leave the image or spoil a good match.
+        # Acceptance and reported error must describe the coordinates we actually return.
+        lost |= ~np.isfinite(warp).all(axis=(1, 2))
+        active = np.flatnonzero(~lost)
+        if active.size:
+            g, usable = self._sample(image, rows[active], warp[active])
+            g0 = g - g.mean(axis=1, keepdims=True)
+            g_norm = np.sqrt(np.einsum("pn,pn->p", g0, g0, dtype=np.float64))
+            usable &= g_norm > icgn.EPS
+            score = np.einsum("pn,pn->p", f0[active], g0, dtype=np.float64) / (
+                f_norm[active] * np.where(usable, g_norm, 1.0))
+            usable &= np.isfinite(score)
+            lost[active[~usable]] = True
+            zncc[active[usable]] = np.clip(score[usable], -1.0, 1.0)
         return warp, lost, zncc
 
 

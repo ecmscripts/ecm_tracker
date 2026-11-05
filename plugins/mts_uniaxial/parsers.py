@@ -96,12 +96,8 @@ def parse_image_log(log_path: str) -> ImageLog:
     times: List[float] = []
     skipped_rows = []
     for row_number, r in enumerate(rows[data_start:], start=data_start + 1):
-        if len(r) <= max(file_col, ms_col):
-            if any(c.strip() for c in r):
-                skipped_rows.append(row_number)
-            continue
-        name = r[file_col].strip()
-        if not name or not _is_float(r[ms_col]):
+        name = r[file_col].strip() if len(r) > file_col else ""
+        if len(r) <= max(file_col, ms_col) or not name or not _is_float(r[ms_col]):
             if os.path.splitext(name)[1].lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}:
                 raise ValueError(f"Image log row {row_number} has an invalid timestamp; frames cannot be skipped.")
             if any(c.strip() for c in r):

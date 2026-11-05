@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core.atomic_io import atomic_open
 from app.gui.icon_loader import ACCENT, load_icon
 from app.gui.scripting.console import FORMATS, monospace_font
 from app.gui.scripting.highlighter import PythonHighlighter
@@ -468,7 +469,7 @@ class ScriptEditorWindow(QMainWindow):
         if path is None:
             return self.save_editor_as(editor)
         try:
-            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            with atomic_open(path, encoding="utf-8", newline="\n") as handle:
                 handle.write(editor.toPlainText())
         except OSError as exc:
             QMessageBox.critical(self, "Save failed", str(exc))

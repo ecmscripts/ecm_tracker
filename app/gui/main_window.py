@@ -1224,6 +1224,9 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas, self.timeline):
             widget.setEnabled(not running)
+        for dialog in (self._cleanup_dialog, self._point_manager):
+            if dialog is not None:
+                dialog.setEnabled(not running)
         for shortcut in (self._roi_escape, *self._roi_shape_shortcuts, self._play_shortcut):
             shortcut.setEnabled(not running)
         if not running:
@@ -1852,6 +1855,7 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(dialog.deleteLater)
         self._cleanup_dialog = dialog
         self._cleanup_preview()
+        dialog.setEnabled(not self._scripts_running)
         dialog.show()
 
     def _cleanup_preview(self) -> None:
@@ -1871,6 +1875,8 @@ class MainWindow(QMainWindow):
         self.session.apply_keep_mask(keep)
 
     def _cleanup_apply(self) -> None:
+        if self._scripts_running:
+            return
         self._cleanup_preview()  # Apply current controls, never a cached preview.
         if self._preview_keep is None or self._cleanup_dialog is None:
             return
@@ -1878,11 +1884,13 @@ class MainWindow(QMainWindow):
         self.session.cleanup(**filters_from_thresholds(self._cleanup_dialog.thresholds()))
 
     def _cleanup_remove_incomplete(self) -> None:
+        if self._scripts_running:
+            return
         # Recorded as session.cleanup(fw_failures=0, bw_failures=0).
         self.session.cleanup(**COMPLETE_TRACK_FILTERS)
 
     def _cleanup_undo(self) -> None:
-        if not self.state.undo_stack:
+        if self._scripts_running or not self.state.undo_stack:
             return
         self.session.undo_cleanup()
 
@@ -1921,11 +1929,12 @@ class MainWindow(QMainWindow):
         self.canvas.add_overlay(dialog._paint_selected)
         self.canvas.set_interaction(PointSelectInteraction(dialog))
         dialog.rebuild()
+        dialog.setEnabled(not self._scripts_running)
         dialog.show()
 
     def _point_manager_delete(self) -> None:
         dialog = self._point_manager
-        if dialog is None:
+        if self._scripts_running or dialog is None:
             return
         indices = dialog.selected_point_indices()
         if not indices:

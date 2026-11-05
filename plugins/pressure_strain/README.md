@@ -4,6 +4,10 @@ Loads a pressure logger CSV containing `Timestamp`, `Arduino_ms` and `Raw_mbar`,
 the loaded image sequence by real capture time, and plots homogeneous principal linear strain
 against pressure after tracking.
 
+For aligned image pairs, strain includes the scale and shear removed by alignment. Alignment
+translation and rotation remain excluded. The CSV provenance records the restoration matrices
+used for the tracked frames; plots and exports use the same corrected strains.
+
 Each frame's capture time is read from its file name: `Image_<epoch ms>.<ext>` (13 digits, may be zero-padded to 16) or
 `Image_YYYYMMDDHHMMSSmmm.<ext>` (local time). Other names are rejected; file modification time
 is not used because it is the save or copy time, not the capture time. Pressure sample times come

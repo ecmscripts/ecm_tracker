@@ -434,6 +434,7 @@ class PluginManager:
             dialog.finished.connect(dialog.deleteLater)
             self._dialog = dialog
         self._dialog.refresh(select)
+        self._dialog.setEnabled(self._windows_enabled)
         self._dialog.show()
         self._dialog.raise_()
         self._dialog.activateWindow()
@@ -499,6 +500,8 @@ class PluginManager:
         until the next call — the main window locks them while a script runs, so a click cannot
         change state under the script."""
         self._windows_enabled = enabled
+        if self._dialog is not None:
+            self._dialog.setEnabled(enabled)
         for rec in self._records.values():
             if rec.window is not None:
                 try:
