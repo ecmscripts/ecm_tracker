@@ -275,23 +275,19 @@ RANSAC is deterministic and returned inliers satisfy the RETURNED model's pixel 
 The final threshold classification need not equal the least-squares refit support.
 ROI is a plugin-owned polygon utility. atomic_open / atomic_save_npy replace ONE file only.
 
-## Testing, dependencies and release use
+## Testing and dependencies
 
-In a source checkout (Python 3.12):
+From the app folder (Python 3.12, on every platform):
 
     uv sync --locked
     uv run python -m unittest discover -s plugins/_sdk/example -p test_*.py
-    uv run python run.py --check-plugin plugins/_sdk/example --report plugin-check.json
+    uv run tracker --check-plugin plugins/_sdk/example --report plugin-check.json
 
-In an installed build:
-
-    ECMTracker.exe --check-plugin PATH_TO_PLUGIN --report plugin-check.json
-
-On macOS use ECMTracker.app/Contents/MacOS/ECMTracker. The command executes trusted code,
-checks supported imports/metadata, verifies that the package and its engine import without Qt,
-lists the engine's commands (warning about undocumented ones), runs the engine's hooks on an
-empty headless session, and exercises empty-session launch/events/relaunch/unload. It does
-NOT prove scientific correctness or test modal workflows. Read the JSON report.
+The `--check-plugin` command executes trusted code, checks supported imports/metadata,
+verifies that the package and its engine import without Qt, lists the engine's commands
+(warning about undocumented ones), runs the engine's hooks on an empty headless session, and
+exercises empty-session launch/events/relaunch/unload. It does NOT prove scientific
+correctness or test modal workflows. Read the JSON report.
 
 `app.plugins.testing` (Qt-free) has what plugin tests need: `sample_tracks()` and `FakeContext`
 for pure calculations (nonzero global indices and a failed track); `synthetic_session()` — a
@@ -301,10 +297,10 @@ returns it; and `replay(script, session)` to run a recorded macro (`session.star
 … `session.stop_recording().script()`) on a fresh session and compare. The template's
 `test_engine.py` shows all three kinds of test. Add analytic fixtures for your own quantities.
 
-The host bundles NumPy, OpenCV, PySide6, SciPy and matplotlib; exact release dependency
-versions are in the shipped _sdk/uv.lock. Import PySide6, never PyQt. An installed executable
-is not a uv project: uv sync/pip does not extend its embedded runtime. Request a rebuilt host
-for additional dependencies; do not install packages automatically from a plugin.
+The host provides NumPy, OpenCV, PySide6, SciPy and matplotlib; exact versions are pinned in
+the app's uv.lock. Import PySide6, never PyQt. To use another package, add it to the app with
+`uv add <package>` so `uv sync` installs it on every machine; do not install packages
+automatically from a plugin.
 
 ## Scientific provenance outside this general SDK
 

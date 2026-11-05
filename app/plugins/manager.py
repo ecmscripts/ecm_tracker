@@ -1,10 +1,9 @@
 """Plugin discovery, enable/disable state, installation, and lifecycle.
 
-Every plugin lives in ONE folder, ``plugins/`` next to the application (the repo root in a source
-checkout, the executable's directory in a frozen build). Plugins that ship with the app and ones a
-user installs are treated identically: each is a package folder imported as ``plugins.<folder>``
-that exposes a :class:`~app.plugins.api.TrackerPlugin` subclass via a module-level
-``PLUGIN = MyPlugin`` (a lone subclass is auto-detected as a fallback).
+Every plugin lives in ONE folder, ``plugins/`` at the repo root. Plugins that ship with the app and
+ones a user installs are treated identically: each is a package folder imported as
+``plugins.<folder>`` that exposes a :class:`~app.plugins.api.TrackerPlugin` subclass via a
+module-level ``PLUGIN = MyPlugin`` (a lone subclass is auto-detected as a fallback).
 
 Each plugin is enabled or disabled from the Plugin Manager window (Plugins → Manage Plugins…);
 the choice persists in ``settings.json`` and new plugins start enabled. Disabled plugins are never
@@ -47,7 +46,7 @@ from app.plugins.manager_dialog import PluginManagerDialog
 
 logger = logging.getLogger(__name__)
 
-# Module-level so tests (and a frozen build) can repoint them; every use reads them at call time.
+# Module-level so tests can repoint them; every use reads them at call time.
 PROJECT_ROOT = loader.PROJECT_ROOT
 PLUGINS_DIR = loader.PLUGINS_DIR  # the one and only plugin folder
 SETTINGS_SECTION = loader.SETTINGS_SECTION  # settings.json: {"disabled": [plugin_id, ...]}

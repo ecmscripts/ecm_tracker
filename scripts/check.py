@@ -47,7 +47,7 @@ def main() -> int:
         ]
         for plugin_dir in plugin_dirs:
             print(f"\n== --check-plugin {plugin_dir} ==", flush=True)
-            subprocess.run([sys.executable, "run.py", "--check-plugin", plugin_dir], cwd=ROOT, env=env, check=True, timeout=120)
+            subprocess.run([sys.executable, "-m", "app.main", "--check-plugin", plugin_dir], cwd=ROOT, env=env, check=True, timeout=120)
         subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "plugins/_sdk/example", "-p", "test_*.py"], cwd=ROOT, env=env, check=True, timeout=120)
 
     files = sorted(

@@ -2,8 +2,7 @@
 
 Shared by the GUI's :class:`~app.plugins.manager.PluginManager` and by headless sessions, which
 import a plugin on demand when a script asks for ``session.plugin("<id>")``. Every plugin is a
-package folder in ONE directory, ``plugins/`` next to the application (the repo root in a source
-checkout, the executable's directory in a frozen build), imported as ``plugins.<folder>``.
+package folder in ONE directory, ``plugins/`` at the repo root, imported as ``plugins.<folder>``.
 """
 from __future__ import annotations
 
@@ -21,24 +20,8 @@ from app.plugins.base import SUPPORTED_API_VERSIONS, PluginEngine, TrackerPlugin
 SETTINGS_SECTION = "plugins"  # settings.json: {"disabled": [plugin_id, ...]}
 
 
-def _project_root() -> Path:
-    """Locate the directory that holds the ``plugins/`` folder.
-
-    In a source checkout that's the repo root, two levels up from this file
-    (.../tracker/app/plugins/loader.py -> .../tracker). In a Nuitka-standalone
-    build the source tree is gone and ``plugins/`` ships next to the executable,
-    so anchor on the compiled binary's directory (``__compiled__.containing_dir``)
-    — a compiled module's ``__file__`` points inside the baked-in package tree,
-    not the dist folder. Nuitka does not set ``sys.frozen``, hence the
-    ``__compiled__`` probe.
-    """
-    compiled = globals().get("__compiled__")
-    if compiled is not None:
-        return Path(compiled.containing_dir)
-    return Path(__file__).resolve().parents[2]
-
-
-PROJECT_ROOT = _project_root()
+# The repo root, two levels up from this file (.../tracker/app/plugins/loader.py -> .../tracker).
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PLUGINS_DIR = PROJECT_ROOT / "plugins"  # the one and only plugin folder
 
 
@@ -50,9 +33,9 @@ def plugin_ids(plugins_dir: Optional[Path] = None) -> List[str]:
 def ensure_package(project_root: Optional[Path] = None, plugins_dir: Optional[Path] = None) -> None:
     """Make ``plugins`` an importable package rooted at the plugins folder.
 
-    Standalone Nuitka wipes ``sys.path`` and ignores ``PYTHONPATH``, and the folder may lack
-    an ``__init__.py``, so the package module is created when the import fails; its
-    ``__path__`` is pinned to the plugins folder either way."""
+    The project root is put on ``sys.path`` (the ``tracker`` command starts from the venv's
+    script folder, not the repo), the package module is created when the import still fails,
+    and its ``__path__`` is pinned to the plugins folder either way."""
     project_root = PROJECT_ROOT if project_root is None else project_root
     plugins_dir = PLUGINS_DIR if plugins_dir is None else plugins_dir
     if str(project_root) not in sys.path:

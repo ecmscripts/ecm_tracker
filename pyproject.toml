@@ -27,8 +27,3 @@ namespaces = false
 
 [tool.uv]
 python-preference = "only-managed"  # always use uv's own CPython, never system
-
-[dependency-groups]
-dev = [
-    "nuitka>=4.1.2",
-]

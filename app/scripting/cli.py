@@ -35,19 +35,7 @@ def text_progress(label: str, total: int, delay_ms: int = 0):
             stream.flush()
 
 
-def _attach_windows_console() -> None:
-    """A frozen GUI-subsystem exe starts without stdout; reuse the launching console if any."""
-    if sys.platform != "win32" or sys.stdout is not None:
-        return
-    import ctypes
-
-    if ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
-        sys.stdout = open("CONOUT$", "w", encoding="utf-8")
-        sys.stderr = open("CONOUT$", "w", encoding="utf-8")
-
-
 def main(argv) -> int:
-    _attach_windows_console()
     if not argv or argv[0] in ("-h", "--help"):
         print(USAGE, file=sys.stderr if sys.stderr else sys.stdout)
         return 0 if argv else 2

@@ -1,4 +1,4 @@
-"""Explicit, trusted-code plugin smoke test, also usable in the packaged executable."""
+"""Explicit, trusted-code plugin smoke test: ``uv run tracker --check-plugin DIR``."""
 from __future__ import annotations
 import ast
 import importlib.util
@@ -221,7 +221,7 @@ def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugin_dir")
-    parser.add_argument("--report", help="Optional JSON report file (useful for GUI executables)")
+    parser.add_argument("--report", help="Optional JSON report file")
     args = parser.parse_args(argv)
     try:
         report = check_plugin(args.plugin_dir)

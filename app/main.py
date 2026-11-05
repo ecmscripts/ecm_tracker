@@ -43,7 +43,7 @@ def main() -> int:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Senecell.ECMTracker")
     # Must be set *before* QApplication construction: on macOS the native
     # application menu ("About <name>", Hide, Quit) is built during construction
-    # and, when running unbundled (dev), takes its name from applicationName()
+    # and, since the app runs unbundled (not as a .app), takes its name from applicationName()
     # — which otherwise defaults to argv[0]'s basename ("main.py").
     QApplication.setApplicationName("ECM Tracker")
     app = QApplication(sys.argv)

@@ -4,7 +4,6 @@ import ast
 import html
 import json
 from pathlib import Path
-import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,7 +42,6 @@ def main():
     kit = ROOT / "plugins/_sdk"
     kit.mkdir(exist_ok=True)
     (kit / "API_REFERENCE.txt").write_text(reference, encoding="utf-8", newline="\n")
-    shutil.copyfile(ROOT / "uv.lock", kit / "uv.lock")
     import importlib.metadata
     packages = ("numpy", "opencv-python", "PySide6", "scipy", "matplotlib")
     (kit / "host_dependencies.json").write_text(

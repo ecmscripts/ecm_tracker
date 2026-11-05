@@ -317,29 +317,12 @@ class ReviewFixes(unittest.TestCase):
         self.assertEqual(st.export_generation, old)
         np.testing.assert_array_equal(np.load(project_io.export_paths(st)[0]), result().coords_fw)
 
-    def test_packaged_sdk_staging(self):
-        import build
-        scratch = self.root / "build"
-        (scratch / "run.dist").mkdir(parents=True)
-        with patch.object(build, "BUILD_DIR", scratch):
-            payload = build._stage_payload()
-        kit = payload / "plugins"  # The one plugin folder: included plugins + SDK kit.
-        for name in ("PLUGIN_CONTRACT.md", "plugin-api.html", "_sdk/API_REFERENCE.txt",
-                     "_sdk/host_dependencies.json", "_sdk/uv.lock", "_sdk/example/__init__.py",
-                     "affine_zones/__init__.py", "mts_uniaxial/__init__.py", "pressure_strain/__init__.py"):
-            self.assertTrue((kit / name).is_file(), name)
-        self.assertFalse((payload / "bundled_plugins").exists())
-        self.assertIn('Name: "{app}\\bundled_plugins"', build._ISS.format(
-            display="d", version="v", publisher="p", outdir="o", appname="a", icon="i", payload="x"))
-
-    def test_frozen_discovery_without_source_plugins_package(self):
-        import build
+    def test_discovery_without_importable_plugins_package(self):
+        import shutil
         import sys
         import app.plugins.manager as module
-        scratch = self.root / "frozen"
-        (scratch / "run.dist").mkdir(parents=True)
-        with patch.object(build, "BUILD_DIR", scratch):
-            payload = build._stage_payload()
+        payload = self.root / "relocated"
+        shutil.copytree(loader.PLUGINS_DIR, payload / "plugins", ignore=shutil.ignore_patterns("__pycache__"))
         original_import = module.importlib.import_module
         def fresh_import(name, *args, **kwargs):
             if name == "plugins":
