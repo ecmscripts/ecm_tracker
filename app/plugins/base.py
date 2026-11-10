@@ -301,6 +301,21 @@ class EngineContext:
         snapshot = self.tracks(active_only)
         return snapshot.valid.view(np.uint8) if snapshot is not None else None
 
+    def strain(self, radius: Optional[float] = None, active_only: bool = True):
+        """Full-field strain of the tracked points: a ``StrainField`` (``app/core/strain.py``),
+        cached; ``None`` if there is no result.
+
+        At every point and frame a local deformation gradient ``F`` is fitted to the points
+        within ``radius`` px in the reference frame (``None``: 2.5 times the typical point
+        spacing). ``field.F`` is ``(frames, points, 2, 2)``; ``field.exx`` / ``eyy`` / ``exy``
+        (Green-Lagrange), ``e1`` / ``e2`` (principal stretch - 1), ``lambda1`` / ``lambda2``,
+        ``max_shear``, ``area_change`` and ``rotation_deg`` are ``(frames, points)``, aligned
+        with :meth:`coords` (cut-indexed, same ``active_only`` semantics) and NaN where a point
+        is not validly tracked or its window holds fewer than 6 valid points."""
+        if not self.has_result:
+            return None
+        return self._session.strain(radius, active_only)
+
     def metrics(self):
         """Per-point quality metrics (FB error, failure counts, max step, out-of-bounds …),
         computed once and cached. ``None`` if no result. See ``app/core/cleanup.py:Metrics``."""
@@ -527,6 +542,10 @@ class PluginEngine:
     **Host changes.** :meth:`on_session_changed` receives the session changes made by anyone
     *but this engine* (the user, a script, another plugin); follow-ups of your own session
     changes belong in the command that made them.
+
+    **Projects.** State that belongs to the analysis (zones, a loaded experiment, its settings)
+    is saved with it: return it from :meth:`project_state` and take it back in
+    :meth:`restore_project_state`. Changes of it give the analysis unsaved changes.
     """
 
     def __init__(self, ctx: EngineContext):
@@ -627,6 +646,33 @@ class PluginEngine:
 
     def on_unload(self) -> None:
         """Optional: release files, caches or workers when the engine is discarded."""
+
+    # ---- projects ----------------------------------------------------------------------------
+    def project_state(self) -> Optional[dict]:
+        """Optional: this plugin's state of the active analysis, saved with its project.
+
+        Return a JSON object (a dict of strings, finite numbers, booleans, None, lists and dicts;
+        include a version number of your format) or None when there is nothing to save. It is
+        stored in the ``.ecmproj`` file — and in the copies that keep inactive analyses and
+        unsaved work — and handed to :meth:`restore_project_state` when the analysis is opened
+        again. Store what defines your results (zones, files loaded, parameters, steps reached),
+        not view state. File paths: also store them relative to something that moves with the
+        data (``self.ctx.source_dir``, the images' folder), as the project may be opened
+        elsewhere. Keep it fast and free of side effects: the session compares it after each of
+        your commands, and a change gives the analysis unsaved changes."""
+        return None
+
+    def restore_project_state(self, state: dict) -> None:
+        """Optional: install ``state`` (a :meth:`project_state` of the analysis just opened).
+
+        Called when a project or an analysis of the workspace with state for this plugin is
+        opened — after :meth:`on_session_changed` reset the engine for the new sequence (the
+        session's range, ROI, seeds and result are already the project's) — or when the engine
+        is created while such an analysis is active. Not called when there is no saved state
+        (the ``SEQUENCE`` reset applies). Validate everything: raise (changing nothing) if the
+        state cannot be used — the user is warned and the saved state is kept in the project
+        until the engine has state of its own. Never change the session here; wrap your changes
+        in ``self._change(...)`` so the window redraws."""
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__}: session.plugin({self.ctx.plugin_id!r})>"

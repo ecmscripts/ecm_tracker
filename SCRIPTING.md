@@ -97,9 +97,19 @@ session.point_ids()       # column of each point in the full result
 session.metrics()         # per-point FB error, failure counts, max step, ...
 session.exportable_mask() # active points valid on every frame (what exports write)
 session.export_npy(path) / session.export_csv(path)
+
+# full-field strain: a local deformation gradient F fitted at every point and frame to the
+# points within `radius` px of it in the reference frame (None = 2.5 x the point spacing)
+field = session.strain()                  # or session.strain(radius=40)
+field.exx, field.eyy, field.exy           # Green-Lagrange strain, each (frames, points)
+field.e1, field.e2                        # principal strains (stretch - 1); also lambda1, lambda2,
+                                          # max_shear, area_change, rotation_deg, F, n_points
+                                          # NaN where a point is lost or has < 6 valid neighbours
+session.export_strain(path, radius=40)    # one .npz: coords, valid, F, exx, eyy, exy, e1, e2, ...
 session.save_trackers(path) / session.load_trackers(path)
 
-# projects (.ecmproj: the image list + everything above, reopened and verified in one call)
+# projects (.ecmproj: the image list + everything above + the plugins' state, reopened and
+# verified in one call)
 session.save_project(path)                # the session becomes that project
 session.open_project(path)                # reload the images, then restore range/ROI/seeds/result
 session.save_project_copy(path)           # a backup; not recorded, changes nothing
@@ -132,10 +142,18 @@ session.set_tracking_params(win_size=31)  # update the selected algorithm's para
 session.track(method="lk", win_size=31)   # select, update and track in one call
 session.track(method="lk", reference=0)   # LK against the pass's first frame (no drift);
                                           # 2 = previous frame (incremental, the default)
+# "lk_affine" and "dic" share large jobs among worker processes. The result is the same with
+# any number, so this is a preference of the machine (not recorded, not saved in projects).
+session.set_tracking_workers(4)           # 0 = automatic (half the CPU cores, at most 8), 1 = none
+session.tracking_workers                  # the current preference
 
 # display (cosmetic, never recorded)
 session.set_display_params(color_by="fb_error", trail="full", show_vectors=True, vector_scale=5)
                                           # color_by: "uniform" / "fb_error" / "displacement"
+session.set_display_params(color_by="exx", strain_map=True, strain_radius=40)
+                                          # a strain ("exx" / "eyy" / "exy" / "e1" / "e2") on a
+                                          # blue-gray-red scale; strain_map fills the area between
+                                          # the points; strain_radius 0 = automatic
                                           # trail: "none" / "previous" / "full"
 
 # plugins
@@ -232,8 +250,12 @@ Reference* lists every plugin's commands and reads. Rules:
 * `session.plugins.ids()` lists the scriptable plugins. In the app, a disabled or broken
   plugin raises a clear error. Headless runs load plugins from the `plugins` folder whether or
   not they are enabled in the Plugin Manager.
-* A plugin keeps its state for the whole session: closing its window does not reset it,
-  reloading or disabling the plugin does.
+* A plugin keeps its state for the whole session: closing its window does not reset it.
+  Reloading or disabling the plugin discards its engine, but the analysis state below stays
+  with the analysis and comes back when the engine is created again.
+* A plugin's analysis state is saved with the project (`session.save_project`) and restored by
+  `open_project` / switching analyses: the affine zones, the MTS experiment (inputs, sync, crop,
+  reference, specimen) and the Pressure–Strain pressure file. Changing it is an unsaved change.
 
 ## GUI-only helpers: `app`
 

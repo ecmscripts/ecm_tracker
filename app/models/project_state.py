@@ -19,9 +19,13 @@ DEFAULT_DISPLAY = dict(
     trail="previous",     # motion trail: "none", the step from the previous frame, or "full"
     show_vectors=False,   # an arrow from each point's reference position to its current one
     vector_scale=1.0,     # arrow length magnification (sub-pixel motion is invisible at 1x)
+    strain_radius=0.0,    # strain-window radius in px for the strain color modes (0 = automatic)
+    strain_map=False,     # fill the area between the points with the strain color
 )
+# "Color by" modes that show a local strain quantity (app.core.strain) on a diverging scale.
+STRAIN_COLOR_MODES = ("exx", "eyy", "exy", "e1", "e2")
 DISPLAY_CHOICES = {
-    "color_by": ("uniform", "fb_error", "displacement"),
+    "color_by": ("uniform", "fb_error", "displacement") + STRAIN_COLOR_MODES,
     "trail": ("none", "previous", "full"),
 }
 
@@ -84,11 +88,23 @@ def validate_tracking_method(value) -> str:
     return value if trackers.is_registered(value) else trackers.DEFAULT_METHOD
 
 
+MAX_TRACKING_WORKERS = 64
+
+
+def validate_tracking_workers(value) -> int:
+    """Worker processes for parallel tracking algorithms: 0 (automatic) .. MAX_TRACKING_WORKERS;
+    anything else falls back to automatic."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_TRACKING_WORKERS:
+        return 0
+    return value
+
+
 def validate_display(values) -> dict:
     return _validated(
         DEFAULT_DISPLAY,
         values,
-        {"marker_size": (1, 15), "marker_opacity": (0, 100), "vector_scale": (0.1, 100.0)},
+        {"marker_size": (1, 15), "marker_opacity": (0, 100), "vector_scale": (0.1, 100.0),
+         "strain_radius": (0.0, 10000.0)},
         DISPLAY_CHOICES,
     )
 
@@ -106,8 +122,9 @@ class ProjectState:
         """``use_saved_defaults=False`` ignores the per-user parameter defaults in settings.json
         and starts from the built-in ones, so headless scripts behave the same on every machine."""
         self.revision = 0
-        # Advanced by parameter (and pair editor) changes, which do not touch `revision`: with it,
-        # (revision, settings_revision) identifies everything a project file stores.
+        # Advanced by parameter (and pair editor) changes and by changes of the plugins' project
+        # state, which do not touch `revision`: with it, (revision, settings_revision) identifies
+        # everything a project file stores.
         self.settings_revision = 0
         self.sequence: Optional[ImageSequence] = None
         self.source_dir: Optional[str] = None
@@ -130,6 +147,9 @@ class ProjectState:
         self.shi_tomasi_params: dict = validate_shi_tomasi(saved("shi_tomasi"))
         self.grid_params: dict = validate_grid(saved("grid"))
         self.tracking_method: str = validate_tracking_method((saved("tracking") or {}).get("method"))
+        # A preference of this machine (how many processes share the work), not of the project:
+        # it never changes a result and is not stored in project files.
+        self.tracking_workers: int = validate_tracking_workers((saved("tracking") or {}).get("workers"))
         # Algorithm id -> its flat parameters. Each algorithm keeps its own set, so switching
         # back and forth loses nothing; algorithms registered later are added on first use.
         self.tracking_param_sets: dict = {}
@@ -147,7 +167,8 @@ class ProjectState:
         self.revision += 1
 
     def touch_settings(self) -> None:
-        """Detection / tracking parameters changed (they are saved in projects)."""
+        """Detection / tracking parameters or a plugin's project state changed (they are saved
+        in projects)."""
         self.settings_revision += 1
 
     @property

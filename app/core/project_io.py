@@ -17,8 +17,9 @@ absolute paths, the fallback for a project moved away from its images. Whoever o
 re-verifies the images against the saved fingerprint, so a project is never applied to images
 that changed.
 
-Optional manifest entries: ``summary`` (counts shown before a project is opened), and in
-crash-recovery copies ``copy_of`` (the project the copy was made from) and ``unsaved``.
+Optional manifest entries: ``summary`` (counts shown before a project is opened), ``plugins``
+(``{plugin id: JSON object}``, the state each plugin engine keeps with the analysis; opaque here),
+and in crash-recovery copies ``copy_of`` (the project the copy was made from) and ``unsaved``.
 
 Kept Qt-free and free of ``app.models``, like :mod:`app.core.tracker_io`: callers pass and
 receive plain data (``app.scripting.session`` builds and applies it).
@@ -303,6 +304,11 @@ def _check_manifest(manifest) -> None:
         isinstance(parameters.get(k), dict) for k in ("tracking_param_sets", "shi_tomasi", "grid")
     ) or not isinstance(parameters.get("tracking_method"), str):
         raise ValueError("The project's parameters are invalid.")
+    plugins = manifest.get("plugins", {})
+    if not isinstance(plugins, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, dict) for k, v in plugins.items()
+    ):
+        raise ValueError("The project's plugin settings are invalid.")
     copy_of = manifest.get("copy_of")
     if copy_of is not None and not isinstance(copy_of, str):
         raise ValueError("The project's origin is invalid.")

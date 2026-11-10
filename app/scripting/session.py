@@ -62,7 +62,7 @@ import numpy as np
 
 from app.core import project_io, tracker_io, trackers
 from app.core.cleanup import Metrics, build_mask, compute_metrics, thresholds_from_filters
-from app.core.export import export, export_csv
+from app.core.export import export, export_csv, export_strain
 from app.core.feature_detection import regular_grid, shi_tomasi
 from app.core.image_pair import (
     AlignedImagePairSequence,
@@ -76,6 +76,7 @@ from app.core.result import TrackerResult
 from app.core.roi import CIRCLE_SEGMENTS, ROI, circle_corners, rectangle_corners
 from app.core.tracking import track
 from app.models.project_state import (
+    MAX_TRACKING_WORKERS,
     ProjectState,
     validate_display,
     validate_grid,
@@ -278,7 +279,15 @@ class Session:
         self._record_suspended = 0
         self._metrics_cache = None
         self._export_cache = None
+        self._strain_cache = None
         self._plugins = None  # PluginRegistry, created on first use of `plugins`
+        # Plugin id -> the project state (``project_io`` "plugins" entry) of the active analysis
+        # that no plugin engine holds: not created yet, unloaded, or failed to restore it. Saved
+        # with the project as it is; an engine created later restores its entry.
+        self._plugin_states: dict = {}
+        # New content was installed: the engines restore their states at the next notification
+        # (after their on_session_changed reset), see PluginRegistry._session_changed.
+        self._plugins_reinstalled = False
         # The workspace: every open analysis, and the one the live state holds.
         self._analyses: List[Analysis] = []
         self._active: Optional[Analysis] = None
@@ -351,8 +360,9 @@ class Session:
             try:
                 if pending:
                     kinds = frozenset(pending)
+                    restore, self._plugins_reinstalled = self._plugins_reinstalled, False
                     if self._plugins is not None:
-                        self._plugins._session_changed(pending)  # isolates plugin failures
+                        self._plugins._session_changed(pending, restore)  # isolates plugin failures
                     for listener in list(self._after):
                         try:
                             listener(kinds)
@@ -386,6 +396,31 @@ class Session:
         Raises :class:`SessionError` for an unknown, disabled or broken plugin, or one without
         a scripting engine. ``session.plugins.ids()`` lists the scriptable plugins."""
         return self.plugins.get(plugin_id)
+
+    def _plugin_project_states(self) -> dict:
+        """The ``plugins`` entry of the active analysis's project: every engine's project state,
+        and the states no engine holds. SessionError if an engine cannot provide its state."""
+        states = dict(self._plugin_states)
+        if self._plugins is not None:
+            states.update(self._plugins._project_states())
+        return states
+
+    def _plugin_state_changed(self, engine) -> None:
+        """The registry noticed that ``engine``'s project state changed (during notification):
+        like a parameter change, the analysis now differs from its project file."""
+        previous, self._origin = self._origin, engine
+        try:
+            with self._change(PROJECT):
+                self.state.touch_settings()
+        finally:
+            self._origin = previous
+
+    def _mark_saved(self) -> None:
+        """The live state is the saved one now, the plugins' states as they are included (an
+        engine change made before, in the same command, is no unsaved change)."""
+        self.state.mark_saved()
+        if self._plugins is not None:
+            self._plugins._rebase()
 
     # ================================================================= recording
     def start_recording(self, recorder=None):
@@ -574,6 +609,12 @@ class Session:
         return dict(self.state.lk_params)
 
     @property
+    def tracking_workers(self) -> int:
+        """Worker processes :meth:`track` may use (0 = automatic); see
+        :meth:`set_tracking_workers`."""
+        return self.state.tracking_workers
+
+    @property
     def display_params(self) -> dict:
         return dict(self.state.display_params)
 
@@ -636,6 +677,31 @@ class Session:
         if cached is None or cached[0] is not result or cached[1] != roi_key:
             self._metrics_cache = (result, roi_key, compute_metrics(result, self.state.roi, self.image_size()))
         return self._metrics_cache[2]
+
+    def strain(self, radius: Optional[float] = None, active_only: bool = True):
+        """The full-field strain of the tracked points: a
+        :class:`~app.core.strain.StrainField` (cached).
+
+        At every point and frame a local deformation gradient ``F`` is fitted to the points
+        whose reference position lies within ``radius`` px (the strain window; ``None`` = 2.5
+        times the typical point spacing). ``field.exx`` / ``eyy`` / ``exy`` (Green-Lagrange),
+        ``e1`` / ``e2`` (principal stretch - 1), ``F`` and more are ``(frames, points)`` arrays
+        aligned with :meth:`coords` and :meth:`point_ids`; row 0 is the reference frame. They
+        are NaN where a point is not validly tracked or has fewer than 6 valid points in its
+        window. With ``active_only`` (default) removed points get no strain and do not
+        influence the strain of the points around them."""
+        from app.core.strain import strain_field  # deferred: needs scipy
+
+        result = self._require_result()
+        key = (self.state.revision, float(radius) if radius else None, bool(active_only))
+        cached = self._strain_cache
+        if cached is None or cached[0] is not result or cached[1] != key:
+            ids = self.point_ids(active_only)
+            if ids.size < 2:
+                raise SessionError("Strain needs at least two tracked points.")
+            field = strain_field(result.coords_fw[:, ids], result.status_fw[:, ids].astype(bool), radius)
+            self._strain_cache = (result, key, field)
+        return self._strain_cache[2]
 
     def cleanup_mask(self, **filters) -> np.ndarray:
         """The ``(P,)`` keep-mask :meth:`cleanup` would AND into the active mask, without
@@ -820,7 +886,9 @@ class Session:
         with self._change(SEQUENCE):
             self.state.load_sequence(sequence, source_dir)
             self.state.pair_setup_path = setup_path
-            self._metrics_cache = self._export_cache = None  # hold on to the old result
+            self._metrics_cache = self._export_cache = self._strain_cache = None  # hold on to the old result
+            self._plugin_states = {}  # new content: its project (_apply_loaded) may bring some
+            self._plugins_reinstalled = True
 
     def validate_sequence(self, sequence, progress: Optional[ProgressCb] = None) -> None:
         """Decode and fingerprint every frame of ``sequence`` (no state change). Raises
@@ -1020,11 +1088,28 @@ class Session:
         return self._update_tracking("lk", params, select=False)
 
     @command(record=False)
+    def set_tracking_workers(self, workers: int) -> int:
+        """Set how many worker processes :meth:`track` may use for the algorithms that track
+        every point independently (``"lk_affine"``, ``"dic"``): 0 = automatic (half the CPU
+        cores, at most 8), 1 = none. Returns the value.
+
+        This only changes how long tracking takes, never its result, so it is a preference of
+        the machine: it is not recorded in macros and not saved in projects."""
+        if (isinstance(workers, bool) or not isinstance(workers, int)
+                or not 0 <= workers <= MAX_TRACKING_WORKERS):
+            raise ValueError(f"workers must be an integer in 0..{MAX_TRACKING_WORKERS} (0 = automatic)")
+        self.state.tracking_workers = workers
+        return workers
+
+    @command(record=False)
     def set_display_params(self, **params) -> dict:
         """Update marker display preferences (``show_markers``, ``marker_size``,
         ``marker_opacity``, ``show_window_box``, ``show_roi``; ``color_by`` = ``"uniform"``,
-        ``"fb_error"`` or ``"displacement"``; ``trail`` = ``"none"``, ``"previous"`` or
-        ``"full"``; ``show_vectors`` and their ``vector_scale``). Cosmetic; not recorded."""
+        ``"fb_error"``, ``"displacement"`` or a local strain (``"exx"``, ``"eyy"``, ``"exy"``,
+        ``"e1"``, ``"e2"``: see :meth:`strain`) with its ``strain_radius`` in px (0 =
+        automatic) and ``strain_map`` (fill the area between the points); ``trail`` =
+        ``"none"``, ``"previous"`` or ``"full"``; ``show_vectors`` and their ``vector_scale``).
+        Cosmetic; not recorded."""
         merged = _strict_params("display", validate_display, self.state.display_params, params)
         if merged != self.state.display_params:
             with self._change(DISPLAY):
@@ -1128,7 +1213,10 @@ class Session:
 
         ``method`` selects the algorithm first and keyword arguments update its parameters
         (see :meth:`set_tracking_method`). Returns the new result and resets the active mask
-        to all points. Raises :class:`OperationCancelled` if cancelled."""
+        to all points. Raises :class:`OperationCancelled` if cancelled.
+
+        ``"lk_affine"`` and ``"dic"`` share large jobs among worker processes
+        (:meth:`set_tracking_workers`); the result does not depend on how many."""
         sequence = self._require_sequence()
         features = self.state.features
         if features is None or len(features) == 0:
@@ -1140,7 +1228,8 @@ class Session:
         n = s.last_index - s.reference_index + 1
         with self._progress("Tracking...", max(1, 2 * (n - 1)), 0, progress) as cb:
             result = track(sequence, s.reference_index, s.last_index, features.copy(),
-                           dict(s.tracking_params), cb, method=s.tracking_method)
+                           dict(s.tracking_params), cb, method=s.tracking_method,
+                           workers=s.tracking_workers)
         if result is None:
             raise OperationCancelled("Tracking cancelled.")
         if s.revision != revision:
@@ -1237,6 +1326,20 @@ class Session:
                       os.path.dirname(path), os.path.basename(path))
 
     @command
+    def export_strain(self, path, radius: Optional[float] = None) -> str:
+        """Write the strain field (:meth:`strain`) of the active points, with their coordinates,
+        as one ``.npz``; returns the written path. ``radius`` is the strain-window radius in px
+        (``None`` = automatic).
+
+        Arrays: ``frame_indices``, ``point_ids``, ``reference_coords``, ``coords``, ``valid``,
+        ``F`` (frames, points, 2, 2), ``exx``, ``eyy``, ``exy``, ``e1``, ``e2``, ``n_points``,
+        ``radius``. Unlike the coordinate exports this keeps points that are lost partway:
+        their strains are NaN from then on (see ``valid``)."""
+        field = self.strain(radius)
+        return export_strain(os.fspath(path), field, self.coords(), self.valid(),
+                             self.point_ids(), self.frame_indices())
+
+    @command
     def export_csv(self, path):
         """Write surviving coordinates as CSV (one row per frame, ``x, y`` per point).
         Returns ``(csv_path, (frames, points, 2))``."""
@@ -1298,7 +1401,7 @@ class Session:
         yield written
         if s.project_path is None and self._active_entry() is entry and self._content_key() == key:
             with self._change(PROJECT, WORKSPACE):
-                s.mark_saved()
+                self._mark_saved()
                 self._drop_scratch(entry)  # its recovery copy is obsolete
 
     @command
@@ -1360,7 +1463,7 @@ class Session:
                                  bundle["shi_tomasi_params"], bundle["grid_params"])
             s.lk_params = validate_lk(bundle["lk_params"])
             if saved:
-                s.mark_saved()
+                self._mark_saved()
                 self._drop_scratch(self._active_entry())  # its recovery copy is obsolete
 
     def _restore_params(self, param_sets: dict, method, shi_tomasi, grid) -> None:
@@ -1386,7 +1489,7 @@ class Session:
         if sequence.fingerprint is None:
             raise SessionError("The image sequence has not been verified yet.")
         roi = s.roi if s.roi is not None and s.roi.is_complete else None
-        return {
+        manifest = {
             "sequence": project_io.sequence_spec(sequence, s.source_dir, base_dir),
             "summary": self._summary(),
             "frames": {"total": s.total_images, "reference": s.reference_index,
@@ -1399,6 +1502,10 @@ class Session:
                 "grid": dict(s.grid_params),
             },
         }
+        plugins = self._plugin_project_states()
+        if plugins:
+            manifest["plugins"] = plugins
+        return manifest
 
     def _write_project(self, path, **extra) -> str:
         s = self.state
@@ -1412,12 +1519,13 @@ class Session:
     def save_project(self, path) -> str:
         """Save the whole session as a project file (``.ecmproj``): the image sequence (paths and
         content fingerprint), frame range, ROI, parameters, seeds and, once tracked, the result
-        and cleanup mask. The session becomes that project; returns the written path."""
+        and cleanup mask, plus the plugins' state of this analysis (e.g. affine zones, the MTS
+        experiment). The session becomes that project; returns the written path."""
         s = self.state
         written = self._write_project(path)
         with self._change(PROJECT, WORKSPACE):
             s.project_path = written
-            s.mark_saved()
+            self._mark_saved()
             entry = self._active_entry()
             self._drop_scratch(entry)  # its crash-recovery copy is obsolete now
             entry.saved_state = (self._content_key(), file_signature(written))
@@ -1497,6 +1605,9 @@ class Session:
     def _apply_loaded(self, loaded: _Loaded) -> None:
         """Restore a loaded project's state onto its just installed sequence."""
         s = self.state
+        if loaded.manifest is not None:
+            # The engines restore theirs once they have reacted to the new sequence.
+            self._plugin_states = deepcopy(loaded.manifest.get("plugins", {}))
         if loaded.bundle is not None:
             self._apply_bundle(loaded.bundle, loaded.result, saved=False)
         elif loaded.manifest is not None:
@@ -1516,10 +1627,11 @@ class Session:
 
         The images are reloaded and verified against the saved fingerprint, then the frame
         range, ROI, seeds, parameters, tracking result and cleanup mask are restored. Nothing
-        changes if any of that fails. ``as_new`` opens the contents as a new, unsaved project
-        (no project path), as when restoring an autosave. ``new_analysis`` adds it as a new
-        analysis instead of replacing the active one's content (see :meth:`open_analysis`).
-        Returns the number of frames."""
+        changes if any of that fails. The plugins restore their saved state afterwards (one that
+        cannot is reported as a plugin warning, and its saved state is kept for the next save).
+        ``as_new`` opens the contents as a new, unsaved project (no project path), as when
+        restoring an autosave. ``new_analysis`` adds it as a new analysis instead of replacing
+        the active one's content (see :meth:`open_analysis`). Returns the number of frames."""
         s = self.state
         loaded = self._load_project_file(path, progress)
         # Everything is verified: only now does the session change.
@@ -1530,7 +1642,7 @@ class Session:
             if as_new:
                 s.mark_unsaved()
             else:
-                s.mark_saved()
+                self._mark_saved()
             self._active.saved_state = (None if as_new else
                                         (self._content_key(), file_signature(loaded.path)))
         return len(loaded.sequence)
@@ -1822,7 +1934,9 @@ class Session:
         """No analysis is active (inside a change block): the session shows no sequence."""
         self.state.unload()
         self._active = None
-        self._metrics_cache = self._export_cache = None
+        self._metrics_cache = self._export_cache = self._strain_cache = None
+        self._plugin_states = {}
+        self._plugins_reinstalled = True
 
     def _active_entry(self) -> Optional[Analysis]:
         """The active analysis (created for a sequence the workspace has not seen yet, e.g. a
@@ -2057,7 +2171,7 @@ class Session:
             if scratch and entry.dirty:
                 s.mark_unsaved(has_work=entry.unsaved)
             elif loaded.path is not None:
-                s.mark_saved()
+                self._mark_saved()
             key = self._content_key()
             if scratch:
                 entry.scratch_key = key  # the copy holds exactly this state

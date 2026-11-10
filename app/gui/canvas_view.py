@@ -17,8 +17,17 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from app.core.quality import color_scale, displacement, max_displacement
-from app.gui.overlay_render import RAMP, LineLayer, arrow_polylines, ramp_bins, to_screen
-from app.models.project_state import ProjectState
+from app.gui.overlay_render import (
+    DIVERGING,
+    NO_VALUE_RGB,
+    RAMP,
+    LineLayer,
+    arrow_polylines,
+    diverging_bins,
+    ramp_bins,
+    to_screen,
+)
+from app.models.project_state import STRAIN_COLOR_MODES, ProjectState
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +35,21 @@ KEPT_RGB = (0, 220, 0)  # tracked markers (and cleanup-preview keeps)
 DROP_RGB = (255, 60, 60)  # cleanup-preview drops
 TRAIL_OPACITY = 0.55  # trails recede behind the markers
 TRAIL_VERTICES = 96  # a full trajectory is drawn through at most this many frames
+STRAIN_MAP_OPACITY = 0.6  # the filled strain map lets the specimen show through
+STRAIN_SCALE_FRAMES = 16  # frames sampled over the range for the fixed strain color scale
+STRAIN_FRAME_CACHE = 32  # frames whose strain is kept (stepping back and forth, playback)
+# A mesh triangle with a longer edge than this many window radii spans a gap in the points
+# (a hole, a concave outline) and is not filled.
+STRAIN_MAP_MAX_EDGE = 1.2
+COLOR_TITLES = {
+    "fb_error": "FB error (mean, px)",
+    "displacement": "Displacement from reference (px)",
+    "exx": "Strain Exx (Green\u2013Lagrange)",
+    "eyy": "Strain Eyy (Green\u2013Lagrange)",
+    "exy": "Shear strain Exy (Green\u2013Lagrange)",
+    "e1": "Major principal strain e1 (\u03bb1 \u2212 1)",
+    "e2": "Minor principal strain e2 (\u03bb2 \u2212 1)",
+}
 EMPTY_HINT = ("Open a folder of images (Ctrl+O) or a project (Ctrl+Shift+O),\n"
               "or drop a folder, images or a project file here.")
 
@@ -66,6 +90,7 @@ class CanvasView(QWidget):
         self._transform = QTransform()
         self._preview_keep_mask = None  # set by cleanup preview: bool (P,) over active points
         self._scale_cache = (None, {})  # ((id(result), revision), {color mode: scale})
+        self._strain_cache = None  # strain windows of the result + active set + radius
         self._empty_hint = EMPTY_HINT  # shown without an image
         # Plugin extension points (see app/plugins/api.py). Overlays are callables
         # fn(painter, canvas) drawn in screen space after the built-in overlays; the optional
@@ -414,6 +439,8 @@ class CanvasView(QWidget):
         if self._scale_cache[0] != key:
             self._scale_cache = (key, {})
         scales = self._scale_cache[1]
+        if mode in STRAIN_COLOR_MODES:
+            return self._strain_values(mode, cut)
         active = state.active_mask if state.active_mask is not None else slice(None)
         if mode == "fb_error":
             values = result.fb_mean_error
@@ -424,6 +451,102 @@ class CanvasView(QWidget):
             if mode not in scales:
                 scales[mode] = color_scale(max_displacement(result)[active])
         return values, scales[mode]
+
+    # ---- local strain ----------------------------------------------------------------------
+    def _strain_windows(self) -> dict:
+        """The strain windows (app.core.strain) of the active points for the display's
+        ``strain_radius``, with what is derived from them: per-frame deformation gradients, the
+        color scale of each strain mode and the triangle mesh of the filled map. Rebuilt when
+        the result, the active set or the radius changes."""
+        state = self._state
+        result = state.result
+        radius = state.display_params["strain_radius"]
+        key = (id(result), state.revision, radius)
+        cache = self._strain_cache
+        if cache is None or cache["key"] != key:
+            from app.core.strain import StrainWindow  # deferred: needs scipy
+
+            ids = (np.flatnonzero(state.active_mask) if state.active_mask is not None
+                   else np.arange(result.n_points))
+            try:
+                window = StrainWindow(result.coords_fw[0, ids], radius or None)
+            except ValueError:  # fewer than two points, or all at one place: no strain anywhere
+                window = None
+            cache = self._strain_cache = dict(key=key, ids=ids, window=window, frames={},
+                                              scales={}, triangles=None)
+        return cache
+
+    def _strain_gradients(self, cache: dict, cuts) -> np.ndarray:
+        """Deformation gradients of the active points at cut frame(s) ``cuts``."""
+        result = self._state.result
+        ids = cache["ids"]
+        gradients, _ = cache["window"].deformation_gradients(
+            result.coords_fw[cuts][..., ids, :], result.status_fw[cuts][..., ids].astype(bool))
+        return gradients
+
+    def _strain_values(self, mode: str, cut: int):
+        """``(per-point values, scale)`` of strain mode ``mode`` at ``cut``: NaN where a point
+        has no strain; the color scale runs from ``-scale`` to ``+scale``."""
+        from app.core.strain import component
+
+        result = self._state.result
+        cache = self._strain_windows()
+        values = np.full(result.n_points, np.nan)
+        if cache["window"] is None:
+            return values, 1.0
+        frames = cache["frames"]
+        if cut not in frames:
+            if len(frames) >= STRAIN_FRAME_CACHE:
+                frames.clear()
+            frames[cut] = self._strain_gradients(cache, cut)
+        values[cache["ids"]] = component(frames[cut], mode)
+        scales = cache["scales"]
+        if mode not in scales:
+            # Fixed for the whole range, from frames spread over it (every frame of a long
+            # sequence would take too long for a first paint).
+            n = result.n_frames
+            sample = np.unique(np.round(np.linspace(0, n - 1, min(n, STRAIN_SCALE_FRAMES))).astype(int))
+            scales[mode] = color_scale(np.abs(component(self._strain_gradients(cache, sample), mode)))
+        return values, scales[mode]
+
+    def _strain_triangles(self, cache: dict) -> np.ndarray:
+        """``(m, 3)`` point indices of the triangle mesh the filled strain map is drawn on: the
+        Delaunay triangulation of the active points' reference positions, without triangles
+        that span a gap."""
+        if cache["triangles"] is None:
+            from scipy.spatial import Delaunay, QhullError
+
+            ids, window = cache["ids"], cache["window"]
+            triangles = np.zeros((0, 3), dtype=np.intp)
+            if window is not None and len(ids) >= 3:
+                reference = window.reference
+                try:
+                    simplices = Delaunay(reference).simplices
+                except (QhullError, ValueError):  # e.g. all points on one line
+                    simplices = triangles
+                corners = reference[simplices]
+                edges = np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2)
+                simplices = simplices[edges.max(axis=1) <= STRAIN_MAP_MAX_EDGE * window.radius]
+                triangles = ids[simplices]
+            cache["triangles"] = triangles
+        return cache["triangles"]
+
+    def _draw_strain_map(self, painter: QPainter, mode: str, cut: int) -> None:
+        """Fill the mesh triangles whose three points have a strain at ``cut`` with the color
+        of their mean value, at the points' current positions."""
+        values, scale = self._strain_values(mode, cut)
+        triangles = self._strain_triangles(self._strain_windows())
+        corner_values = values[triangles]
+        defined = np.isfinite(corner_values).all(axis=1)
+        if not defined.any():
+            return
+        triangles = triangles[defined]
+        bins = diverging_bins(corner_values[defined].mean(axis=1), scale)
+        screen = to_screen(self._transform, self._state.result.coords_fw[cut][triangles])
+        layer = LineLayer(self.width(), self.height(), self.devicePixelRatioF())
+        for b in np.unique(bins):
+            layer.polygons(screen[bins == b], DIVERGING[b])
+        self._draw_layer(painter, layer, STRAIN_MAP_OPACITY)
 
     def _point_groups(self, points: np.ndarray, cut: int):
         """Split the drawn ``points`` into ``(rgb, point indices, ramp?)`` color groups: the
@@ -436,6 +559,10 @@ class CanvasView(QWidget):
         if mode == "uniform":
             return [(KEPT_RGB, points, False)]
         values, scale = self._color_values(mode, cut)
+        if mode in STRAIN_COLOR_MODES:
+            bins = diverging_bins(values[points], scale)
+            return [(DIVERGING[b] if b >= 0 else NO_VALUE_RGB, points[bins == b], True)
+                    for b in np.unique(bins)]
         bins = ramp_bins(values[points], scale)
         return [(RAMP[b], points[bins == b], True) for b in np.unique(bins)]
 
@@ -451,17 +578,25 @@ class CanvasView(QWidget):
         """Draw the current frame's tracked points: optional motion trails and displacement
         arrows, then the markers. Markers are green, or colored by a per-point quantity (Display
         dialog); during a cleanup preview kept points are green and points to drop red. Removed
-        points and points no longer validly tracked are not drawn."""
+        points and points no longer validly tracked are not drawn. With a strain color mode the
+        area between the points can be filled too (also while the markers are hidden)."""
         state = self._state
         result = state.result
         if result is None or not state.current_in_range:
             return
         display = state.display_params
+        cut = state.global_to_cut(state.current_index)
+        mode = display["color_by"]
+        strain_map = (display["strain_map"] and mode in STRAIN_COLOR_MODES
+                      and self._preview_keep_mask is None)
+        if strain_map:
+            self._draw_strain_map(painter, mode, cut)
         if not display["show_markers"]:
+            if strain_map:
+                self._draw_color_legend(painter, mode, cut)
             return
         radius = display["marker_size"]
         opacity = display["marker_opacity"] / 100
-        cut = state.global_to_cut(state.current_index)
         coords = result.coords_fw
         visible = result.status_fw[cut].astype(bool)
         if state.active_mask is not None:
@@ -525,7 +660,9 @@ class CanvasView(QWidget):
     def _draw_color_legend(self, painter: QPainter, mode: str, cut: int) -> None:
         """A color-scale key in the lower-left corner for the "color by" display modes."""
         _, scale = self._color_values(mode, cut)
-        title = "FB error (mean, px)" if mode == "fb_error" else "Displacement from reference (px)"
+        title = COLOR_TITLES[mode]
+        signed = mode in STRAIN_COLOR_MODES  # a diverging scale around zero
+        colors = DIVERGING if signed else RAMP
         font = QFont(self.font())
         font.setPixelSize(11)
         painter.setFont(font)
@@ -545,13 +682,15 @@ class CanvasView(QWidget):
                          Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
         bar = QRectF(box.left() + pad, top + metrics.height() + 4, bar_w, bar_h)
         gradient = QLinearGradient(bar.topLeft(), bar.topRight())
-        for i, rgb in enumerate(RAMP):
-            gradient.setColorAt(i / (len(RAMP) - 1), QColor(*rgb))
+        for i, rgb in enumerate(colors):
+            gradient.setColorAt(i / (len(colors) - 1), QColor(*rgb))
         painter.setBrush(gradient)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRect(bar)
         labels = QRectF(bar.left(), bar.bottom() + 2, bar_w, metrics.height())
         painter.setPen(QColor(200, 200, 196))
-        painter.drawText(labels, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "0")
+        left, middle = ("0", "") if not signed else (f"≤ \u2212{scale:.3g}", "0")
+        painter.drawText(labels, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, left)
+        painter.drawText(labels, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, middle)
         painter.drawText(labels, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"≥ {scale:.3g}")
         painter.restore()

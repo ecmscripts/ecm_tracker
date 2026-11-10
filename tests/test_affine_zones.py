@@ -164,6 +164,63 @@ def test_host_changes_clear_zones():
     assert zones.zones == ()
 
 
+def test_zones_are_saved_with_the_project():
+    directory = _rogue_sequence()
+    session = _tracked_session(directory)
+    zones = session.plugin("affine_zones")
+    zones.add_zone([(60.25, 50.5), (240, 50), (240, 180), (60, 180)])
+    zones.add_all_points_zone("#123abc")
+    zones.apply_ransac(0, reproj=1.0)
+    path = session.save_project(os.path.join(directory, "zones.ecmproj"))
+    saved = zones.zones
+    out = tempfile.mkdtemp(prefix="zones_project_")
+    zones.export_csv(os.path.join(out, "saved.csv"))
+    zones.remove_zone(1)
+    assert session.has_unsaved_changes  # zones are part of the analysis
+
+    reopened = Session()
+    reopened.open_project(path)
+    restored = reopened.plugin("affine_zones")  # created after the open: takes the saved zones
+    assert restored.zones == saved and restored.zones[1].color == "#123abc"
+    assert not reopened.has_unsaved_changes
+    restored.export_csv(os.path.join(out, "restored.csv"))
+    with open(os.path.join(out, "saved.csv"), encoding="utf-8") as a:
+        with open(os.path.join(out, "restored.csv"), encoding="utf-8") as b:
+            assert a.read() == b.read()  # same zones, same active points: the same stretches
+
+    # Zones belong to the reference frame they were drawn on.
+    state = restored.project_state()
+    _raises(SessionError, restored.restore_project_state, dict(state, reference=state["reference"] + 1))
+    _raises(ValueError, restored.restore_project_state, dict(state, version=99))
+    _raises(ValueError, restored.restore_project_state, dict(state, zones=[{"polygon": [[0, 0]], "color": "#000000"}]))
+    assert restored.zones == saved  # a rejected state changes nothing
+
+
+def test_window_shows_the_zones_of_each_analysis():
+    from app.gui.main_window import MainWindow
+
+    _app()
+    first, second = _rogue_sequence(), _rogue_sequence(5)
+    main = MainWindow()
+    main.show()
+    session = main.session
+    session.open_analysis(first)
+    session.set_roi_rectangle(60, 50, 240, 180)
+    session.detect_corners(maxCorners=60)
+    session.track()
+    main.plugin_manager.launch("affine_zones")
+    window = main.plugin_manager._records["affine_zones"].window
+    window.engine.add_zone(ZONE)
+    project = session.save_project(os.path.join(first, "first.ecmproj"))
+    session.open_analysis(second)
+    assert window.table.rowCount() == 0
+    session.switch_analysis(project)
+    assert window.table.rowCount() == 1 and not main.isWindowModified()
+    window.engine.add_zone([(100, 80), (200, 80), (200, 160)])
+    assert window.table.rowCount() == 2 and main.isWindowModified()  # the "*" of unsaved work
+    close_discarding(main)
+
+
 def test_window_refreshes_on_a_new_sequence_without_zones():
     """A new sequence emits only sequence_changed and the engine reports nothing when it had no
     zones; the window must still drop the buttons that need the old result."""

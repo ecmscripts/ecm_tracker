@@ -331,6 +331,8 @@ class MainWindow(QMainWindow):
         self.export_action = file_menu.addAction("&Export...")
         self.export_action.setShortcut("Ctrl+E")
         self.export_action.triggered.connect(self._export)
+        self.export_strain_action = file_menu.addAction("Export Strain &Field...")
+        self.export_strain_action.triggered.connect(self._export_strain)
         file_menu.addSeparator()
         quit_action = file_menu.addAction("&Quit")
         quit_action.setShortcut("Ctrl+Q")
@@ -431,6 +433,8 @@ class MainWindow(QMainWindow):
         self._export_menu = QMenu(self)
         self._export_menu.addAction("Save as NumPy array (.npy)", self._export)
         self._export_menu.addAction("Save as CSV (.csv)", self._export_csv)
+        self._export_menu.addSeparator()
+        self._export_menu.addAction("Save strain field (.npz)", self._export_strain)
 
         self.zoom_in_action = QAction(load_icon("zoom-in"), "Zoom In", self)
         self.zoom_in_action.setShortcut("Ctrl++")
@@ -1727,10 +1731,12 @@ class MainWindow(QMainWindow):
 
     def _open_tracker_dialog(self) -> None:
         param_sets = {a.id: self.state.tracking_params_for(a.id) for a in trackers.available()}
-        dialog = TrackerDialog(self.state.tracking_method, param_sets, self)
+        dialog = TrackerDialog(self.state.tracking_method, param_sets, self,
+                               workers=self.state.tracking_workers)
         if dialog.exec():
             method, values = dialog.values()
             self._apply_params(functools.partial(self.session.set_tracking_method, method), values)
+            self.session.set_tracking_workers(dialog.workers.value())
         dialog.deleteLater()
 
     def _open_display_dialog(self) -> None:
@@ -2016,6 +2022,32 @@ class MainWindow(QMainWindow):
             6000,
         )
 
+    def _export_strain(self) -> None:
+        """Write the local strain of the active points, with the strain window of the Display
+        dialog (automatic unless a radius is set there)."""
+        if self.state.result is None or self.session.n_active < 2:
+            return
+        default_path = os.path.join(self.state.source_dir or "", "strain.npz")
+        path, _ = QFileDialog.getSaveFileName(self, "Export strain field", default_path,
+                                              "NumPy archive (*.npz)")
+        if not path:
+            return
+        radius = self.state.display_params["strain_radius"] or None
+        try:
+            # An automatic radius is the command's default, so the macro stays short.
+            written = (self.session.export_strain(path) if radius is None
+                       else self.session.export_strain(path, radius=radius))
+            field = self.session.strain(radius)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Export failed", str(exc))
+            return
+        frames, points = field.n_points.shape
+        self.statusBar().showMessage(
+            f"Exported the strain of {points} points x {frames} frames "
+            f"(window radius {field.radius:.1f} px) to {os.path.basename(written)}",
+            6000,
+        )
+
     # ---- save / load trackers ------------------------------------------
     def save_trackers_to(self, path) -> str:
         """Write the current seeds + (optional) tracking result to ``path`` (a ``.npz``).
@@ -2139,6 +2171,7 @@ class MainWindow(QMainWindow):
         can_export = export_mask is not None and bool(export_mask.any())
         self.export_action.setEnabled(can_export)
         self.export_toolbar_action.setEnabled(can_export)
+        self.export_strain_action.setEnabled(has_result and self.session.n_active >= 2)
         # Save needs seed points; Load overlays onto any open sequence.
         self.save_trackers_action.setEnabled(has_features)
         self.load_trackers_action.setEnabled(has)

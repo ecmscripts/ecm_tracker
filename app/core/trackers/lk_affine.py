@@ -79,9 +79,7 @@ class _AffineLkPass:
 
     def _set_references(self, gray, pts, idx) -> None:
         """Cut the reference windows of points ``idx`` around ``pts`` from ``gray``."""
-        image = np.asarray(gray, dtype=np.float32)
-        gx, gy = icgn.gradients(image)
-        self._ref = (image.ravel(), gx.ravel(), gy.ravel())
+        self._ref = icgn.reference_images(gray)
         centres = np.rint(pts[idx]).astype(np.intp)
         low = self.radius + icgn.GRADIENT_MARGIN
         fits = ((centres[:, 0] >= low) & (centres[:, 0] < self.width - low)
@@ -139,8 +137,7 @@ class _AffineLkPass:
             # A point the predictor loses is refined from where it was.
             guess = np.where(found.reshape(-1, 1).astype(bool) & np.isfinite(predicted),
                              predicted, prev_pts[idx])
-            image = icgn.spline_coefficients(cur_gray) if self.spline else (
-                np.asarray(cur_gray, dtype=np.float32).ravel())
+            image = icgn.spline_coefficients(cur_gray) if self.spline else icgn.pixels(cur_gray)
         for start in range(0, idx.size, self.batch):
             rows = idx[start:start + self.batch]
             warp, lost, zncc = self._refine(image, rows, self._initial_warp(rows, guess[start:start + self.batch]))
@@ -231,6 +228,7 @@ class _AffineLkPass:
 
 class AffineLucasKanade(TrackingAlgorithm):
     id = "lk_affine"
+    parallel = True  # every window is matched on its own
     label = "Affine Lucas-Kanade"
     description = ("Lucas-Kanade whose window stretches, shears and rotates with the material. "
                    "Quality is reported as 1 − ZNCC (0 = perfect match).")

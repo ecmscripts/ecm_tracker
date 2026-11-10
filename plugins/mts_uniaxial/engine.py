@@ -73,6 +73,10 @@ class ResumeError(SessionError):
     """The saved project cannot be resumed (its raw files changed or its manifest is damaged)."""
 
 
+def _path_key(path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
 def _fmt_cell(key, val) -> str:
     if key in MEASURE_INT_KEYS:
         return str(int(val))
@@ -101,7 +105,9 @@ class MtsUniaxialEngine(PluginEngine):
         mts.export_measures()                             # strains, stretches, stresses per frame
 
     Work is saved in ``<root>/mts_uniaxial_project/`` after every step; reopen it with
-    ``load_experiment(root, resume=True)``. Reads: ``state`` (the project; read-only),
+    ``load_experiment(root, resume=True)``. The experiment is also saved with the app's project
+    (``session.save_project``) and restored when that project is opened again, together with its
+    tracking. Reads: ``state`` (the project; read-only),
     ``kinematics()``, ``per_frame_force_N()``, ``aligned_force_displacement()``,
     ``ransac_outliers()``, ``summary()``. Algorithms for ``detect_reference``: ``ALGORITHMS``.
     """
@@ -691,6 +697,44 @@ class MtsUniaxialEngine(PluginEngine):
         ctx.status(f"Exported measures CSV ({len(header)} columns).")
         return path
 
+    # ================================================================== projects
+    def project_state(self) -> Optional[dict]:
+        """The experiment for the app's project (inputs, sync, crop, reference, specimen and
+        progress through tracking); None before an experiment is loaded."""
+        st = self.state
+        return project_io.project_record(st) if st.done(Step.LOAD) else None
+
+    def restore_project_state(self, state) -> None:
+        """Take back the experiment saved with the project. Its sensor and log files are parsed
+        again and must match the saved ones and these images; the experiment folder is the
+        images' folder (the project may have moved), else the saved location. The project
+        folder's files are not touched."""
+        if not isinstance(state, dict):
+            raise ValueError("The saved MTS Uniaxial experiment is invalid.")
+        ctx = self.ctx
+        saved_range = (state.get("ref_image_global"), state.get("last_image_global"))
+        tracked = ctx.has_result and saved_range == (ctx.reference_index, ctx.last_index)
+        frames = [_path_key(p) for p in ctx.frame_paths]
+        roots = [r for r in (ctx.source_dir, state.get("root")) if isinstance(r, str) and os.path.isdir(r)]
+        st = None
+        for root in dict.fromkeys(roots):
+            candidate = project_io.restore_record(state, root, tracked=tracked)
+            if candidate is not None and [_path_key(p) for p in candidate.ordered_paths] == frames:
+                st = candidate
+                break
+        if st is None:
+            raise ResumeError(
+                "The MTS Uniaxial experiment saved with this project could not be restored: its "
+                "sensor or image-log files were not found, changed since, or no longer list these "
+                "images. Load the experiment again in the MTS Uniaxial window.")
+        if st.done(Step.REFERENCE) and (st.ref_image_global, st.last_image_global) != (
+                ctx.reference_index, ctx.last_index):
+            st.invalidate_from(Step.REFERENCE)  # the tracked range no longer is the reference's
+        st.trackers_persisted = not st.done(Step.TRACK)  # the project holds the tracking
+        with self._change(self.PROJECT):
+            self._set_state(st)
+        ctx.status("Restored the MTS Uniaxial experiment saved with this project.")
+
     # ================================================================== host changes
     def on_session_changed(self, kinds) -> None:
         st = self.state
@@ -748,6 +792,7 @@ class MtsUniaxialEngine(PluginEngine):
         try:
             with self.ctx.session.save_trackers_transaction(path):
                 st.completed_through = int(Step.TRACK)
+                st.trackers_persisted = True
                 project_io.save_manifest(st)
         except (OSError, ValueError) as exc:
             # Keep the atomic snapshot available for manual recovery, but never advertise

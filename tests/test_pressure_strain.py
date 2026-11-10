@@ -366,6 +366,30 @@ def test_engine_commands_headless():
     assert engine.pressure is None and events[-1] == frozenset({engine.PRESSURE})
 
 
+def test_pressure_file_is_saved_with_the_project():
+    import shutil
+
+    from app.scripting import Session
+
+    start_ms = 1_700_000_000_000
+    images = _capture_named_sequence(start_ms)
+    pressure_path = os.path.join(images, "pressure.csv")
+    shutil.copyfile(_pressure_csv(start_ms), pressure_path)
+    session = Session()
+    session.open_directory(images)
+    session.plugin("pressure_strain").load_pressure(pressure_path)
+    project = session.save_project(os.path.join(images, "p.ecmproj"))
+
+    moved = os.path.join(tempfile.mkdtemp(prefix="pressure_moved_"), "images")
+    shutil.copytree(images, moved)
+    os.remove(pressure_path)  # only the moved copy is left: found next to the moved images
+    reopened = Session()
+    reopened.open_project(os.path.join(moved, "p.ecmproj"))
+    engine = reopened.plugin("pressure_strain")
+    assert engine.pressure.source_path == os.path.join(moved, "pressure.csv")
+    assert engine.aligned.covered.sum() == reopened.n_images and not reopened.has_unsaved_changes
+
+
 def test_engine_imports_without_qt():
     import subprocess
     import sys

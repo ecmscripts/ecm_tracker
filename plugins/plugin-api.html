@@ -103,6 +103,18 @@ Rules (the `--check-plugin` command verifies the mechanical ones):
     toggle) are `@command(record=False)` or plain window code. `@command(coalesce=True)` lets
     consecutive calls of a *full-state* setter (all of the concept&#x27;s values as arguments, e.g.
     `set_crop(start, end)`) collapse into the last one — never use it on partial updates.
+11. **Projects.** State that belongs to the analysis is saved with its project (`.ecmproj`, and
+    the copies that keep the workspace&#x27;s inactive analyses and unsaved work): return it from
+    `project_state()` as a JSON object with a format version (`None` = nothing to save), and take
+    it back in `restore_project_state(state)`. The session calls the latter after your
+    `SEQUENCE` reset when a project or an analysis with state for your plugin is opened (the
+    session&#x27;s range, ROI, seeds and result are already the project&#x27;s), or when your engine is
+    created while one is active. Validate there and raise to refuse (the user is warned; the
+    state stays in the project); never change the session there. A change of `project_state()`
+    after one of your commands gives the analysis unsaved changes, so keep exports and view
+    state out of it. Store file paths also relative to `self.ctx.source_dir` (projects move) and
+    re-check files you re-read (fingerprints). State of a plugin that is not loaded is kept in
+    the project as it is.
 
 Opening an engine plugin&#x27;s window is a view action and is not recorded; a plugin without an
 engine is recorded as the GUI-only `app.launch_plugin(&quot;id&quot;)`.
@@ -158,6 +170,14 @@ Legacy adapters remain supported: `coords()`, `track_status()`, `point_indices()
 `active_mask`, `frame_count`, `point_count`, `n_active`, `current_cut`,
 `global_to_cut`, `cut_to_global`. Conversions are arithmetic, NOT bounds validation.
 `metrics()` contains ALL P points (not A), with read-only arrays; use point_ids to select.
+
+`ctx.strain(radius=None, active_only=True) -&gt; StrainField | None` is the host&#x27;s full-field strain
+(`app/core/strain.py`): a local deformation gradient `F` fitted at every point and frame to the
+points within `radius` px in the reference frame (None: 2.5 x the typical spacing). `field.F` is
+`(frames, points, 2, 2)`; `exx`/`eyy`/`exy` (Green-Lagrange), `e1`/`e2` (principal stretch - 1),
+`lambda1`/`lambda2`, `max_shear`, `area_change`, `rotation_deg` are `(frames, points)`, aligned
+with `ctx.tracks(active_only)` and NaN where a point is not validly tracked or has fewer than 6
+valid points in its window. Use it instead of fitting your own per-point gradients.
 `roi` is a detached copy; changing it does not change the host.
 `roi_corners`, `roi_contains`, and `roi_mask` are the usual ROI read interface.
 
@@ -467,6 +487,18 @@ Forward per-frame tracking status as an ``(frames, points)`` uint8 array, aligne
 position was carried forward). Use it to drop dead/frozen tracks before fitting. Same
 ``active_only`` semantics as :meth:`coords`; ``None`` if there is no result.
 
+  strain(self, radius: Optional[float]=None, active_only: bool=True)
+Full-field strain of the tracked points: a ``StrainField`` (``app/core/strain.py``),
+cached; ``None`` if there is no result.
+
+At every point and frame a local deformation gradient ``F`` is fitted to the points
+within ``radius`` px in the reference frame (``None``: 2.5 times the typical point
+spacing). ``field.F`` is ``(frames, points, 2, 2)``; ``field.exx`` / ``eyy`` / ``exy``
+(Green-Lagrange), ``e1`` / ``e2`` (principal stretch - 1), ``lambda1`` / ``lambda2``,
+``max_shear``, ``area_change`` and ``rotation_deg`` are ``(frames, points)``, aligned
+with :meth:`coords` (cut-indexed, same ``active_only`` semantics) and NaN where a point
+is not validly tracked or its window holds fewer than 6 valid points.
+
   metrics(self)
 Per-point quality metrics (FB error, failure counts, max step, out-of-bounds …),
 computed once and cached. ``None`` if no result. See ``app/core/cleanup.py:Metrics``.
@@ -609,6 +641,10 @@ for derived data); listeners added with :meth:`add_listener` — the plugin wind
 *but this engine* (the user, a script, another plugin); follow-ups of your own session
 changes belong in the command that made them.
 
+**Projects.** State that belongs to the analysis (zones, a loaded experiment, its settings)
+is saved with it: return it from :meth:`project_state` and take it back in
+:meth:`restore_project_state`. Changes of it give the analysis unsaved changes.
+
   add_listener(self, after=None, *, before=None) -&gt; Callable[[], None]
 Subscribe to this engine&#x27;s changes; returns a function that unsubscribes.
 
@@ -629,6 +665,31 @@ consequences, not user actions). An exception is reported, never propagated.
 
   on_unload(self) -&gt; None
 Optional: release files, caches or workers when the engine is discarded.
+
+  project_state(self) -&gt; Optional[dict]
+Optional: this plugin&#x27;s state of the active analysis, saved with its project.
+
+Return a JSON object (a dict of strings, finite numbers, booleans, None, lists and dicts;
+include a version number of your format) or None when there is nothing to save. It is
+stored in the ``.ecmproj`` file — and in the copies that keep inactive analyses and
+unsaved work — and handed to :meth:`restore_project_state` when the analysis is opened
+again. Store what defines your results (zones, files loaded, parameters, steps reached),
+not view state. File paths: also store them relative to something that moves with the
+data (``self.ctx.source_dir``, the images&#x27; folder), as the project may be opened
+elsewhere. Keep it fast and free of side effects: the session compares it after each of
+your commands, and a change gives the analysis unsaved changes.
+
+  restore_project_state(self, state: dict) -&gt; None
+Optional: install ``state`` (a :meth:`project_state` of the analysis just opened).
+
+Called when a project or an analysis of the workspace with state for this plugin is
+opened — after :meth:`on_session_changed` reset the engine for the new sequence (the
+session&#x27;s range, ROI, seeds and result are already the project&#x27;s) — or when the engine
+is created while such an analysis is active. Not called when there is no saved state
+(the ``SEQUENCE`` reset applies). Validate everything: raise (changing nothing) if the
+state cannot be used — the user is warned and the saved state is kept in the project
+until the engine has state of its own. Never change the session here; wrap your changes
+in ``self._change(...)`` so the window redraws.
 
 TrackerPlugin
 Base class for a plugin. Subclass it and implement :meth:`launch`.

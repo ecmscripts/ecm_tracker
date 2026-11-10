@@ -8,6 +8,8 @@ parameters are (u, ux, uy, v, vx, vy) for an affine warp or (u, v) for a transla
 Positions are float64 so large coordinates keep their sub-pixel part exactly; pixel values are
 float32. OpenCV's ``remap`` is deliberately not used: it quantizes positions to 1/32 px.
 """
+import weakref
+
 import cv2
 import numpy as np
 
@@ -31,11 +33,63 @@ def gradients(image):
     return cv2.filter2D(image, -1, DERIVATIVE), cv2.filter2D(image, -1, DERIVATIVE.T)
 
 
-def spline_coefficients(gray) -> np.ndarray:
-    """Flattened float32 cubic B-spline coefficients of a grayscale frame."""
+# Whole-frame products of the most recent frame, per kind. The pipeline tracks the points in
+# chunks, one step per chunk, and hands every step the same frame object: the steps then share
+# one read-only copy instead of each filtering (and holding) the whole frame again. An entry
+# goes away with its frame.
+_frame_products = {}
+
+
+def _per_frame(kind: str, gray, compute):
+    entry = _frame_products.get(kind)
+    if entry is not None and entry[0]() is gray:
+        return entry[1]
+    value = compute(gray)
+    for array in value if isinstance(value, tuple) else (value,):
+        array.setflags(write=False)
+    def forget(ref, kind=kind):
+        entry = _frame_products.get(kind)
+        if entry is not None and entry[0] is ref:  # not the entry of a newer frame
+            del _frame_products[kind]
+
+    try:
+        key = weakref.ref(gray, forget)
+    except TypeError:  # not a weak-referenceable array type: nothing to share safely
+        return value
+    _frame_products[kind] = (key, value)
+    return value
+
+
+def _spline_coefficients(gray) -> np.ndarray:
     image = np.asarray(gray, dtype=np.float32)
     return cv2.sepFilter2D(image, cv2.CV_32F, _PREFILTER, _PREFILTER,
                            borderType=cv2.BORDER_REFLECT_101).ravel()
+
+
+def _reference_images(gray) -> tuple:
+    image = np.array(gray, dtype=np.float32)
+    gx, gy = gradients(image)
+    return image.ravel(), gx.ravel(), gy.ravel()
+
+
+def _pixels(gray) -> np.ndarray:
+    return np.array(gray, dtype=np.float32).ravel()
+
+
+def spline_coefficients(gray) -> np.ndarray:
+    """Flattened float32 cubic B-spline coefficients of a grayscale frame (read-only)."""
+    return _per_frame("spline", gray, _spline_coefficients)
+
+
+def reference_images(gray) -> tuple:
+    """Flattened float32 ``(pixels, d/dx, d/dy)`` of a grayscale frame (read-only), from which
+    reference windows are cut."""
+    return _per_frame("reference", gray, _reference_images)
+
+
+def pixels(gray) -> np.ndarray:
+    """Flattened float32 pixels of a grayscale frame (read-only)."""
+    return _per_frame("pixels", gray, _pixels)
 
 
 def _bspline_weights(t):

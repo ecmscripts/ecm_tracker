@@ -36,11 +36,14 @@ class StrainSummaryEngine(PluginEngine):
         summary.remember("after preload")    # a command: recorded in macros
         summary.export_csv(r"C:/data/strain_summary.csv")
 
-    Loading another image sequence drops the snapshots (they described the old images).
+    Loading another image sequence drops the snapshots (they described the old images). They are
+    saved with the project and come back when it is opened again.
     """
 
     #: This engine's change kind (what the window's listener receives).
     SNAPSHOTS = "snapshots"
+    #: Version of the project_state() format: bump it when the format changes.
+    STATE_VERSION = 1
 
     def __init__(self, ctx):
         super().__init__(ctx)  # required: sets up the engine's events
@@ -86,6 +89,22 @@ class StrainSummaryEngine(PluginEngine):
             writer.writerows((label, f"{value:.9g}") for label, value in self._snapshots)
         self.ctx.status(f"Exported {len(self._snapshots)} value(s) to {path}")
         return path
+
+    # ---- the project: saved with the analysis, restored when it is opened again -----------------
+    def project_state(self):
+        """The remembered values as JSON data, or None when there is nothing to save."""
+        if not self._snapshots:
+            return None
+        return {"version": self.STATE_VERSION,
+                "snapshots": [[label, value] for label, value in self._snapshots]}
+
+    def restore_project_state(self, state) -> None:
+        """Take the saved values back (validated first; raising changes nothing)."""
+        if state.get("version") != self.STATE_VERSION:
+            raise ValueError("The saved snapshots have an unknown format.")
+        snapshots = [(str(label), float(value)) for label, value in state["snapshots"]]
+        with self._change(self.SNAPSHOTS):
+            self._snapshots = snapshots
 
     # ---- host changes made by others ------------------------------------------------------------
     def on_session_changed(self, kinds) -> None:

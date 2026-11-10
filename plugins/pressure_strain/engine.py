@@ -27,12 +27,15 @@ class PressureStrainEngine(PluginEngine):
 
     ``strain_mode`` is one of ``STRAIN_MODES`` (``"epsilon_1"``, ``"epsilon_2"``, ``"mean"``);
     ``zero_pressure`` subtracts the pressure at the reference frame. Loading another image
-    sequence drops the pressure data (it was aligned to the old frames).
+    sequence drops the pressure data (it was aligned to the old frames). The pressure file is
+    saved with the project and loaded again when it is opened.
     """
 
     #: Change kind: pressure data loaded or dropped.
     PRESSURE = "pressure"
     STRAIN_MODES = STRAIN_MODES
+    #: Version of the :meth:`project_state` format.
+    STATE_VERSION = 1
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -148,6 +151,40 @@ class PressureStrainEngine(PluginEngine):
         analysis.export_plot_csv(path, series, self.ctx.frame_paths)
         self.ctx.status(f"Exported pressure–strain data to {path}")
         return path
+
+    # ---- projects -------------------------------------------------------------------------------
+    def project_state(self) -> Optional[dict]:
+        """The loaded pressure file (absolute, and relative to the images' folder); None
+        without pressure data."""
+        if self._pressure is None:
+            return None
+        path = os.path.abspath(self._pressure.source_path)
+        state = {"version": self.STATE_VERSION, "path": path}
+        if self.ctx.source_dir:
+            try:
+                state["relative_path"] = os.path.relpath(path, self.ctx.source_dir)
+            except ValueError:  # another Windows drive: only the absolute path is meaningful
+                pass
+        return state
+
+    def restore_project_state(self, state) -> None:
+        """Load the pressure file saved with the project again (looked up next to the images
+        first, as the project may have moved)."""
+        if not isinstance(state, dict) or state.get("version") != self.STATE_VERSION:
+            raise ValueError("The saved pressure data has an unknown format.")
+        candidates = []
+        relative = state.get("relative_path")
+        if isinstance(relative, str) and self.ctx.source_dir:
+            candidates.append(os.path.normpath(os.path.join(self.ctx.source_dir, relative)))
+        if isinstance(state.get("path"), str):
+            candidates.append(state["path"])
+        path = next((p for p in candidates if os.path.isfile(p)), None)
+        if path is None:
+            raise SessionError(f"The pressure file was not found: {candidates[-1] if candidates else '?'}")
+        pressure = analysis.parse_pressure_csv(path)
+        aligned = analysis.align_pressure_to_images(pressure, analysis.image_capture_times(self.ctx.frame_paths))
+        with self._change(self.PRESSURE):
+            self._pressure, self._aligned = pressure, aligned
 
     # ---- host changes ---------------------------------------------------------------------------
     def on_session_changed(self, kinds) -> None:

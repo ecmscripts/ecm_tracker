@@ -211,11 +211,14 @@ class AffineZonesEngine(PluginEngine):
 
     Zone indices are 0-based (the window shows them as "Zone 1", ...). ``include_alignment``
     restores an aligned image pair's scale/shear in the reported stretches (identity otherwise).
-    Loading another sequence, or moving the reference frame, removes the zones.
+    Loading another sequence, or moving the reference frame, removes the zones. The zones are
+    saved with the project and come back when it (or its analysis) is opened again.
     """
 
     #: Change kind: the zone list (polygons or colors) changed.
     ZONES = "zones"
+    #: Version of the :meth:`project_state` format.
+    STATE_VERSION = 1
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -439,6 +442,35 @@ class AffineZonesEngine(PluginEngine):
                                 f"{v2[0]:.6f}", f"{v2[1]:.6f}"])
         ctx.status(f"Exported zone stretches to {path}")
         return path
+
+    # ---- projects -------------------------------------------------------------------------------
+    def project_state(self) -> Optional[dict]:
+        """The zones (polygons, colors) and the reference frame they were drawn on; None
+        without zones."""
+        if not self._zones:
+            return None
+        return {
+            "version": self.STATE_VERSION,
+            "reference": self._reference_owner,
+            "zones": [{"polygon": [[x, y] for x, y in zone.polygon], "color": zone.color}
+                      for zone in self._zones],
+        }
+
+    def restore_project_state(self, state) -> None:
+        """Restore the zones saved with the project (they must belong to its reference frame)."""
+        if not isinstance(state, dict) or state.get("version") != self.STATE_VERSION:
+            raise ValueError("The saved zones have an unknown format.")
+        reference = require_int(state.get("reference"), "reference")
+        if reference != self.ctx.reference_index:
+            raise SessionError(f"The saved zones were drawn on reference frame {reference}, but the "
+                               f"reference frame is {self.ctx.reference_index}.")
+        entries = state.get("zones")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ValueError("The saved zones are invalid.")
+        zones = [Zone(e.get("polygon"), e.get("color")) for e in entries]  # validates both
+        with self._change(self.ZONES):
+            self._zones = zones
+            self._reference_owner = reference if zones else None
 
     # ---- host changes ---------------------------------------------------------------------------
     def on_session_changed(self, kinds) -> None:

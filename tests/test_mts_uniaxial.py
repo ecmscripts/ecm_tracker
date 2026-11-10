@@ -13,6 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("TRACKER_CONFIG_DIR", tempfile.mkdtemp(prefix="cfg_"))
 
 import csv
+import shutil
 
 import numpy as np
 from PySide6.QtCore import QPointF
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import QApplication
 from app.core.image_sequence import discover
 from app.plugins import PluginContext
 from tests.synthetic import make_sequence
+from tests.windows import close_discarding
 
 import json
 
@@ -994,6 +996,112 @@ def test_engine_full_workflow_headless():
     session.open_directory(other)
     assert not mts.state.done(Step.LOAD) and mts.state.material_width == 12.0
     assert events[-1] == frozenset({mts.PROJECT})
+
+
+def _tracked_experiment(session, root):
+    """An experiment loaded, cropped, referenced and tracked through ``session``'s engine."""
+    exp = make_mts_experiment(root, n_frames=10)
+    mts = session.plugin("mts_uniaxial")
+    mts.load_experiment(exp["root"], resume=False)
+    mts.set_specimen(12.0, 0.4)
+    mts.set_loading_axis(15.0)
+    mts.set_offset(25.0)
+    mts.set_crop(10, mts.state.sensor.n_samples - 1)
+    mts.detect_reference(PREFORCE, search=(20, 150), preforce=0.2)
+    session.set_roi_rectangle(60, 50, 240, 180)
+    session.detect_corners(maxCorners=150)
+    session.track()
+    return exp, mts
+
+
+_SAVED_FIELDS = ("force_channel", "offset_ms", "crop_start", "crop_end", "ref_algorithm",
+                 "ref_sensor_index", "ref_image_global", "last_image_global", "zero_disp",
+                 "zero_force", "reference_parameters", "material_width", "material_thickness",
+                 "incompressible", "force_basis", "loading_axis_deg")
+
+
+def test_experiment_is_saved_with_the_project():
+    """The ECM project keeps the whole experiment; opening it (also moved, also as one analysis
+    of several) restores it with its tracking, without touching the experiment folder."""
+    from app.core import project_io as core_project_io
+    from app.scripting import Session
+
+    session = Session()
+    exp, mts = _tracked_experiment(session, tempfile.mkdtemp(prefix="mts_ecmproj_"))
+    st = mts.state
+    assert st.done(Step.TRACK)
+    path = session.save_project(session.default_project_path())
+    assert os.path.dirname(path) == exp["root"]  # the experiment folder is the image folder
+    record = core_project_io.read_manifest(path)["plugins"]["mts_uniaxial"]
+    assert record["completed_through"] == int(Step.TRACK) and record["export_generation"] is None
+    mts.export_aligned()
+    assert not session.has_unsaved_changes  # exports are output files, not settings
+    mts.set_specimen(11.0, 0.4)
+    assert session.has_unsaved_changes  # the specimen is part of the analysis
+    session.save_project(path)
+
+    reopened = Session()
+    reopened.open_project(path)
+    restored = reopened.plugin("mts_uniaxial")
+    assert not reopened.has_unsaved_changes
+    for name in _SAVED_FIELDS:
+        assert getattr(restored.state, name) == getattr(st, name), name
+    assert st.done(Step.EXPORT) and restored.state.completed_through == int(Step.TRACK)
+    assert restored.state.root == exp["root"] and restored.ready
+    assert np.allclose(restored.kinematics().lambda_1, mts.kinematics().lambda_1, equal_nan=True)
+
+    # The folder's trackers.npz is not known to be this tracking: its manifest then advertises
+    # no more than the reference, until the restored tracking is persisted again.
+    restored.set_force_basis("absolute")
+    assert project_io.load_project(exp["root"]).completed_through == int(Step.REFERENCE)
+    reopened.remove_points([int(reopened.point_ids()[0])])  # a cleanup re-persists the tracking
+    assert project_io.load_project(exp["root"]).completed_through == int(Step.TRACK)
+
+    # The experiment moved together with its project: found next to the images.
+    moved = os.path.join(tempfile.mkdtemp(prefix="mts_moved_"), "specimen")
+    shutil.copytree(exp["root"], moved)
+    elsewhere = Session()
+    elsewhere.open_project(os.path.join(moved, os.path.basename(path)))
+    state = elsewhere.plugin("mts_uniaxial").state
+    assert state.root == moved and state.sensor_file.startswith(moved) and state.done(Step.TRACK)
+
+    # One analysis among several: switching away detaches, switching back restores.
+    other = tempfile.mkdtemp(prefix="mts_other_")
+    make_sequence(other, n_frames=3)
+    elsewhere.open_analysis(other)
+    assert not elsewhere.plugin("mts_uniaxial").state.done(Step.LOAD)
+    elsewhere.switch_analysis(0)
+    assert elsewhere.plugin("mts_uniaxial").state.done(Step.TRACK) and not elsewhere.has_unsaved_changes
+
+    # Changed raw data is never combined with the saved state: the user is warned, the state
+    # stays in the project for when the data is back.
+    with open(os.path.join(moved, "mts", "specimen.dat"), "a") as handle:
+        handle.write("\n")
+    warnings = []
+    changed = Session()
+    changed.plugins.set_handlers(warning=lambda plugin_id, message: warnings.append(message))
+    changed.open_project(os.path.join(moved, os.path.basename(path)))
+    assert not changed.plugin("mts_uniaxial").state.done(Step.LOAD)
+    assert warnings and "could not be restored" in warnings[0]
+    copy = changed.save_project(os.path.join(moved, "copy.ecmproj"))
+    assert core_project_io.read_manifest(copy)["plugins"]["mts_uniaxial"]["crop_start"] == 10
+
+
+def test_window_shows_the_restored_experiment():
+    from app.scripting import Session
+
+    session = Session()
+    exp, mts = _tracked_experiment(session, tempfile.mkdtemp(prefix="mts_window_"))
+    path = session.save_project(session.default_project_path())
+    w = _main_window()
+    w.session.open_project(path)
+    win = _plugin_window(w)
+    assert win.root_edit.text() == exp["root"]
+    assert (win.crop_lo.value(), win.crop_hi.value()) == (10, mts.state.crop_end)
+    assert win.offset_spin.value() == 25.0 and win.width_edit.text() == "12"
+    assert win.ref_spin.value() == mts.state.ref_image_global and not w.isWindowModified()
+    win.close()
+    close_discarding(w)
 
 
 def test_material_widgets_apply_every_pending_change():

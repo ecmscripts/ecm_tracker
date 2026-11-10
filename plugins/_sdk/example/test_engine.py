@@ -58,6 +58,14 @@ class EngineTest(unittest.TestCase):
         self.session.open_directory(folder)  # another sequence: the snapshots are dropped
         self.assertEqual(self.engine.snapshots, ())
 
+    def test_saved_with_the_project(self):
+        self.engine.remember("first")
+        path = self.session.save_project(os.path.join(tempfile.mkdtemp(), "p.ecmproj"))
+        restored = attach_engine(StrainSummaryEngine, plugin_id=PLUGIN_ID)  # a new headless session
+        restored.ctx.session.open_project(path)  # the engine takes its saved state back
+        self.assertEqual(restored.snapshots, self.engine.snapshots)
+        self.assertFalse(restored.ctx.session.has_unsaved_changes)
+
     def test_recorded_macro_replays(self):
         self.session.start_recording()
         self.engine.remember("first")

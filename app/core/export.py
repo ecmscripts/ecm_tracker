@@ -53,6 +53,43 @@ def export(
     return coords_path, sequence_path, coords.shape
 
 
+def export_strain(path: str, field, coords: np.ndarray, valid: np.ndarray, point_ids, frame_indices) -> str:
+    """Write a :class:`~app.core.strain.StrainField` and the tracks it was fitted to as one
+    ``.npz``; returns the written path.
+
+    Arrays (N frames, P points; rows are the cut frames, row 0 the reference frame):
+    ``frame_indices`` (N,) global frame index of each row, ``point_ids`` (P,) column of each
+    point in the tracking result, ``reference_coords`` (P, 2), ``coords`` (N, P, 2),
+    ``valid`` (N, P) bool, ``F`` (N, P, 2, 2) deformation gradient, ``exx`` / ``eyy`` / ``exy``
+    Green-Lagrange strain, ``e1`` / ``e2`` principal strains (stretch - 1), ``n_points`` (N, P)
+    points used by each fit, ``radius`` the strain-window radius in px. Strains are NaN where
+    undefined (``valid`` False, or too few valid points in the window).
+    """
+    if not path.endswith(".npz"):
+        path += ".npz"
+    coords = np.asarray(coords, dtype=np.float32)
+    valid = np.asarray(valid, dtype=bool)
+    if field.F.shape != coords.shape[:2] + (2, 2) or valid.shape != coords.shape[:2]:
+        raise ValueError("The strain field does not match the coordinates")
+    if len(point_ids) != coords.shape[1] or len(frame_indices) != coords.shape[0]:
+        raise ValueError("Point ids / frame indices do not match the coordinates")
+    with atomic_open(path, "wb") as handle:
+        np.savez(
+            handle,
+            frame_indices=np.asarray(frame_indices),
+            point_ids=np.asarray(point_ids),
+            reference_coords=coords[0],
+            coords=coords,
+            valid=valid,
+            F=field.F,
+            exx=field.exx, eyy=field.eyy, exy=field.exy,
+            e1=field.e1, e2=field.e2,
+            n_points=field.n_points,
+            radius=np.float64(field.radius),
+        )
+    return path
+
+
 def export_csv(
     coords_fw: np.ndarray,
     active_mask: np.ndarray,

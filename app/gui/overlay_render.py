@@ -4,8 +4,9 @@ QPainter costs one Python call per line, which is too slow for thousands of mult
 trajectories. Here every line of one color is drawn in a single anti-aliased OpenCV call into a
 transparent screen-sized layer, which the canvas then paints over the frame.
 
-Also holds the color ramp for "color points by" display modes: one hue (blue), light for small
-values to dark for large, since the quantity is a magnitude.
+Also holds the color scales of the "color points by" display modes: for a magnitude one hue
+(blue), light for small values to dark for large; for a signed quantity (strain) two hues around
+a neutral gray, blue for negative and red for positive.
 """
 import math
 
@@ -32,6 +33,35 @@ def _ramp():
 
 
 RAMP = _ramp()  # RAMP_BINS (r, g, b) tuples, light -> dark
+
+# Diverging scale for signed values: the blue ramp's dark end (most negative) through a neutral
+# gray (zero) to dark red (most positive), with the same number of steps on either side.
+_DIVERGING_STOPS = ("#104281", "#1c5cab", "#2a78d6", "#5598e7", "#9ec5f4", "#f0efec",
+                    "#f2aaa5", "#e66767", "#d03b3b", "#a82a2c", "#7c1c20")
+DIVERGING_BINS = 33  # odd: the middle bin is zero
+NO_VALUE_RGB = (140, 140, 136)  # a point without a value (e.g. too few neighbours for a strain)
+
+
+def _diverging():
+    stops = np.array([QColor(c).getRgb()[:3] for c in _DIVERGING_STOPS], dtype=float)
+    at = np.linspace(0, len(stops) - 1, DIVERGING_BINS)
+    low = np.floor(at).astype(int)
+    high = np.minimum(low + 1, len(stops) - 1)
+    frac = (at - low)[:, None]
+    return [tuple(int(round(v)) for v in rgb) for rgb in stops[low] * (1 - frac) + stops[high] * frac]
+
+
+DIVERGING = _diverging()  # DIVERGING_BINS (r, g, b) tuples, most negative -> most positive
+
+
+def diverging_bins(values: np.ndarray, scale: float) -> np.ndarray:
+    """Bin of each value on ``-scale .. +scale`` of :data:`DIVERGING` (values beyond the ends
+    take the end colors); -1 for NaN or infinite values."""
+    values = np.asarray(values, dtype=float)
+    finite = np.isfinite(values)
+    t = np.clip(np.where(finite, values, 0.0) / scale if scale > 0 else 0.0, -1.0, 1.0)
+    bins = np.round((t + 1.0) * 0.5 * (DIVERGING_BINS - 1)).astype(int)
+    return np.where(finite, bins, -1)
 
 
 def ramp_bins(values: np.ndarray, scale: float) -> np.ndarray:
@@ -70,6 +100,17 @@ class LineLayer:
         # Opaque premultiplied color: anti-aliased edges blend toward transparent black, which is
         # exactly premultiplied alpha. Translucency is applied when the layer is painted.
         cv2.polylines(self._buffer, fixed, False, (*rgb, 255), self._thickness, cv2.LINE_AA, _SHIFT)
+
+    def polygons(self, screen_points: np.ndarray, rgb) -> None:
+        """Fill ``(n, k, 2)`` screen-space polygons in one color. Not anti-aliased: polygons
+        that share an edge (a triangle mesh) then tile without seams."""
+        if screen_points.size == 0:
+            return
+        if self._buffer is None:
+            self._buffer = np.zeros((self._h, self._w, 4), np.uint8)
+        fixed = np.clip(screen_points, -_LIMIT, _LIMIT) * (self._dpr * (1 << _SHIFT))
+        fixed = np.ascontiguousarray(np.round(fixed), dtype=np.int32)
+        cv2.fillPoly(self._buffer, fixed, (*rgb, 255), cv2.LINE_8, _SHIFT)
 
     def image(self):
         """The layer as a QImage (None if nothing was drawn). The image shares the buffer, so

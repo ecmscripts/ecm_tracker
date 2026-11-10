@@ -510,7 +510,205 @@ def test_settings_remember_the_selected_method():
             os.environ["TRACKER_CONFIG_DIR"] = previous
 
 
+# ---------------------------------------------------------------------- worker processes
+_RESULT_ARRAYS = ("coords_fw", "status_fw", "err_fw", "coords_bw", "status_bw", "err_bw",
+                  "fb_mean_error", "fb_max_error")
+_WORKER_STEPS = [(0.37 * t, -0.23 * t) for t in range(4)]
+
+
+def _same_result(a, b) -> bool:
+    return all(np.array_equal(getattr(a, name), getattr(b, name)) for name in _RESULT_ARRAYS)
+
+
+def _speckle_sequence(cls=ImageSequence):
+    """Speckle frames on disk (worker processes decode the files themselves)."""
+    d = tempfile.mkdtemp(prefix="speckle_")
+    for i, frame in enumerate(_translated_frames(_WORKER_STEPS)):
+        cv2.imwrite(os.path.join(d, f"img_{i:02d}.png"), frame)
+    return cls(discover(d))
+
+
+def _grid_seeds():
+    ys, xs = np.mgrid[30:121:5, 30:171:5]
+    return np.column_stack([xs.ravel(), ys.ravel()]).astype(np.float32) + np.float32(0.3)
+
+
+@contextmanager
+def _counting_workers(min_work=0):
+    """Start worker processes for any job size and yield the list of started processes."""
+    from app.core import track_workers, tracking
+
+    started = []
+    start = track_workers._start_worker
+
+    def counting(job):
+        started.append(start(job))
+        return started[-1]
+
+    with patch.object(tracking, "MIN_PARALLEL_WORK", min_work), \
+            patch.object(track_workers, "_start_worker", counting):
+        yield started
+
+
+def test_worker_processes_give_the_single_process_result():
+    from app.core import tracking
+
+    seq, seeds = _speckle_sequence(), _grid_seeds()
+    assert len(seeds) > 3 * tracking.CHUNK_POINTS
+    truth = np.array([seeds + np.float32(step) for step in _WORKER_STEPS])
+    with _counting_workers() as started:
+        for method, overrides in (("lk_affine", {"win_size": 15}), ("dic", {"subset_radius": 7})):
+            assert trackers.get(method).parallel
+            params = dict(trackers.get(method).defaults, **overrides)
+            del started[:]
+            single = track(seq, 0, 3, seeds, params, method=method)
+            assert not started  # workers=1 (the default) tracks in this process
+            assert single.status_fw.all() and single.status_bw.all()
+            assert np.linalg.norm(single.coords_fw - truth, axis=2).mean() < 0.02
+            for workers in (2, 3):
+                del started[:]
+                progress = []
+                result = track(seq, 0, 3, seeds, params, lambda done, total: progress.append((done, total)),
+                               method=method, workers=workers)
+                assert len(started) == workers
+                assert all(process.poll() is not None for process, _ in started)  # none left over
+                assert _same_result(result, single), (method, workers)
+                assert progress[-1] == (6, 6) and progress == sorted(progress)
+        # Plain LK tracks all points in one OpenCV call: it never starts workers.
+        del started[:]
+        assert not trackers.get("lk").parallel
+        track(seq, 0, 3, seeds, DEFAULT_LK, workers=4)
+        assert not started
+    with _counting_workers(min_work=tracking.MIN_PARALLEL_WORK) as started:
+        assert _same_result(track(seq, 0, 3, seeds, params, method="dic", workers=4), single)
+        assert not started  # a small job is not worth starting processes for
+    for bad in (-1, 1.5, True):
+        try:
+            track(seq, 0, 3, seeds, params, method="dic", workers=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"workers={bad!r} must be rejected")
+
+
+def test_cancelling_stops_the_worker_processes():
+    seq, seeds = _speckle_sequence(), _grid_seeds()
+    params = dict(trackers.get("lk_affine").defaults, win_size=15)
+    calls = []
+
+    def cancel(done, total):
+        calls.append(done)
+        return len(calls) >= 3
+
+    with _counting_workers() as started:
+        assert track(seq, 0, 3, seeds, params, cancel, method="lk_affine", workers=2) is None
+        assert len(started) == 2 and len(calls) == 3
+        assert all(process.poll() is not None for process, _ in started)
+
+
+def test_worker_errors_and_fallbacks():
+    import warnings
+
+    from app.core import track_workers
+
+    class Custom(ImageSequence):
+        """Stands in for a sequence that produces frames its own way (e.g. an aligned pair)."""
+
+    seq, seeds = _speckle_sequence(), _grid_seeds()
+    params = dict(trackers.get("dic").defaults, subset_radius=7)
+    single = track(seq, 0, 3, seeds, params, method="dic")
+    with _counting_workers() as started, warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # Frames only this process can produce: tracked here, quietly.
+        own = track(_speckle_sequence(Custom), 0, 3, seeds, params, method="dic", workers=2)
+        assert _same_result(own, single) and not started and not caught
+        # An error of the tracking itself comes back as that error.
+        try:
+            track(seq, 0, 3, seeds, {"subset_radius": 7}, method="dic", workers=2)
+        except ValueError as exc:
+            assert "Missing" in str(exc), exc
+        else:
+            raise AssertionError("invalid parameters must fail in the workers too")
+        assert all(process.poll() is not None for process, _ in started) and not caught
+        # Workers that cannot run at all: the same result from this process, with a warning.
+        with patch.object(track_workers, "_python_executable", lambda: os.path.join(seq.paths[0], "no-python")):
+            fallback = track(seq, 0, 3, seeds, params, method="dic", workers=2)
+        assert _same_result(fallback, single)
+        assert len(caught) == 1 and "without worker processes" in str(caught[0].message)
+
+
+def test_session_worker_preference():
+    from app.models.project_state import ProjectState
+
+    s = _session(_sequence_dir())
+    rec = s.start_recording()
+    assert s.tracking_workers == 0  # automatic
+    assert s.set_tracking_workers(3) == 3 and s.tracking_workers == 3
+    for bad in (-1, 65, 1.5, True, "2"):
+        try:
+            s.set_tracking_workers(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"workers={bad!r} must be rejected")
+    seen = {}
+
+    def fake_track(*args, **kwargs):
+        seen.update(kwargs)
+        return track(*args, **kwargs)
+
+    with patch("app.scripting.session.track", fake_track):
+        s.track()
+    assert seen["workers"] == 3
+    assert "workers" not in s.stop_recording().script()  # a preference of the machine
+
+    d = tempfile.mkdtemp(prefix="cfg_")
+    previous = os.environ.get("TRACKER_CONFIG_DIR")
+    os.environ["TRACKER_CONFIG_DIR"] = d
+    try:
+        settings.update_section("tracking", {"method": "dic", "workers": 4})
+        assert ProjectState().tracking_workers == 4
+        assert ProjectState(use_saved_defaults=False).tracking_workers == 0
+        settings.update_section("tracking", {"method": "dic", "workers": "many"})
+        assert ProjectState().tracking_workers == 0
+    finally:
+        if previous is None:
+            os.environ.pop("TRACKER_CONFIG_DIR", None)
+        else:
+            os.environ["TRACKER_CONFIG_DIR"] = previous
+
+
 # ---------------------------------------------------------------------- GUI
+def test_tracker_dialog_sets_the_worker_preference():
+    global _APP
+    from PySide6.QtWidgets import QApplication
+
+    _APP = QApplication.instance() or QApplication([])
+    from app.gui.dialogs import TrackerDialog
+    from app.gui.main_window import MainWindow
+
+    w = MainWindow()
+    rec = w.session.start_recording()
+
+    def exec_(dialog):
+        assert dialog.method.currentData() == "lk"
+        assert not dialog.workers.isVisibleTo(dialog)  # LK cannot share its work
+        dialog.method.setCurrentIndex(dialog.method.findData("dic"))
+        assert dialog.workers.isVisibleTo(dialog) and dialog.workers.value() == 0
+        assert dialog.workers.text().startswith("Automatic")
+        dialog.workers.setValue(3)
+        dialog._save_defaults()
+        assert settings.get_section("tracking") == {"method": "dic", "workers": 3}
+        return 1
+
+    try:
+        with patch.object(TrackerDialog, "exec", new=exec_):
+            w._open_tracker_dialog()
+        assert w.state.tracking_method == "dic" and w.session.tracking_workers == 3
+        assert "workers" not in w.session.stop_recording().script()
+    finally:
+        settings.update_section("tracking", {})  # later checks start from the built-in default
+        w.close()
+
+
 def test_tracker_dialog_switches_algorithms():
     global _APP
     from PySide6.QtWidgets import QApplication

@@ -121,7 +121,7 @@ def test_tracking_recovers_motion_and_fb():
 
 def test_tracking_failure_is_terminal():
     """A failed point stays invalid and frozen even if a later step reports success."""
-    from app.core.tracking import _track_pass
+    from app.core.tracking import _Lane, _track_pass
 
     seed = np.array([[10.0, 10.0], [20.0, 20.0]], dtype=np.float32)
     responses = [
@@ -137,15 +137,10 @@ def test_tracking_failure_is_terminal():
         ),
     ]
     steps = iter(responses)  # OpenCV-shaped (P, 1, 2) / (P, 1) outputs are accepted
-    coords, status, errors, _done = _track_pass(
-        lambda _i: np.zeros((20, 20), dtype=np.uint8),
-        [0, 1, 2],
-        seed,
-        lambda prev_gray, cur_gray, prev_pts, alive: next(steps),
-        None,
-        4,
-        0,
-    )
+    lane = _Lane(3, seed, lambda prev_gray, cur_gray, prev_pts, alive: next(steps))
+    done = _track_pass(lambda _i: np.zeros((20, 20), dtype=np.uint8), [0, 1, 2], [lane], None, 4, 0)
+    assert done == 2
+    coords, status, errors = lane.coords, lane.status, lane.err
     assert status[:, 0].tolist() == [1, 0, 0]
     assert np.all(coords[:, 0] == seed[0])
     assert np.isinf(errors[1:, 0]).all()

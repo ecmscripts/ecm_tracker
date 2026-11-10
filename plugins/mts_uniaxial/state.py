@@ -86,6 +86,10 @@ class MtsProjectState:
     incompressible: bool = True
     # progress: highest fully-completed step, or -1 if nothing is done yet
     completed_through: int = -1
+    # False while the project folder's trackers.npz may not hold the live tracking: the state
+    # was restored from an ECM Tracker project and the tracking was not persisted since. The
+    # folder's manifest then advertises no more than REFERENCE (it never pairs with stale tracks).
+    trackers_persisted: bool = True
 
     @property
     def reference_area_mm2(self) -> float:

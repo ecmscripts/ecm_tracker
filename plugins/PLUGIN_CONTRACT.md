@@ -103,6 +103,18 @@ Rules (the `--check-plugin` command verifies the mechanical ones):
     toggle) are `@command(record=False)` or plain window code. `@command(coalesce=True)` lets
     consecutive calls of a *full-state* setter (all of the concept's values as arguments, e.g.
     `set_crop(start, end)`) collapse into the last one — never use it on partial updates.
+11. **Projects.** State that belongs to the analysis is saved with its project (`.ecmproj`, and
+    the copies that keep the workspace's inactive analyses and unsaved work): return it from
+    `project_state()` as a JSON object with a format version (`None` = nothing to save), and take
+    it back in `restore_project_state(state)`. The session calls the latter after your
+    `SEQUENCE` reset when a project or an analysis with state for your plugin is opened (the
+    session's range, ROI, seeds and result are already the project's), or when your engine is
+    created while one is active. Validate there and raise to refuse (the user is warned; the
+    state stays in the project); never change the session there. A change of `project_state()`
+    after one of your commands gives the analysis unsaved changes, so keep exports and view
+    state out of it. Store file paths also relative to `self.ctx.source_dir` (projects move) and
+    re-check files you re-read (fingerprints). State of a plugin that is not loaded is kept in
+    the project as it is.
 
 Opening an engine plugin's window is a view action and is not recorded; a plugin without an
 engine is recorded as the GUI-only `app.launch_plugin("id")`.
@@ -158,6 +170,14 @@ Legacy adapters remain supported: `coords()`, `track_status()`, `point_indices()
 `active_mask`, `frame_count`, `point_count`, `n_active`, `current_cut`,
 `global_to_cut`, `cut_to_global`. Conversions are arithmetic, NOT bounds validation.
 `metrics()` contains ALL P points (not A), with read-only arrays; use point_ids to select.
+
+`ctx.strain(radius=None, active_only=True) -> StrainField | None` is the host's full-field strain
+(`app/core/strain.py`): a local deformation gradient `F` fitted at every point and frame to the
+points within `radius` px in the reference frame (None: 2.5 x the typical spacing). `field.F` is
+`(frames, points, 2, 2)`; `exx`/`eyy`/`exy` (Green-Lagrange), `e1`/`e2` (principal stretch - 1),
+`lambda1`/`lambda2`, `max_shear`, `area_change`, `rotation_deg` are `(frames, points)`, aligned
+with `ctx.tracks(active_only)` and NaN where a point is not validly tracked or has fewer than 6
+valid points in its window. Use it instead of fitting your own per-point gradients.
 `roi` is a detached copy; changing it does not change the host.
 `roi_corners`, `roi_contains`, and `roi_mask` are the usual ROI read interface.
 

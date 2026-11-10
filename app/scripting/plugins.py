@@ -17,15 +17,26 @@ about changes made by *others*) before the GUI and the plugin windows refresh. A
 engines' own events reach their listeners (the plugin windows). Failures in plugin hooks or
 listeners are reported (logged, and shown in the GUI's status bar) — a broken plugin never
 breaks a session command.
+
+Project state: an engine's :meth:`~app.plugins.base.PluginEngine.project_state` is saved with
+the analysis (the project file's ``plugins`` entry, also in the workspace's parked copies) and
+given back to :meth:`~app.plugins.base.PluginEngine.restore_project_state` when that analysis is
+opened again: after the engines reacted to the new sequence, or when an engine is created later.
+The registry compares each engine's project state after its events and reports a change to the
+session, so the analysis gets unsaved changes like after a parameter change.
 """
 from __future__ import annotations
 
+import copy
+import json
 import logging
 from typing import Callable, Dict, List
 
 from app.scripting.session import SessionError
 
 logger = logging.getLogger(__name__)
+
+_FAILED = object()  # an engine's project state could not be read (reported)
 
 Resolver = Callable[[str], type]  # plugin id -> TrackerPlugin subclass (raises if unavailable)
 Lister = Callable[[], List[str]]  # ids of the plugins that may be resolved
@@ -59,6 +70,9 @@ class PluginRegistry:
     def __init__(self, session):
         self._session = session
         self._engines: Dict[str, object] = {}
+        # plugin id -> JSON text of the engine's project state as the active analysis has it
+        # (restored, or reported to the session); a difference is an unsaved change.
+        self._known: Dict[str, object] = {}
         self._imported: Dict[str, object] = {}  # default source: plugin id -> class or error message
         self._resolve: Resolver = self._import_once
         self._available: Lister = _plugin_folder_ids
@@ -171,14 +185,34 @@ class PluginRegistry:
         if not engine._engine_initialized():
             raise TypeError(f"{engine_cls.__name__}.__init__ must call super().__init__(ctx)")
         self._engines[plugin_id] = engine
+        self._known.pop(plugin_id, None)
+        session = self._session
+        # The active analysis's saved state for this plugin. Right after new content was
+        # installed, the coming notification restores it instead (after the SEQUENCE reset).
+        state = None if session._plugins_reinstalled else session._plugin_states.pop(plugin_id, None)
+        if state is not None:
+            self._restore(plugin_id, engine, state)
+        self._known[plugin_id] = self._state_text(plugin_id, engine)
         return engine
 
     def unload(self, plugin_id: str) -> bool:
-        """Discard the engine of ``plugin_id`` (its state is lost); False if there was none.
-        The plugin manager calls this whenever a plugin's code is unloaded."""
-        engine = self._engines.pop(plugin_id, None)
+        """Discard the engine of ``plugin_id``; False if there was none. Its project state is
+        kept for the active analysis (saved with it, restored if the plugin loads again); the
+        rest is lost. The plugin manager calls this whenever a plugin's code is unloaded."""
+        engine = self._engines.get(plugin_id)
         if engine is None:
             return False
+        session = self._session
+        if not session._plugins_reinstalled:  # else the state belongs to the replaced content
+            try:
+                state = self._json_state(engine)
+            except Exception as exc:
+                self._report(plugin_id, "project_state", exc)
+            else:
+                if state is not None:
+                    session._plugin_states[plugin_id] = state
+        del self._engines[plugin_id]
+        self._known.pop(plugin_id, None)
         try:
             engine._unload()
         except Exception as exc:
@@ -211,7 +245,9 @@ class PluginRegistry:
             if engine is not origin:
                 self._call_hook(plugin_id, engine, "on_session_changing", kinds)
 
-    def _session_changed(self, pending: dict) -> None:
+    def _session_changed(self, pending: dict, restore: bool = False) -> None:
+        """Run the engines' ``on_session_changed`` hooks; with ``restore`` (new content was
+        installed) the engines then restore the states it brought."""
         for plugin_id, engine in list(self._engines.items()):
             if self._engines.get(plugin_id) is not engine:
                 continue  # unloaded by an earlier hook
@@ -219,6 +255,13 @@ class PluginRegistry:
             kinds = frozenset(kind for kind, origins in pending.items() if origins - {own})
             if kinds:
                 self._call_hook(plugin_id, engine, "on_session_changed", kinds)
+        if restore:
+            states = self._session._plugin_states
+            for plugin_id, engine in list(self._engines.items()):
+                state = states.pop(plugin_id, None)
+                if state is not None and self._engines.get(plugin_id) is engine:
+                    self._restore(plugin_id, engine, state)
+            self._rebase()  # the new content's saved states
 
     def _has_pending(self) -> bool:
         return any(engine._has_pending() for engine in self._engines.values())
@@ -229,10 +272,80 @@ class PluginRegistry:
 
     def _flush_engine_events(self) -> None:
         for plugin_id, engine in list(self._engines.items()):
+            if self._engines.get(plugin_id) is not engine:
+                continue  # unloaded by a listener
             kinds = engine._take_pending()
             if kinds:
+                self._check_project_state(plugin_id, engine)
                 for listener in engine._after_listeners():
                     self._call_listener(plugin_id, listener, kinds)
+
+    # ---- project state ----------------------------------------------------------------------
+    @staticmethod
+    def _json_state(engine):
+        """A detached copy of ``engine.project_state()`` (None, or a JSON object). Raises if it
+        is anything else."""
+        state = engine.project_state()
+        if state is None:
+            return None
+        if not isinstance(state, dict):
+            raise TypeError(f"project_state() must return a dict or None, got {type(state).__name__}")
+        return json.loads(json.dumps(state, allow_nan=False))
+
+    def _project_states(self) -> dict:
+        """Every engine's project state (engines without one are left out)."""
+        out = {}
+        for plugin_id, engine in self._engines.items():
+            try:
+                state = self._json_state(engine)
+            except Exception as exc:
+                raise SessionError(f"Plugin {plugin_id!r} could not provide its project state: "
+                                   f"{exc}") from exc
+            if state is not None:
+                out[plugin_id] = state
+        return out
+
+    def _state_text(self, plugin_id: str, engine):
+        """Canonical JSON text of the engine's project state (``_FAILED`` if it cannot be read)."""
+        try:
+            return json.dumps(engine.project_state(), sort_keys=True, allow_nan=False)
+        except Exception as exc:
+            self._report(plugin_id, "project_state", exc)
+            return _FAILED
+
+    def _restore(self, plugin_id: str, engine, state: dict) -> None:
+        """Hand ``engine`` the analysis's saved state. If it cannot take it, the user is warned
+        and the state is kept for saving until the engine has state of its own."""
+        session = self._session
+        previous, session._origin = session._origin, engine
+        try:
+            engine.restore_project_state(copy.deepcopy(state))
+        except Exception as exc:
+            session._plugin_states[plugin_id] = state
+            # Refusing (ValueError/SessionError) is the documented answer; anything else is a bug.
+            logger.warning("Plugin %s could not restore its project state: %s", plugin_id, exc,
+                           exc_info=None if isinstance(exc, ValueError) else exc)
+            self._warn(plugin_id, f"The settings saved for this plugin in the project could not "
+                                  f"be restored:\n\n{exc}")
+        finally:
+            session._origin = previous
+
+    def _rebase(self) -> None:
+        """The engines' current project states are the analysis's saved ones."""
+        for plugin_id, engine in self._engines.items():
+            self._known[plugin_id] = self._state_text(plugin_id, engine)
+
+    def _check_project_state(self, plugin_id: str, engine) -> None:
+        """After the engine's events: a changed project state is an unsaved change."""
+        text = self._state_text(plugin_id, engine)
+        if plugin_id not in self._known:  # created and restoring right now
+            self._known[plugin_id] = text
+            return
+        if text is _FAILED or text == self._known[plugin_id]:
+            return
+        self._known[plugin_id] = text
+        self._session._plugin_states.pop(plugin_id, None)  # its own state replaces an unrestored one
+        self._session._plugin_state_changed(engine)
 
     # ---- messages ---------------------------------------------------------------------------
     def _status(self, message: str, timeout: int = 4000) -> None:

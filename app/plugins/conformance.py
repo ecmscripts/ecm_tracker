@@ -210,6 +210,10 @@ def _check_engine(path: Path, name: str, engine_cls) -> dict:
     try:
         engine.on_session_changing(_ALL_CHANGES)
         engine.on_session_changed(_ALL_CHANGES)
+        try:
+            headless.plugins._json_state(engine)
+        except Exception as exc:
+            raise ValueError(f"project_state() must return a JSON object or None: {exc}") from exc
     finally:
         headless.plugins.unload(name)
     if warnings:

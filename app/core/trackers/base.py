@@ -90,6 +90,11 @@ class TrackingAlgorithm:
     label: str = ""
     description: str = ""
     params: Tuple[Param, ...] = ()
+    #: True if every point is tracked independently of the others (the result of a point does
+    #: not depend on which other points share its step). The pipeline then tracks the points
+    #: in fixed-size chunks, one step per chunk, and may spread the chunks over worker
+    #: processes, which import the algorithm's module to find it in the registry.
+    parallel: bool = False
 
     @property
     def settings_section(self) -> str:
@@ -133,8 +138,9 @@ class TrackingAlgorithm:
     def start_pass(self, params: dict) -> Step:
         """Check ``params`` strictly (ValueError) and return the :data:`Step` for one pass.
 
-        Called once per pass (forward, then backward), so a stateful algorithm can keep
-        per-pass state, e.g. the seed frame captured on the first call, in the returned step."""
+        Called once per pass (forward, then backward) and, for a :attr:`parallel` algorithm,
+        per chunk of points, so a stateful algorithm can keep per-pass state, e.g. the seed
+        frame captured on the first call, in the returned step."""
         raise NotImplementedError
 
 

@@ -91,6 +91,18 @@ Individual, inspectable files, written after each step so work resumes on reopen
 `in_range = 0` flags frames whose timestamp falls outside the sensor's time coverage (the value
 is clamped to the nearest sensor endpoint).
 
+## The app's project (`.ecmproj`)
+
+Saving the analysis in the app (File → Save, `session.save_project`) also stores the experiment:
+the manifest data above through the tracking step (exports are output files and are not part of
+it). Opening that project — or switching back to its analysis — restores the experiment with
+the project's own tracking. The sensor and log files are parsed again and must match the saved
+fingerprints and the project's images (the experiment folder is looked up next to the images
+first, so a moved folder still opens); otherwise the app warns and keeps the saved experiment in
+the project. Restoring writes nothing to the project folder. Until the restored tracking is next
+persisted there, the folder's `manifest.json` advertises no more than the reference step, so a
+folder resume never pairs it with an older `trackers.npz`.
+
 ## Integrity: downstream wipe
 
 Steps form a strict dependency chain. Editing any step conservatively deletes everything

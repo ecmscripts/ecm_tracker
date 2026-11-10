@@ -6,6 +6,9 @@ in the manifest) and layers the saved per-step parameters on top. The core track
 persisted as ``trackers.npz`` (the TRACK artifact, written via the app's tracker IO); the plugin
 restores it into the app on resume, so progress resumes through TRACK when that file is present.
 
+The same manifest data (:func:`project_record`) is also kept in the app's ``.ecmproj`` project,
+which holds the tracking itself; :func:`restore_record` rebuilds the state from it.
+
 Qt-free. The default project folder is ``<root>/mts_uniaxial_project/``.
 """
 from __future__ import annotations
@@ -132,7 +135,21 @@ def _manifest_dict(state: MtsProjectState) -> dict:
 
 
 def save_manifest(state: MtsProjectState) -> None:
-    _write_json(project_dir(state.root), MANIFEST, _manifest_dict(state))
+    data = _manifest_dict(state)
+    if not state.trackers_persisted:  # the folder's trackers.npz is not this tracking
+        data["completed_through"] = min(data["completed_through"], int(Step.REFERENCE))
+    _write_json(project_dir(state.root), MANIFEST, data)
+
+
+def project_record(state: MtsProjectState) -> dict:
+    """The experiment as plain JSON data for the ECM Tracker project (:func:`restore_record`).
+
+    The manifest without the export progress: exports are output files, and writing one must
+    not change the analysis. The tracking itself is the project's."""
+    data = _manifest_dict(state)
+    data["completed_through"] = min(data["completed_through"], int(Step.TRACK))
+    data["export_generation"] = None
+    return data
 
 
 # --------------------------------------------------------------------------- per-step saves
@@ -244,7 +261,26 @@ def load_project(root: str) -> Optional[MtsProjectState]:
     manifest = _read_json(pdir, MANIFEST)
     if not isinstance(manifest, dict) or manifest.get("schema_version") not in (1, SCHEMA_VERSION):
         return None
+    sections = None  # schema 2: the per-step parameters are in the manifest
+    if manifest.get("schema_version") == 1:
+        sections = {name: _read_json(pdir, name) for name in ("sync_params.json", "crop.json", "reference.json")}
+    tracked = os.path.isfile(os.path.join(pdir, "trackers.npz"))
+    return _restore(manifest, root, sections, tracked=tracked)
 
+
+def restore_record(record, root: str, *, tracked: bool) -> Optional[MtsProjectState]:
+    """Rebuild the state :func:`project_record` saved, for the experiment now in ``root``.
+
+    The raw files are parsed again and must match the saved fingerprints, as for
+    :func:`load_project`. ``tracked``: the app holds the tracking of the saved reference range
+    (progress reaches TRACK only then). None if the state cannot be rebuilt."""
+    if not isinstance(record, dict) or record.get("schema_version") != SCHEMA_VERSION:
+        return None
+    return _restore(record, root, None, tracked=tracked)
+
+
+def _restore(manifest: dict, root: str, sections: Optional[dict], *, tracked: bool) -> Optional[MtsProjectState]:
+    """The state a manifest describes (``sections``: a schema-1 project's per-step files)."""
     relative_paths = manifest.get("relative_paths", {})
     if not isinstance(relative_paths, dict):
         return None
@@ -338,7 +374,7 @@ def load_project(root: str) -> Optional[MtsProjectState]:
     except (ValueError, TypeError):
         return None
 
-    sp = manifest if manifest.get("schema_version") == 2 else _read_json(pdir, "sync_params.json")
+    sp = manifest if sections is None else sections["sync_params.json"]
     if stored >= Step.CHANNEL and isinstance(sp, dict):
         try:
             channel = sp.get("force_channel", "average")
@@ -350,7 +386,7 @@ def load_project(root: str) -> Optional[MtsProjectState]:
             st.offset_ms = offset
             st.completed_through = int(Step.CHANNEL)
 
-    cp = manifest if manifest.get("schema_version") == 2 else _read_json(pdir, "crop.json")
+    cp = manifest if sections is None else sections["crop.json"]
     if st.done(Step.CHANNEL) and stored >= Step.CROP and isinstance(cp, dict):
         try:
             cs, ce = int(cp["crop_start"]), int(cp["crop_end"])
@@ -360,7 +396,7 @@ def load_project(root: str) -> Optional[MtsProjectState]:
             st.crop_start, st.crop_end = cs, ce
             st.completed_through = int(Step.CROP)
 
-    rf = manifest if manifest.get("schema_version") == 2 else _read_json(pdir, "reference.json")
+    rf = manifest if sections is None else sections["reference.json"]
     if st.done(Step.CROP) and stored >= Step.REFERENCE and isinstance(rf, dict):
         try:
             ref_image = int(rf["ref_image_global"])
@@ -389,10 +425,8 @@ def load_project(root: str) -> Optional[MtsProjectState]:
             st.completed_through = int(Step.REFERENCE)
 
     # The core tracking result is reinstalled by the plugin (it needs the app handle); here we
-    # only record that a saved trackers.npz is available so resume reaches TRACK.
-    if st.done(Step.REFERENCE) and stored >= Step.TRACK and os.path.isfile(
-        os.path.join(pdir, "trackers.npz")
-    ):
+    # only record that it is available (a saved trackers.npz) so resume reaches TRACK.
+    if st.done(Step.REFERENCE) and stored >= Step.TRACK and tracked:
         st.completed_through = int(Step.TRACK)
         st.export_generation = manifest.get("export_generation")
         if st.export_generation:

@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
 
 from app.core import settings, trackers
 from app.core.trackers import Param
+from app.core.tracking import default_workers
+from app.models.project_state import MAX_TRACKING_WORKERS, STRAIN_COLOR_MODES
 
 
 def _add_buttons(dialog, form, section_getter=None, section_name=None, *, save=None):
@@ -151,8 +153,9 @@ class TrackerDialog(QDialog):
     algorithm with its values.
     """
 
-    def __init__(self, method: str, param_sets: dict, parent=None):
-        """``param_sets`` maps each algorithm id to its current parameters."""
+    def __init__(self, method: str, param_sets: dict, parent=None, *, workers: int = 0):
+        """``param_sets`` maps each algorithm id to its current parameters; ``workers`` is the
+        worker-process preference (0 = automatic)."""
         super().__init__(parent)
         self.setWindowTitle("Tracker")
         self._fields = {}  # algorithm id -> {param name: widget}
@@ -176,6 +179,15 @@ class TrackerDialog(QDialog):
             self._fields[algorithm.id] = fields
             self._rows[algorithm.id] = rows
             self.method.addItem(algorithm.label or algorithm.id, algorithm.id)
+        self.workers = QSpinBox()
+        self.workers.setRange(0, MAX_TRACKING_WORKERS)
+        self.workers.setSpecialValueText(f"Automatic ({default_workers()})")
+        self.workers.setValue(int(workers))
+        self.workers.setToolTip(
+            "Processes that share the tracking work of this algorithm, for large jobs. "
+            "Automatic uses half the CPU cores, at most 8; 1 uses none. "
+            "The result is the same with any number.")
+        form.addRow("Worker processes", self.workers)
         self.method.setCurrentIndex(max(0, self.method.findData(method)))
         self.method.currentIndexChanged.connect(self._show_selected)
         self._show_selected()
@@ -187,6 +199,8 @@ class TrackerDialog(QDialog):
         for method, rows in self._rows.items():
             for widget in rows:
                 self._form.setRowVisible(widget, method == selected)
+        # Only algorithms that track every point independently can share the work.
+        self._form.setRowVisible(self.workers, bool(trackers.get(selected).parallel))
         self.adjustSize()
 
     def field(self, name: str, method: str = None) -> QWidget:
@@ -203,11 +217,14 @@ class TrackerDialog(QDialog):
     def _save_defaults(self) -> None:
         method, params = self.values()
         settings.update_section(trackers.get(method).settings_section, params)
-        settings.update_section("tracking", {"method": method})
+        settings.update_section("tracking", {"method": method, "workers": self.workers.value()})
 
 
 COLOR_MODES = (("One color (green)", "uniform"), ("FB error", "fb_error"),
-               ("Displacement from reference", "displacement"))
+               ("Displacement from reference", "displacement"),
+               ("Strain Exx (horizontal)", "exx"), ("Strain Eyy (vertical)", "eyy"),
+               ("Shear strain Exy", "exy"),
+               ("Major principal strain e1", "e1"), ("Minor principal strain e2", "e2"))
 TRAIL_MODES = (("None", "none"), ("From the previous frame", "previous"),
                ("Full trajectory", "full"))
 
@@ -222,8 +239,9 @@ def _choice_box(choices, value) -> QComboBox:
 
 class DisplayDialog(QDialog):
     """Adjust how tracker markers are drawn: visibility, size, opacity, color (one color or a
-    scale by FB error / displacement), motion trails, displacement arrows, and an optional
-    green box showing the tracking window around each tracked point.
+    scale by FB error / displacement / a local strain, optionally as a filled strain map),
+    motion trails, displacement arrows, and an optional green box showing the tracking window
+    around each tracked point.
 
     Changes are applied live via the ``on_change`` callback (called with ``values()`` on every
     edit); the caller restores its snapshot if the dialog is cancelled.
@@ -252,9 +270,24 @@ class DisplayDialog(QDialog):
         self.show_roi.setChecked(bool(params["show_roi"]))
 
         self.color_by = _choice_box(COLOR_MODES, params["color_by"])
-        self.color_by.setToolTip("Color tracked points by a per-point quantity, light (small) to "
-                                 "dark (large), with a key in the image's corner. The scale is "
-                                 "fixed over the tracked range.")
+        self.color_by.setToolTip("Color tracked points by a per-point quantity, with a key in the "
+                                 "image's corner: FB error and displacement light (small) to dark "
+                                 "(large); a strain blue (negative) through gray (zero) to red "
+                                 "(positive). The scale is fixed over the tracked range.")
+        self.strain_radius = QDoubleSpinBox()
+        self.strain_radius.setRange(0.0, 10000.0)
+        self.strain_radius.setDecimals(1)
+        self.strain_radius.setSingleStep(5.0)
+        self.strain_radius.setSuffix(" px")
+        self.strain_radius.setSpecialValueText("Automatic")
+        self.strain_radius.setValue(float(params["strain_radius"]))
+        self.strain_radius.setToolTip(
+            "Radius of the strain window: the strain at a point is fitted to the points whose "
+            "reference position lies within this distance. Larger is smoother but resolves less "
+            "detail. Automatic is 2.5 times the typical point spacing.")
+        self.strain_map = QCheckBox()
+        self.strain_map.setChecked(bool(params["strain_map"]))
+        self.strain_map.setToolTip("Fill the area between the points with the strain color")
         self.trail = _choice_box(TRAIL_MODES, params["trail"])
         self.trail.setToolTip("Draw each point's path: the step from the previous frame, or "
                               "its whole trajectory from the reference frame")
@@ -278,14 +311,20 @@ class DisplayDialog(QDialog):
         form.addRow("Marker size", self._with_value_label(self.marker_size, "px"))
         form.addRow("Opacity", self._with_value_label(self.marker_opacity, "%"))
         form.addRow("Color points by", self.color_by)
+        form.addRow("Strain window radius", self.strain_radius)
+        form.addRow("Filled strain map", self.strain_map)
         form.addRow("Trails", self.trail)
         form.addRow("Displacement arrows", self.show_vectors)
         form.addRow("Arrow scale", self.vector_scale)
         form.addRow("Show window-size box", self.show_window_box)
         form.addRow("Show ROI", self.show_roi)
 
-        for widget in (self.show_markers, self.show_window_box, self.show_roi, self.show_vectors):
+        self._enable_strain_options()
+        self.color_by.currentIndexChanged.connect(self._enable_strain_options)
+        for widget in (self.show_markers, self.show_window_box, self.show_roi, self.show_vectors,
+                       self.strain_map):
             widget.toggled.connect(self._emit)
+        self.strain_radius.valueChanged.connect(self._emit)
         for slider in (self.marker_size, self.marker_opacity):
             slider.valueChanged.connect(self._emit)
         for box in (self.color_by, self.trail):
@@ -306,6 +345,11 @@ class DisplayDialog(QDialog):
         layout.addWidget(label)
         return box
 
+    def _enable_strain_options(self) -> None:
+        strain = self.color_by.currentData() in STRAIN_COLOR_MODES
+        self.strain_radius.setEnabled(strain)
+        self.strain_map.setEnabled(strain)
+
     def _emit(self) -> None:
         self._on_change(self.values())
 
@@ -320,6 +364,8 @@ class DisplayDialog(QDialog):
             trail=self.trail.currentData(),
             show_vectors=self.show_vectors.isChecked(),
             vector_scale=round(self.vector_scale.value(), 2),
+            strain_radius=round(self.strain_radius.value(), 1),
+            strain_map=self.strain_map.isChecked(),
         )
 
 

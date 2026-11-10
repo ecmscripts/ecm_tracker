@@ -77,11 +77,9 @@ class _DicPass:
 
     def _set_references(self, gray, pts, idx) -> None:
         """Cut the reference subsets of points ``idx`` around ``pts`` from ``gray``."""
-        image = np.asarray(gray, dtype=np.float32)
         frame = self._next_frame
         self._next_frame += 1
-        gx, gy = icgn.gradients(image)
-        self._frames[frame] = (image.ravel(), gx.ravel(), gy.ravel())
+        self._frames[frame] = icgn.reference_images(gray)
         centres = np.rint(pts[idx]).astype(np.intp)
         low = self.radius + icgn.GRADIENT_MARGIN
         fits = ((centres[:, 0] >= low) & (centres[:, 0] < self.width - low)
@@ -246,6 +244,7 @@ class _DicPass:
 
 class DigitalImageCorrelation(TrackingAlgorithm):
     id = "dic"
+    parallel = True  # every subset is matched on its own
     label = "Digital image correlation (DIC)"
     description = ("Subset matching by ZNCC with sub-pixel IC-GN refinement. "
                    "Quality is reported as 1 − ZNCC (0 = perfect match).")
