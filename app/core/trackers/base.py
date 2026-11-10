@@ -143,6 +143,14 @@ class TrackingAlgorithm:
         frame captured on the first call, in the returned step."""
         raise NotImplementedError
 
+    def prepare_steps(self, steps, prev_gray, cur_gray, points, alive) -> None:
+        """Optional hook of a :attr:`parallel` algorithm, called before each frame transition
+        with the steps of all chunks tracked in this process and what each is about to be
+        called with (``points[i]``, ``alive[i]`` for ``steps[i]``). An algorithm can do work
+        here that is cheaper once for all chunks than once per chunk (e.g. something that
+        processes the whole frame) and leave the outcome in the steps. It must not change any
+        point's result, and a step must also work when this was not called."""
+
 
 _registry: Dict[str, TrackingAlgorithm] = {}
 

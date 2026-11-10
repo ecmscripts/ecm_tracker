@@ -32,6 +32,15 @@ _BATCH_SAMPLES = 1 << 14
 _MIN_CONDITION = 1e-10
 
 
+def predict(prev_gray, cur_gray, points, predictor: dict):
+    """OpenCV's pyramidal LK from float32 ``points`` (k, 2) in the previous frame: positions
+    (k, 2) in the current frame and whether each was found. A point's prediction does not depend
+    on which other points are in the call."""
+    predicted, found, _ = cv2.calcOpticalFlowPyrLK(
+        prev_gray, cur_gray, points.reshape(-1, 1, 2), None, **predictor)
+    return predicted.reshape(-1, 2), found.reshape(-1)
+
+
 class _AffineLkPass:
     """One pass: per point the reference window (centre pixel, intensity statistics, inverse
     Hessian) and the shape (2x2 linear part) of its current warp."""
@@ -63,6 +72,9 @@ class _AffineLkPass:
         self.corner_dy = np.array([-1.0, -1.0, 1.0, 1.0]) * self.radius
         self.batch = max(1, _BATCH_SAMPLES // self.dx.size)
         self.center = None  # set from the pass's first frame on the first call
+        # (previous frame, current frame, predicted, found) of the points _trackable returns,
+        # left by AffineLucasKanade.prepare_steps for the next call.
+        self.shared_prediction = None
 
     # ---- state ------------------------------------------------------------------
     def _start(self, gray, pts, alive) -> None:
@@ -120,20 +132,32 @@ class _AffineLkPass:
         return image.take(flat), gx.take(flat), gy.take(flat)
 
     # ---- the step -----------------------------------------------------------------
-    def __call__(self, prev_gray, cur_gray, prev_pts, alive):
-        prev_pts = np.asarray(prev_pts, dtype=np.float64)
+    def _trackable(self, prev_gray, prev_pts, alive):
+        """Indices of the points this transition tracks (float64 ``prev_pts``); cuts the
+        reference windows on the pass's first call."""
         if self.center is None:
             self._start(prev_gray, prev_pts, alive)
+        return np.flatnonzero(np.asarray(alive, dtype=bool) & self.usable)
+
+    def _predict(self, prev_gray, cur_gray, prev_pts, idx):
+        """Pyramidal-LK positions (k, 2) of points ``idx`` in the current frame and whether each
+        was found: the prediction prepare_steps made for all chunks at once, else this chunk's."""
+        shared, self.shared_prediction = self.shared_prediction, None
+        if (shared is not None and shared[0] is prev_gray and shared[1] is cur_gray
+                and len(shared[2]) == idx.size):
+            return shared[2], shared[3]
+        return predict(prev_gray, cur_gray, prev_pts[idx].astype(np.float32), self.predictor)
+
+    def __call__(self, prev_gray, cur_gray, prev_pts, alive):
+        prev_pts = np.asarray(prev_pts, dtype=np.float64)
+        idx = self._trackable(prev_gray, prev_pts, alive)
         p = len(prev_pts)
         next_pts = prev_pts.copy()
         status = np.zeros(p, dtype=np.uint8)
         err = np.full(p, np.inf)
-        idx = np.flatnonzero(np.asarray(alive, dtype=bool) & self.usable)
         if idx.size:
-            predicted, found, _ = cv2.calcOpticalFlowPyrLK(
-                prev_gray, cur_gray, prev_pts[idx].astype(np.float32).reshape(-1, 1, 2), None,
-                **self.predictor)
-            predicted = predicted.reshape(-1, 2).astype(np.float64)
+            predicted, found = self._predict(prev_gray, cur_gray, prev_pts, idx)
+            predicted = predicted.astype(np.float64)
             # A point the predictor loses is refined from where it was.
             guess = np.where(found.reshape(-1, 1).astype(bool) & np.isfinite(predicted),
                              predicted, prev_pts[idx])
@@ -270,6 +294,24 @@ class AffineLucasKanade(TrackingAlgorithm):
 
     def start_pass(self, params: dict):
         return _AffineLkPass(self.checked(params))
+
+    def prepare_steps(self, steps, prev_gray, cur_gray, points, alive) -> None:
+        """Predict the points of all chunks with one pyramidal-LK call. OpenCV builds the
+        pyramids and derivative images of both frames on every call, which on large frames
+        costs more than tracking a chunk does."""
+        requests = []
+        for step, pts, living in zip(steps, points, alive):
+            pts = np.asarray(pts, dtype=np.float64)
+            requests.append(pts[step._trackable(prev_gray, pts, living)].astype(np.float32))
+        if not sum(len(request) for request in requests):
+            return
+        predicted, found = predict(prev_gray, cur_gray, np.concatenate(requests),
+                                   steps[0].predictor)
+        start = 0
+        for step, request in zip(steps, requests):
+            stop = start + len(request)
+            step.shared_prediction = (prev_gray, cur_gray, predicted[start:stop], found[start:stop])
+            start = stop
 
 
 register(AffineLucasKanade())

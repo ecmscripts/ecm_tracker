@@ -92,13 +92,18 @@ class _Lane:
         self.prev_pts = next_pts
 
 
-def _track_pass(get_gray, frame_order, lanes: List[_Lane], progress, total, done0):
+def _track_pass(get_gray, frame_order, lanes: List[_Lane], progress, total, done0,
+                prepare=None):
     """Advance every lane along ``frame_order`` (global indices), frame by frame, so the lanes
-    share each decoded frame. Returns the progress count, or None if cancelled."""
+    share each decoded frame. ``prepare`` is the algorithm's ``prepare_steps`` hook, called
+    before the lanes of a frame transition. Returns the progress count, or None if cancelled."""
     prev_gray = get_gray(frame_order[0])
     done = done0
     for i in range(1, len(frame_order)):
         cur_gray = get_gray(frame_order[i])
+        if prepare is not None:
+            prepare([lane.step for lane in lanes], prev_gray, cur_gray,
+                    [lane.prev_pts for lane in lanes], [lane.alive.copy() for lane in lanes])
         for lane in lanes:
             lane.advance(i, prev_gray, cur_gray)
         prev_gray = cur_gray
@@ -118,9 +123,11 @@ def track_chunks(get_gray, reference_index: int, last_index: int, seed_chunks, a
     """
     n = last_index - reference_index + 1
     total = 2 * (n - 1)
+    # One chunk needs no sharing; the hook never changes a result, so skipping it is safe.
+    prepare = getattr(algorithm, "prepare_steps", None) if len(seed_chunks) > 1 else None
     forward = [_Lane(n, seeds, algorithm.start_pass(params)) for seeds in seed_chunks]
     done = _track_pass(get_gray, list(range(reference_index, last_index + 1)), forward,
-                       progress, total, 0)
+                       progress, total, 0, prepare)
     if done is None:
         return None
     # Backward pass: seed from forward's last-frame positions, walk last -> reference. A point
@@ -132,7 +139,7 @@ def track_chunks(get_gray, reference_index: int, last_index: int, seed_chunks, a
         for lane in forward
     ]
     done = _track_pass(get_gray, list(range(last_index, reference_index - 1, -1)), backward,
-                       progress, total, done)
+                       progress, total, done, prepare)
     if done is None:
         return None
     # Reindex backward arrays from pass order (last..reference) to cut order (reference..last).

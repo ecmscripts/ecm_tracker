@@ -26,6 +26,9 @@ from app.core.image_sequence import ImageSequence
 # carries the cancel request) while no worker reports anything.
 _POLL_SECONDS = 0.05
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Environment variables that set the thread count of the numeric libraries numpy may be built on.
+_THREAD_VARIABLES = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                     "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
 
 class WorkersUnavailable(RuntimeError):
@@ -73,6 +76,11 @@ def _start_worker(job: dict):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         [_PROJECT_ROOT] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    # One worker per core is the parallelism. A threaded BLAS or OpenMP runtime would start a
+    # full thread pool in every worker, and the pools then fight over the cores: with OpenBLAS
+    # (numpy's macOS and Linux wheels) that made 7 workers ten times slower than one process.
+    for name in _THREAD_VARIABLES:
+        env[name] = "1"
     errors = tempfile.TemporaryFile()
     try:
         process = subprocess.Popen(

@@ -590,6 +590,60 @@ def test_worker_processes_give_the_single_process_result():
         raise AssertionError(f"workers={bad!r} must be rejected")
 
 
+def test_chunks_share_the_prediction_and_workers_run_single_threaded():
+    """What made chunked tracking slow: an OpenCV pyramid per chunk instead of per frame (large
+    frames), and a threaded BLAS in every worker process (ten times slower than one process on
+    macOS, where numpy's OpenBLAS starts one thread per core)."""
+    from app.core import track_workers, tracking
+    from app.core.trackers import icgn, lk_affine
+
+    seq, seeds = _speckle_sequence(), _grid_seeds()
+    params = dict(trackers.get("lk_affine").defaults, win_size=15)
+    n_chunks = -(-len(seeds) // tracking.CHUNK_POINTS)
+    calls = []
+    predict = lk_affine.predict
+
+    def counting(prev_gray, cur_gray, points, predictor):
+        calls.append(len(points))
+        return predict(prev_gray, cur_gray, points, predictor)
+
+    with patch.object(lk_affine, "predict", counting):
+        shared = track(seq, 0, 3, seeds, params, method="lk_affine")
+        assert calls == [len(seeds)] * 6  # one call per frame transition (3 forward, 3 back)
+        del calls[:]
+        # A step that was not prepared predicts its own chunk, with the same result.
+        with patch.object(lk_affine.AffineLucasKanade, "prepare_steps", lambda self, *args: None):
+            separate = track(seq, 0, 3, seeds, params, method="lk_affine")
+        assert len(calls) == 6 * n_chunks and sum(calls) == 6 * len(seeds)
+    assert _same_result(shared, separate)
+
+    # The window sums are numpy loops, not BLAS calls (which wake a thread pool each time).
+    rng = np.random.default_rng(0)
+    rx, ry = rng.random((2, 5, 49), dtype=np.float32)
+    dx, dy = rng.random((2, 49), dtype=np.float32)
+    expected = np.stack([rx.sum(axis=1), rx @ dx, rx @ dy, ry.sum(axis=1), ry @ dx, ry @ dy], axis=1)
+    with patch.object(np, "matmul", side_effect=AssertionError("BLAS product")), \
+            patch.object(np, "dot", side_effect=AssertionError("BLAS product")):
+        assert np.allclose(icgn.gradient(rx, ry, dx, dy, True), expected, rtol=1e-5)
+
+    # Every worker is started with the numeric libraries limited to one thread.
+    environment = {}
+
+    def popen(*args, **kwargs):
+        environment.update(kwargs["env"])
+        raise OSError("not started")
+
+    with patch.object(track_workers.subprocess, "Popen", popen):
+        try:
+            track_workers._start_worker({})
+        except track_workers.WorkersUnavailable:
+            pass
+        else:
+            raise AssertionError("the patched start must fail")
+    assert "OPENBLAS_NUM_THREADS" in track_workers._THREAD_VARIABLES
+    assert all(environment[name] == "1" for name in track_workers._THREAD_VARIABLES)
+
+
 def test_cancelling_stops_the_worker_processes():
     seq, seeds = _speckle_sequence(), _grid_seeds()
     params = dict(trackers.get("lk_affine").defaults, win_size=15)

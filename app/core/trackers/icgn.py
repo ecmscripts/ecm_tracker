@@ -154,12 +154,24 @@ def steepest_descent(fx, fy, dx, dy, affine: bool):
     return np.stack([fx, fy], axis=2)
 
 
+def _row_dots(matrix, vector):
+    """``matrix @ vector`` for a (k, n) matrix, without BLAS (see :func:`gradient`)."""
+    return np.einsum("pn,n->p", matrix, vector)
+
+
 def gradient(rx, ry, dx32, dy32, affine: bool):
     """Sum over each window of the steepest-descent images times the residual, from the residual
-    already multiplied by the reference gradients (``rx = fx * r``, ``ry = fy * r``)."""
+    already multiplied by the reference gradients (``rx = fx * r``, ``ry = fy * r``).
+
+    The products are ``einsum``, deliberately not ``rx @ dx32``: that is a BLAS call, and a
+    threaded BLAS (OpenBLAS in the macOS and Linux numpy wheels) wakes its whole thread pool for
+    every one of these small products. In one process that costs several times the product
+    itself; in tracking worker processes the pools of all workers fight over the cores, which
+    made tracking about ten times slower than a single process on an Apple M4.
+    """
     if affine:
-        return np.stack([rx.sum(axis=1), rx @ dx32, rx @ dy32,
-                         ry.sum(axis=1), ry @ dx32, ry @ dy32], axis=1)
+        return np.stack([rx.sum(axis=1), _row_dots(rx, dx32), _row_dots(rx, dy32),
+                         ry.sum(axis=1), _row_dots(ry, dx32), _row_dots(ry, dy32)], axis=1)
     return np.stack([rx.sum(axis=1), ry.sum(axis=1)], axis=1)
 
 
