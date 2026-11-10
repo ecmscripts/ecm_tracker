@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Desktop tool for tracking image features through a frame sequence."
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "PySide6>=6.7,<7",
+    # Not 6.11.0 / 6.11.1: QTBUG-147602 crashes on macOS 27.2 as soon as a Qt-drawn cursor
+    # (wait, resize) is set (QImage::toCGImage uses a released color space). Fixed in 6.11.2.
+    "PySide6>=6.7,<7,!=6.11.0,!=6.11.1",
     "opencv-python>=4.5,<5",
     "numpy>=1.21,<2",
     "scipy>=1.10,<2",  # used by bundled plugins (Delaunay triangulation, savemat)
