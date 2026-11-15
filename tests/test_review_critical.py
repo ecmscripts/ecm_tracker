@@ -482,6 +482,59 @@ class MtsFolderWorkSurvivesAnOlderProject(TemporaryCase):
         self.assertEqual(project_io.load_project(self.exp["root"]).material_width, 12.0)
 
 
+class UnicodeImagePaths(TemporaryCase):
+    """High finding H-1 (fixed): images in folders or files with non-ASCII names load."""
+
+    def write(self, path, image, extension=".png"):
+        import cv2
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ok, encoded = cv2.imencode(extension, image)
+        self.assertTrue(ok)
+        path.write_bytes(encoded.tobytes())  # not cv2.imwrite: it shares the ANSI path problem
+
+    def test_sequence_and_pair_in_non_ascii_folders_load(self):
+        rng = np.random.default_rng(1)
+        frames = [rng.integers(0, 255, (24, 32, 3), dtype=np.uint8) for _ in range(2)]
+        folder = self.root / "Müller_10µm" / "細胞"
+        for index, frame in enumerate(frames):
+            self.write(folder / f"bild_{index}_ä.png", frame)
+        s = Session()
+        self.assertEqual(s.open_directory(folder), 2)
+        np.testing.assert_array_equal(s.frame(1), frames[1])
+        pair = Session()
+        pair.open_image_pair(folder / "bild_0_ä.png", folder / "bild_1_ä.png")
+        self.assertEqual(pair.n_images, 2)
+
+    def test_decoding_is_unchanged_for_every_supported_format(self):
+        import cv2
+        from app.core.image_sequence import ImageSequence, _normalize_to_bgr_u8
+
+        rng = np.random.default_rng(2)
+        images = {".png": rng.integers(0, 65535, (20, 30), dtype=np.uint16),
+                  ".tif": rng.integers(0, 255, (20, 30, 3), dtype=np.uint8),
+                  ".bmp": rng.integers(0, 255, (20, 30), dtype=np.uint8),
+                  ".jpg": rng.integers(0, 255, (20, 30, 3), dtype=np.uint8)}
+        for extension, image in images.items():
+            path = self.root / "ascii" / f"frame{extension}"
+            self.write(path, image, extension)
+            expected = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)  # the previous decoder
+            sequence = ImageSequence([str(path)])
+            np.testing.assert_array_equal(sequence.load_bgr(0), _normalize_to_bgr_u8(expected))
+
+    def test_unreadable_files_raise_with_their_path(self):
+        from app.core.image_sequence import ImageSequence
+
+        empty = self.root / "leer_ü.png"
+        empty.write_bytes(b"")
+        corrupt = self.root / "kaputt_ü.png"
+        corrupt.write_bytes(b"not an image")
+        for path in (empty, corrupt, self.root / "fehlt_ü.png"):
+            with self.assertRaises(OSError) as raised:
+                ImageSequence([str(path)]).load_bgr(0)
+            self.assertIn(path.name, str(raised.exception))
+
+
 def _one_hour_east():
     from datetime import datetime
 

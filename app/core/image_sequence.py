@@ -38,6 +38,22 @@ def discover(path_or_files: Union[str, Sequence[str]]) -> List[str]:
     return files
 
 
+def _read_image(path: str):
+    """Decode an image file like ``cv2.imread(path, cv2.IMREAD_UNCHANGED)``; None if it cannot be
+    read or decoded. The bytes are read by Python because on Windows ``cv2.imread`` cannot open
+    paths with characters outside the ANSI code page (e.g. "Müller_10µm", "細胞")."""
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except (OSError, ValueError):
+        return None
+    if data.size == 0:
+        return None
+    try:
+        return cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+    except cv2.error:
+        return None
+
+
 def _normalize_to_bgr_u8(img: np.ndarray, float_scale=None) -> np.ndarray:
     """Coerce any decoded image to a 3-channel uint8 BGR array (deterministic across frames)."""
     if img.dtype == np.uint16:
@@ -108,7 +124,7 @@ class ImageSequence:
             self._cache.move_to_end(index)
             return self._cache[index]
 
-        raw = cv2.imread(self.paths[index], cv2.IMREAD_UNCHANGED)
+        raw = _read_image(self.paths[index])
         if raw is None:
             raise IOError(f"Failed to load image: {self.paths[index]}")
         try:
