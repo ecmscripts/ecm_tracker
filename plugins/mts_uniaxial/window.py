@@ -470,8 +470,11 @@ class MtsUniaxialWindow(QWidget):
     def _set_root_candidate(self, root: str) -> None:
         self._root_candidate = root
         self.root_edit.setText(root)
-        self.images_edit.setText(DEFAULT_IMAGES_SUBDIR)
-        self.sensor_edit.setText(DEFAULT_SENSOR_REL)
+        # A folder holding a project shows the files resuming it uses (the engine refuses other
+        # files for a resume); otherwise the default locations.
+        saved = self.engine.saved_inputs(root) if root else None
+        self.images_edit.setText(self._rel(saved[0]) if saved else DEFAULT_IMAGES_SUBDIR)
+        self.sensor_edit.setText(self._rel(saved[1]) if saved else DEFAULT_SENSOR_REL)
 
     def _rel(self, path: str) -> str:
         """Show a picked path relative to the current root; fall back to absolute if impossible."""

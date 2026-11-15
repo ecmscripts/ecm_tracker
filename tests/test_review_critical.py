@@ -252,6 +252,74 @@ class MtsEnergyReferenceFailsLoudly(TemporaryCase):
         self.assertEqual(st.ref_sensor_index, st.crop_start + expected)
 
 
+class MtsResumeUsesTheSelectedFiles(TemporaryCase):
+    """CR-6: resuming never silently swaps the files the user selected for the saved ones."""
+
+    def experiment(self, sensor_name="specimen.dat"):
+        import shutil
+        from tests.test_mts_uniaxial import make_mts_experiment
+        from plugins.mts_uniaxial.reference_algorithms import PREFORCE
+
+        exp = make_mts_experiment(str(self.root / "experiment"), n_frames=10)
+        if sensor_name != "specimen.dat":
+            shutil.move(exp["sensor_file"], os.path.join(exp["root"], "mts", sensor_name))
+        engine = Session().plugin("mts_uniaxial")
+        engine.load_experiment(exp["root"], sensor=f"mts/{sensor_name}", resume=False)
+        engine.detect_reference(PREFORCE, search=(20, 150), preforce=0.2)
+        return exp
+
+    def corrected_sensor(self, exp):
+        """A corrected copy of the sensor file (forces doubled), as a user would select it."""
+        with open(exp["sensor_file"], encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        rows = lines[:5]
+        for line in lines[5:]:
+            cells = line.split("\t")
+            cells[2], cells[4] = f"{float(cells[2]) * 2:.6g}", f"{float(cells[4]) * 2:.6g}"
+            rows.append("\t".join(cells))
+        path = os.path.join(exp["root"], "mts", "specimen_corrected.dat")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(rows) + "\n")
+        return path
+
+    def test_resuming_with_another_selected_sensor_file_is_refused(self):
+        from app.scripting.session import SessionError
+        from plugins.mts_uniaxial.state import Step
+
+        exp = self.experiment()
+        self.corrected_sensor(exp)
+        engine = Session().plugin("mts_uniaxial")
+        with self.assertRaises(SessionError):
+            engine.load_experiment(exp["root"], sensor="mts/specimen_corrected.dat", resume=True)
+        self.assertFalse(engine.state.done(Step.LOAD))
+        self.assertTrue(engine.load_experiment(exp["root"], sensor="mts/specimen.dat", resume=True))
+        self.assertTrue(engine.load_experiment(exp["root"], resume=True))  # the saved files
+        self.assertEqual(os.path.normcase(engine.state.sensor_file), os.path.normcase(
+            os.path.normpath(exp["sensor_file"])))
+
+    def test_project_with_a_custom_sensor_file_resumes_without_the_default_one(self):
+        exp = self.experiment(sensor_name="run1.dat")
+        engine = Session().plugin("mts_uniaxial")
+        self.assertTrue(engine.load_experiment(exp["root"], resume=True))
+        self.assertTrue(engine.state.sensor_file.endswith("run1.dat"))
+
+    def test_window_shows_the_files_a_resume_uses(self):
+        from app.plugins import PluginContext
+        from plugins.mts_uniaxial.window import MtsUniaxialWindow
+        from tests.windows import close_discarding
+        from app.gui.main_window import MainWindow
+
+        exp = self.experiment(sensor_name="run1.dat")
+        _app()
+        window = MainWindow()
+        self.addCleanup(close_discarding, window)
+        plugin = MtsUniaxialWindow(PluginContext(window, "mts_uniaxial"), window.session.plugin("mts_uniaxial"))
+        self.addCleanup(plugin.close)
+        plugin._set_root_candidate(exp["root"])
+        self.assertEqual(os.path.normpath(plugin.sensor_edit.text()), os.path.normpath("mts/run1.dat"))
+        self.assertEqual(os.path.normpath(plugin.images_edit.text()), "veddac")
+
+
 def _one_hour_east():
     from datetime import datetime
 

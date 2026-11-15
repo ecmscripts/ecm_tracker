@@ -275,23 +275,21 @@ class MtsUniaxialEngine(PluginEngine):
 
     # ================================================================== commands: load
     @command
-    def load_experiment(self, root, *, images: str = DEFAULT_IMAGES_SUBDIR,
-                        sensor: str = DEFAULT_SENSOR_REL, resume: Optional[bool] = None) -> bool:
+    def load_experiment(self, root, *, images: Optional[str] = None,
+                        sensor: Optional[str] = None, resume: Optional[bool] = None) -> bool:
         """Load an experiment: the images in acquisition-log order plus the MTS sensor stream.
 
         ``images`` (the frames + ``VDCCam.log``) and ``sensor`` (the ``.dat`` file, or a folder
-        holding one) are relative to ``root`` unless absolute. When ``root`` already holds a saved
-        project, ``resume=True`` resumes it (channel, crop, reference and tracking are restored)
+        holding one) are relative to ``root`` unless absolute; None means the saved project's
+        files when resuming, else :data:`DEFAULT_IMAGES_SUBDIR` / :data:`DEFAULT_SENSOR_REL`.
+        When ``root`` already holds a saved project, ``resume=True`` resumes it (channel, crop,
+        reference and tracking are restored; files given that are not the project's are refused)
         and ``resume=False`` starts fresh, overwriting it; ``resume=None`` then raises
         :class:`ProjectExistsError`. Returns True if a project was resumed. The specimen
         parameters (``set_specimen`` …) carry over into a fresh load."""
         root = os.fspath(root)
         if not root or not os.path.isdir(root):
             raise SessionError(f"Experiment root folder not found:\n{root}")
-        images_dir, sensor_path, log_path = self._resolve_inputs(root, images, sensor)
-        image_log = parsers.parse_image_log(log_path)
-        sensor_data = parsers.parse_sensor(sensor_path)
-        ordered = parsers.resolve_image_paths(image_log, images_dir)
         exists = self.has_project(root)
         if exists and resume is None:
             raise ProjectExistsError(
@@ -306,10 +304,33 @@ class MtsUniaxialEngine(PluginEngine):
                     "The saved project could not be resumed (its raw sensor/log files changed, or its "
                     "manifest is unreadable). Load with resume=False to start fresh and overwrite the "
                     "saved project, including any saved tracking.")
+            if images is not None or sensor is not None:
+                # Resuming restores the project's own files; never silently swap in others.
+                images_dir, sensor_path, _ = self._resolve_inputs(
+                    root, resumed.images_dir if images is None else images,
+                    resumed.sensor_file if sensor is None else sensor)
+                for given, saved, what in ((images_dir, resumed.images_dir, "images folder"),
+                                           (sensor_path, resumed.sensor_file, "sensor file")):
+                    if _path_key(given) != _path_key(saved):
+                        raise SessionError(
+                            f"The saved project uses the {what}\n{saved}\nnot the selected\n{given}\n\n"
+                            "Resume with the project's files, or start fresh (resume=False) to "
+                            "use the selected ones.")
             self._adopt_state(resumed)
             return True
+        images_dir, sensor_path, log_path = self._resolve_inputs(
+            root, DEFAULT_IMAGES_SUBDIR if images is None else images,
+            DEFAULT_SENSOR_REL if sensor is None else sensor)
+        image_log = parsers.parse_image_log(log_path)
+        sensor_data = parsers.parse_sensor(sensor_path)
+        ordered = parsers.resolve_image_paths(image_log, images_dir)
         self._fresh_load(root, images_dir, sensor_path, log_path, image_log, sensor_data, ordered)
         return False
+
+    def saved_inputs(self, root) -> Optional[Tuple[str, str]]:
+        """``(images folder, sensor file)`` a resume of the project in ``root`` uses, or None
+        when ``root`` holds no readable project (nothing is parsed)."""
+        return project_io.saved_inputs(os.fspath(root))
 
     @staticmethod
     def _resolve_inputs(root: str, images: str, sensor: str):

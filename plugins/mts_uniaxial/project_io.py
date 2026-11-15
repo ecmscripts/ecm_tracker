@@ -279,8 +279,22 @@ def restore_record(record, root: str, *, tracked: bool) -> Optional[MtsProjectSt
     return _restore(record, root, None, tracked=tracked)
 
 
-def _restore(manifest: dict, root: str, sections: Optional[dict], *, tracked: bool) -> Optional[MtsProjectState]:
-    """The state a manifest describes (``sections``: a schema-1 project's per-step files)."""
+def saved_inputs(root: str) -> Optional[tuple]:
+    """``(images_dir, sensor_file)`` the project saved in ``root`` resumes from (resolved like
+    :func:`load_project`, nothing parsed), or None without a readable project."""
+    manifest = _read_json(project_dir(root), MANIFEST)
+    if not isinstance(manifest, dict) or manifest.get("schema_version") not in (1, SCHEMA_VERSION):
+        return None
+    paths = _source_paths(manifest, root)
+    if paths is None or not all(isinstance(p, str) and p for p in paths[:2]):
+        return None
+    return paths[0], paths[1]
+
+
+def _source_paths(manifest: dict, root: str) -> Optional[tuple]:
+    """``(images_dir, sensor_file, log_path)`` of a manifest for the experiment now in ``root``:
+    root-relative where recorded, else the absolute path relocated into ``root`` when it exists
+    there, else the absolute path. None for an invalid manifest."""
     relative_paths = manifest.get("relative_paths", {})
     if not isinstance(relative_paths, dict):
         return None
@@ -299,7 +313,15 @@ def _restore(manifest: dict, root: str, sections: Optional[dict], *, tracked: bo
             if os.path.exists(relocated):
                 return relocated
         return old
-    images_dir, sensor_file, log_path = (source_path(k) for k in ("images_dir", "sensor_file", "log_path"))
+    return tuple(source_path(k) for k in ("images_dir", "sensor_file", "log_path"))
+
+
+def _restore(manifest: dict, root: str, sections: Optional[dict], *, tracked: bool) -> Optional[MtsProjectState]:
+    """The state a manifest describes (``sections``: a schema-1 project's per-step files)."""
+    paths = _source_paths(manifest, root)
+    if paths is None:
+        return None
+    images_dir, sensor_file, log_path = paths
     fingerprints = manifest.get("raw_fingerprints", {})
     if not isinstance(fingerprints, dict):
         return None
