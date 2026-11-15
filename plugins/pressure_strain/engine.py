@@ -154,12 +154,14 @@ class PressureStrainEngine(PluginEngine):
 
     # ---- projects -------------------------------------------------------------------------------
     def project_state(self) -> Optional[dict]:
-        """The loaded pressure file (absolute, and relative to the images' folder); None
-        without pressure data."""
+        """The loaded pressure file (absolute, and relative to the images' folder), its content
+        hash and how its clock lined up with the frames; None without pressure data."""
         if self._pressure is None:
             return None
         path = os.path.abspath(self._pressure.source_path)
-        state = {"version": self.STATE_VERSION, "path": path}
+        state = {"version": self.STATE_VERSION, "path": path,
+                 "sha256": self._pressure.source_sha256,
+                 "alignment_offset_s": self._alignment_offset(self._pressure, self._aligned)}
         if self.ctx.source_dir:
             try:
                 state["relative_path"] = os.path.relpath(path, self.ctx.source_dir)
@@ -167,9 +169,18 @@ class PressureStrainEngine(PluginEngine):
                 pass
         return state
 
+    @staticmethod
+    def _alignment_offset(pressure, aligned) -> float:
+        """Where the pressure log's clock sits relative to the frames' capture times (s). The
+        logger's Timestamp is local time, read in this computer's time zone; frame names in
+        epoch milliseconds are not, so this changes with the time zone of the computer."""
+        return float(pressure.clock_offset_s - aligned.image_time_s[0])
+
     def restore_project_state(self, state) -> None:
         """Load the pressure file saved with the project again (looked up next to the images
-        first, as the project may have moved)."""
+        first, as the project may have moved). Refused (the state is kept) when the file's
+        content changed or its local timestamps now land elsewhere on the frames' clock (a
+        different time zone), as the frames' pressures would silently differ."""
         if not isinstance(state, dict) or state.get("version") != self.STATE_VERSION:
             raise ValueError("The saved pressure data has an unknown format.")
         candidates = []
@@ -183,6 +194,21 @@ class PressureStrainEngine(PluginEngine):
             raise SessionError(f"The pressure file was not found: {candidates[-1] if candidates else '?'}")
         pressure = analysis.parse_pressure_csv(path)
         aligned = analysis.align_pressure_to_images(pressure, analysis.image_capture_times(self.ctx.frame_paths))
+        # Projects saved before these were recorded restore as before.
+        expected = state.get("sha256")
+        if isinstance(expected, str) and expected != pressure.source_sha256:
+            raise SessionError(
+                f"The pressure file changed since the project was saved: {path}\n"
+                "Load it again in the Pressure–Strain window to use its current content.")
+        saved = state.get("alignment_offset_s")
+        if isinstance(saved, (int, float)) and not isinstance(saved, bool):
+            shift = self._alignment_offset(pressure, aligned) - float(saved)
+            if not abs(shift) <= 1e-3:
+                raise SessionError(
+                    "The pressure log's local timestamps are read in this computer's time zone, "
+                    "which differs from the one the project was saved in: every frame's pressure "
+                    f"would move by {shift / 3600:+.2f} h. Open the project on a computer set to "
+                    "the original time zone, or load the pressure file again deliberately.")
         with self._change(self.PRESSURE):
             self._pressure, self._aligned = pressure, aligned
 

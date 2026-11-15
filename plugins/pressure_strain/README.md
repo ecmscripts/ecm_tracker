@@ -21,6 +21,10 @@ Both clocks must belong to the same computer (or to synchronized computers), and
 `Timestamp` and local-time image names are interpreted in this computer's time zone. Logger clock
 drift is not modelled; on real logs it stayed below ~0.1 s over 8.5 minutes.
 
+A project remembers the pressure file's content hash and where its clock sat relative to the
+frames. Reopening it does not restore the pressure data (with a warning) if the file changed since,
+or if this computer's time zone would move the log relative to `Image_<epoch ms>` frame names.
+
 Tracking arrays begin at the main window's reference frame, so the plugin first aligns pressure
 globally and only then slices the reference-to-last range; choosing a later reference therefore
 uses the corresponding later pressure value.

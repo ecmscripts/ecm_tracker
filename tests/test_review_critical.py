@@ -134,6 +134,88 @@ class OneProjectFilePerAnalysis(TemporaryCase):
         self.assertEqual(s.n_images, 4)
 
 
+class PressureRestoreIsVerified(TemporaryCase):
+    """CR-4: a reopened Pressure–Strain project never silently re-aligns different pressures."""
+
+    START_MS = 1_768_467_600_000  # 2026-01-15 09:00 UTC, the first frame's capture time
+
+    def pressure_project(self, local_names=False):
+        import csv
+        from datetime import datetime
+
+        images = self.root / "images"
+        paths = make_sequence(str(images), n_frames=6)
+        for index, path in enumerate(paths):  # the camera names frames by their capture time
+            stamp_ms = self.START_MS + 500 * index
+            name = (datetime.fromtimestamp(stamp_ms / 1000).strftime("Image_%Y%m%d%H%M%S")
+                    + f"{stamp_ms % 1000:03d}.png" if local_names else f"Image_{stamp_ms:016d}.png")
+            os.replace(path, images / name)
+        csv_path = self.root / "pressure.csv"
+        start = self.START_MS / 1000 - 2 * 3600  # a log running 2 h before and after the frames
+        with open(csv_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Timestamp", "Arduino_ms", "Raw_mbar"])
+            for minute in range(241):
+                stamp = datetime.fromtimestamp(start + 60 * minute).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                writer.writerow([stamp, 60000 * minute, 1000 + minute])
+        s = Session()
+        s.open_directory(images)
+        engine = s.plugin("pressure_strain")
+        engine.load_pressure(csv_path)
+        expected = engine.aligned.pressure_mbar.copy()
+        return s.save_project(images / "pressure.ecmproj"), csv_path, expected
+
+    def reopen(self, project):
+        s = Session()
+        warnings = []
+        s.plugins.set_handlers(warning=lambda plugin_id, message: warnings.append(message))
+        s.open_project(project)
+        return s.plugin("pressure_strain"), warnings
+
+    def test_unchanged_pressure_file_restores_the_same_pressures(self):
+        project, _, expected = self.pressure_project()
+        engine, warnings = self.reopen(project)
+        self.assertEqual(warnings, [])
+        np.testing.assert_array_equal(engine.aligned.pressure_mbar, expected)
+
+    def test_changed_pressure_file_is_refused(self):
+        project, csv_path, _ = self.pressure_project()
+        text = csv_path.read_text(encoding="utf-8").replace(",1100\n", ",1999\n")
+        csv_path.write_text(text, encoding="utf-8")  # one sample corrected after saving
+        engine, warnings = self.reopen(project)
+        self.assertFalse(engine.has_pressure)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("changed", warnings[0])
+
+    def test_pressure_log_read_in_another_time_zone_is_refused(self):
+        project, _, _ = self.pressure_project()
+        with patch("plugins.pressure_strain.analysis.datetime", _OneHourEastDatetime):
+            engine, warnings = self.reopen(project)
+        self.assertFalse(engine.has_pressure, "the frames' pressures moved by one hour")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("time zone", warnings[0])
+
+    def test_local_time_frame_names_follow_the_time_zone_with_the_log(self):
+        project, _, expected = self.pressure_project(local_names=True)
+        with patch("plugins.pressure_strain.analysis.datetime", _OneHourEastDatetime):
+            engine, warnings = self.reopen(project)
+        self.assertEqual(warnings, [])
+        np.testing.assert_array_equal(engine.aligned.pressure_mbar, expected)
+
+
+def _one_hour_east():
+    from datetime import datetime
+
+    class OneHourEast(datetime):
+        """Local wall-clock times as read on a computer one time zone further east."""
+
+        def timestamp(self):
+            return super().timestamp() - 3600.0
+
+    return OneHourEast
+
+
+_OneHourEastDatetime = _one_hour_east()
 _APP = None
 
 
