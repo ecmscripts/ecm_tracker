@@ -134,5 +134,65 @@ class OneProjectFilePerAnalysis(TemporaryCase):
         self.assertEqual(s.n_images, 4)
 
 
+_APP = None
+
+
+def _app():
+    """The headless QApplication, kept referenced (an unreferenced one is garbage collected)."""
+    global _APP
+    from PySide6.QtWidgets import QApplication
+
+    _APP = QApplication.instance() or QApplication([])
+    return _APP
+
+
+class GuiCase(TemporaryCase):
+    def window(self, name="images"):
+        from app.gui.main_window import MainWindow
+        from tests.windows import close_discarding
+
+        app = _app()
+        window = MainWindow()
+        self.addCleanup(close_discarding, window)
+        window.resize(1000, 700)
+        window.show()
+        app.processEvents()
+        window.session.open_directory(self.folder(name), new_analysis=True)
+        app.processEvents()
+        return window
+
+
+class CanvasDoubleClick(GuiCase):
+    """CR-3: one double-click applies the active point tool once."""
+
+    def double_click(self, window, x, y):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        canvas = window.canvas
+        canvas.repaint()
+        position = canvas.mapTo(window, canvas.image_to_screen(x, y).toPoint())
+        # Through the platform layer, so Qt synthesizes the double-click as for a real mouse.
+        QTest.mouseDClick(window.windowHandle(), Qt.MouseButton.LeftButton,
+                          Qt.KeyboardModifier.NoModifier, position)
+        _app().processEvents()
+
+    def test_add_and_delete_tools_act_once_per_double_click(self):
+        window = self.window()
+        s = window.session
+        s.set_roi_rectangle(100, 80, 140, 120)
+        s.detect_grid(spacing_x=3, spacing_y=3)
+        _app().processEvents()
+        window.add_points_action.setChecked(True)
+        before = s.n_seeds
+        self.double_click(window, 200.0, 60.0)
+        self.assertEqual(s.n_seeds, before + 1, "one double-click added duplicate seeds")
+        window.delete_points_action.setChecked(True)
+        target = s.seeds[len(s.seeds) // 2]
+        before = s.n_seeds
+        self.double_click(window, float(target[0]), float(target[1]))
+        self.assertEqual(s.n_seeds, before - 1, "one double-click deleted a neighbouring seed too")
+
+
 if __name__ == "__main__":
     unittest.main()

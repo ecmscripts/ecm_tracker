@@ -303,6 +303,11 @@ class CanvasView(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:
         self.reset_view()
+        if self._interaction is not None:
+            # Qt's default handler delivers the second click of a double-click as another press:
+            # the active tool would act twice at one spot (a duplicate seed, a deleted neighbour).
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:
