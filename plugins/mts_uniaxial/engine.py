@@ -84,6 +84,14 @@ def _fmt_cell(key, val) -> str:
     return "nan" if not np.isfinite(v) else f"{v:.6g}"
 
 
+_FOREIGN_FOLDER_TEXT = (
+    "The MTS project in {folder} holds a different state of this experiment than this analysis "
+    "(e.g. work done there after this project was saved). This analysis leaves that folder "
+    "untouched: its MTS steps (sync, crop, reference) and exports cannot be changed here. To "
+    "continue the folder's work, load the experiment in the MTS Uniaxial window and resume it; "
+    "to replace it, load it and start fresh.")
+
+
 def _energy_fit_index(displacement, force) -> int:
     """The elastic-energy reference of a search window: the unchanged fit of
     :func:`~.reference_algorithms.elastic_energy_minimum`, without that function's fallback to
@@ -428,6 +436,7 @@ class MtsUniaxialEngine(PluginEngine):
         """Force signal: clamp ``"A"``, clamp ``"B"`` or their ``"average"``. Invalidates the
         reference (displacement is always clamp A + clamp B)."""
         st = self._require(Step.LOAD)
+        self._require_own_folder()
         if channel not in sync.FORCE_CHANNELS:
             raise ValueError(f"Force channel must be one of {', '.join(sync.FORCE_CHANNELS)}, got {channel!r}")
         if channel != st.force_channel:
@@ -438,6 +447,7 @@ class MtsUniaxialEngine(PluginEngine):
         """Temporal offset in ms added to the sensor timeline (positive = the sensor recorded later
         than the images). Invalidates the reference."""
         st = self._require(Step.LOAD)
+        self._require_own_folder()
         offset_ms = require_float(offset_ms, "offset_ms")
         if offset_ms != st.offset_ms:
             self._change_sync(st.force_channel, offset_ms)
@@ -458,6 +468,7 @@ class MtsUniaxialEngine(PluginEngine):
     def set_crop(self, start: int, end: int) -> None:
         """Experiment window: first and last sensor sample (inclusive). Invalidates the reference."""
         st = self._require(Step.LOAD)
+        self._require_own_folder()
         start, end = require_int(start, "start"), require_int(end, "end")
         n = st.sensor.n_samples
         if not 0 <= start <= end < n:
@@ -485,6 +496,7 @@ class MtsUniaxialEngine(PluginEngine):
         default: the whole crop). ``preforce`` is the threshold (N) of ``"Set preforce"``.
         Displacement and force are zeroed at the reference frame."""
         st = self._require(Step.CROP)
+        self._require_own_folder()
         fn = REGISTRY.get(algorithm)
         if fn is None:
             raise ValueError(f"Unknown reference algorithm {algorithm!r}. Available: {', '.join(REGISTRY)}")
@@ -529,6 +541,7 @@ class MtsUniaxialEngine(PluginEngine):
         """Set the reference frame by hand (global index); the last frame stays at the crop end
         (or the current last frame). Sets the core's tracked range. Returns the frame."""
         st = self._require(Step.CROP)
+        self._require_own_folder()
         frame = require_int(frame, "frame")
         if not 0 <= frame < st.image_log.n_images:
             raise IndexError(f"Reference frame must be in 0..{st.image_log.n_images - 1}, got {frame}")
@@ -659,6 +672,7 @@ class MtsUniaxialEngine(PluginEngine):
         interpolated, zeroed displacement and force into a new export generation of the project
         folder. Returns the written paths."""
         st, ctx = self._require_tracked()
+        self._require_own_folder()
         coords = ctx.coords(active_only=True)
         if coords is None or coords.shape[1] == 0:
             raise SessionError("There are no active points to export.")
@@ -692,6 +706,7 @@ class MtsUniaxialEngine(PluginEngine):
         for an incompressible material); ``frame_global``, ``time_s`` and ``in_range`` are always
         written, followed by the fit diagnostics."""
         st, ctx = self._require_tracked()
+        self._require_own_folder()
         if columns is None:
             selected = set(self.default_measures())
         else:
@@ -775,9 +790,14 @@ class MtsUniaxialEngine(PluginEngine):
                 ctx.reference_index, ctx.last_index):
             st.invalidate_from(Step.REFERENCE)  # the tracked range no longer is the reference's
         st.trackers_persisted = not st.done(Step.TRACK)  # the project holds the tracking
+        # The folder may hold another state of the experiment (e.g. newer work saved only there):
+        # this analysis then must not overwrite or delete any of it.
+        st.folder_foreign = project_io.folder_holds_other_state(state, st.root)
         with self._change(self.PROJECT):
             self._set_state(st)
         ctx.status("Restored the MTS Uniaxial experiment saved with this project.")
+        if st.folder_foreign:
+            ctx.warn(_FOREIGN_FOLDER_TEXT.format(folder=project_io.project_dir(st.root)))
 
     # ================================================================== host changes
     def on_session_changed(self, kinds) -> None:
@@ -832,6 +852,9 @@ class MtsUniaxialEngine(PluginEngine):
     def _persist_trackers(self) -> None:
         """Atomically persist the live core result/mask or degrade to REFERENCE on failure."""
         st = self.state
+        if st.folder_foreign:  # the analysis's project holds the tracking; the folder is not ours
+            st.completed_through = int(Step.TRACK)
+            return
         path = os.path.join(project_io.project_dir(st.root), "trackers.npz")
         try:
             with self.ctx.session.save_trackers_transaction(path):
@@ -851,6 +874,11 @@ class MtsUniaxialEngine(PluginEngine):
     def _wipe_artifacts(self, root, filenames) -> None:
         if not root:
             return
+        if root == self.state.root:
+            if self.state.folder_foreign:
+                return  # another state of the experiment: nothing there is this analysis's
+            if not self.state.trackers_persisted:  # the folder's trackers.npz is not this tracking
+                filenames = [name for name in filenames if name != "trackers.npz"]
         # Commit invalidation first: failed deletion must never revive stale progress.
         if root == self.state.root:
             try:
@@ -874,6 +902,13 @@ class MtsUniaxialEngine(PluginEngine):
         if not self.state.done(step):
             raise SessionError(self._REQUIREMENTS[step])
         return self.state
+
+    def _require_own_folder(self) -> None:
+        """SessionError while the experiment folder holds another state of the experiment
+        (``MtsProjectState.folder_foreign``): steps and exports write there."""
+        if self.state.folder_foreign:
+            raise SessionError(_FOREIGN_FOLDER_TEXT.format(
+                folder=project_io.project_dir(self.state.root)))
 
     def _require_tracked(self):
         st = self._require(Step.REFERENCE)

@@ -134,7 +134,42 @@ def _manifest_dict(state: MtsProjectState) -> dict:
     }
 
 
+class ForeignFolderError(OSError):
+    """The experiment folder's project belongs to another state of the experiment (see
+    ``MtsProjectState.folder_foreign``); nothing is written there."""
+
+
+def _check_own_folder(state: MtsProjectState) -> None:
+    if state.folder_foreign:
+        raise ForeignFolderError(
+            f"The MTS project in {project_dir(state.root)} holds a different state of this "
+            "experiment than this analysis; it was left untouched.")
+
+
+# The manifest entries that make up the analysis of an experiment (not its file locations,
+# progress or provenance notes): two records differing in one of them describe different work.
+_ANALYSIS_KEYS = (
+    "raw_fingerprints", "force_channel", "offset_ms", "crop_start", "crop_end", "ref_algorithm",
+    "ref_sensor_index", "ref_image_global", "last_image_global", "zero_disp", "zero_force",
+    "reference_parameters", "material_width", "material_thickness", "incompressible",
+    "force_basis", "loading_axis_deg",
+)
+
+
+def folder_holds_other_state(record: dict, root: str) -> bool:
+    """True if the MTS project in ``root``'s folder describes the experiment differently from
+    ``record`` (a :func:`project_record`), e.g. newer work saved only in the folder; also for an
+    unreadable folder manifest, which cannot be compared. False without a folder project."""
+    if not os.path.exists(os.path.join(project_dir(root), MANIFEST)):
+        return False
+    manifest = _read_json(project_dir(root), MANIFEST)
+    if not isinstance(manifest, dict):
+        return True
+    return any(manifest.get(key) != record.get(key) for key in _ANALYSIS_KEYS)
+
+
 def save_manifest(state: MtsProjectState) -> None:
+    _check_own_folder(state)
     data = _manifest_dict(state)
     if not state.trackers_persisted:  # the folder's trackers.npz is not this tracking
         data["completed_through"] = min(data["completed_through"], int(Step.REFERENCE))
@@ -157,6 +192,7 @@ def project_record(state: MtsProjectState) -> dict:
 
 def save_load(state: MtsProjectState) -> None:
     """Write the LOAD snapshots (image log + raw sensor) and the manifest."""
+    _check_own_folder(state)
     state.raw_fingerprints = {k: _fingerprint(getattr(state, k)) for k in ("sensor_file", "log_path")}
     pdir = project_dir(state.root)
     _ensure(pdir)
@@ -175,18 +211,21 @@ def save_load(state: MtsProjectState) -> None:
 
 
 def save_channel(state: MtsProjectState) -> None:
+    _check_own_folder(state)
     _write_json(project_dir(state.root), "sync_params.json",
                 {"force_channel": state.force_channel, "offset_ms": state.offset_ms})
     save_manifest(state)
 
 
 def save_crop(state: MtsProjectState) -> None:
+    _check_own_folder(state)
     _write_json(project_dir(state.root), "crop.json",
                 {"crop_start": state.crop_start, "crop_end": state.crop_end})
     save_manifest(state)
 
 
 def save_reference(state: MtsProjectState) -> None:
+    _check_own_folder(state)
     _write_json(project_dir(state.root), "reference.json", {
         "ref_algorithm": state.ref_algorithm,
         "ref_sensor_index": state.ref_sensor_index,
@@ -201,6 +240,7 @@ def save_reference(state: MtsProjectState) -> None:
 def save_export(state: MtsProjectState, coords: np.ndarray, point_ids: np.ndarray,
                 aligned_rows: List[list]) -> List[str]:
     """Write the EXPORT artifacts; return the absolute paths written."""
+    _check_own_folder(state)
     pdir = project_dir(state.root)
     _ensure(pdir)
     generation = "export-" + uuid.uuid4().hex
@@ -236,6 +276,7 @@ def save_measures(state: MtsProjectState, header: List[str], rows: List[list]) -
     ``rows`` are pre-formatted (the window decides column selection + number formatting). The file
     is owned by the EXPORT step, so it is wiped alongside the aligned data when tracking changes.
     """
+    _check_own_folder(state)
     pdir = project_dir(state.root)
     _ensure(pdir)
     path = os.path.join(pdir, "measures.csv")

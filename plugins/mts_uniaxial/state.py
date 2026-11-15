@@ -90,6 +90,10 @@ class MtsProjectState:
     # was restored from an ECM Tracker project and the tracking was not persisted since. The
     # folder's manifest then advertises no more than REFERENCE (it never pairs with stale tracks).
     trackers_persisted: bool = True
+    # True while the experiment folder's MTS project describes another state of this experiment
+    # than the one restored from an ECM Tracker project (e.g. newer work done in the folder):
+    # nothing in that folder is written or deleted then, and exports, which go there, are refused.
+    folder_foreign: bool = False
 
     @property
     def reference_area_mm2(self) -> float:

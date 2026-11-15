@@ -101,7 +101,14 @@ fingerprints and the project's images (the experiment folder is looked up next t
 first, so a moved folder still opens); otherwise the app warns and keeps the saved experiment in
 the project. Restoring writes nothing to the project folder. Until the restored tracking is next
 persisted there, the folder's `manifest.json` advertises no more than the reference step, so a
-folder resume never pairs it with an older `trackers.npz`.
+folder resume never pairs it with an older `trackers.npz`, and that `trackers.npz` (which this
+analysis did not write) is never deleted.
+
+If the folder's project describes a different state of the experiment (for example work done in
+the folder after the `.ecmproj` was saved), the app warns and the restored analysis leaves the
+folder untouched: its sync, crop and reference steps and the exports are refused (they write
+there), while specimen parameters and the core tracking stay changeable in the `.ecmproj`. Load
+the experiment in the MTS window to resume the folder's project or to start fresh.
 
 ## Integrity: downstream wipe
 

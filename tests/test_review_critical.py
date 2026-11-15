@@ -408,6 +408,80 @@ class MtsWindowNeverDestroysByAccident(TemporaryCase):
         self.assertEqual(self.saved_files(exp), {"trackers.npz": True, "reference.json": True})
 
 
+class MtsFolderWorkSurvivesAnOlderProject(TemporaryCase):
+    """CR-9: an analysis restored from an older .ecmproj never overwrites or deletes the newer
+    MTS work kept in the experiment folder."""
+
+    def setUp(self):
+        super().setUp()
+        from tests.test_mts_uniaxial import make_mts_experiment
+        from plugins.mts_uniaxial.reference_algorithms import PREFORCE
+
+        self.exp = make_mts_experiment(str(self.root / "experiment"), n_frames=10)
+        root = self.exp["root"]
+        older = Session()  # A: tracked and saved as an ECM Tracker project
+        engine = older.plugin("mts_uniaxial")
+        engine.load_experiment(root, resume=False)
+        engine.detect_reference(PREFORCE, search=(20, 150), preforce=0.2)
+        older.set_roi_rectangle(60, 50, 240, 180)
+        older.detect_corners(maxCorners=60)
+        older.track()
+        self.project = older.save_project(older.default_project_path())
+        newer = Session()  # B: later work in the folder project only (never saved as .ecmproj)
+        engine = newer.plugin("mts_uniaxial")
+        engine.load_experiment(root, resume=True)
+        engine.set_crop(30, engine.state.sensor.n_samples - 40)
+        engine.set_reference(4)
+        newer.set_roi_rectangle(60, 50, 240, 180)
+        newer.detect_corners(maxCorners=60)
+        newer.track()
+
+    def folder(self):
+        from plugins.mts_uniaxial import project_io
+
+        folder = project_io.project_dir(self.exp["root"])
+        with open(os.path.join(folder, project_io.MANIFEST), encoding="utf-8") as handle:
+            manifest = handle.read()
+        trackers = os.path.join(folder, "trackers.npz")
+        with open(trackers, "rb") as handle:
+            return manifest, handle.read()
+
+    def test_older_project_leaves_the_folder_project_untouched(self):
+        from app.scripting.session import SessionError
+
+        before = self.folder()
+        s = Session()
+        warnings = []
+        s.plugins.set_handlers(warning=lambda plugin_id, message: warnings.append(message))
+        s.open_project(self.project)
+        engine = s.plugin("mts_uniaxial")
+        self.assertEqual(len(warnings), 1, "the user is told the folder is left alone")
+        engine.set_specimen(11.0, 0.5)  # a parameter: kept in this analysis only
+        self.assertEqual(engine.state.material_width, 11.0)
+        with self.assertRaises(SessionError):  # steps and exports would write into the folder
+            engine.set_offset(5.0)
+        with self.assertRaises(SessionError):
+            engine.export_measures()
+        s.detect_corners(maxCorners=40)  # discards A's result: the folder's B tracking stays
+        self.assertEqual(self.folder(), before)
+
+    def test_project_matching_the_folder_still_writes_to_it(self):
+        from plugins.mts_uniaxial import project_io
+
+        s = Session()  # B is resumed and saved: the folder project is this analysis's own
+        engine = s.plugin("mts_uniaxial")
+        engine.load_experiment(self.exp["root"], resume=True)
+        project = s.save_project(self.root / "newer.ecmproj")
+        reopened = Session()
+        warnings = []
+        reopened.plugins.set_handlers(warning=lambda plugin_id, message: warnings.append(message))
+        reopened.open_project(project)
+        engine = reopened.plugin("mts_uniaxial")
+        self.assertEqual(warnings, [])
+        engine.set_specimen(12.0, 0.5)
+        self.assertEqual(project_io.load_project(self.exp["root"]).material_width, 12.0)
+
+
 def _one_hour_east():
     from datetime import datetime
 
