@@ -385,6 +385,28 @@ class MtsWindowNeverDestroysByAccident(TemporaryCase):
         self.assertTrue(window.session.has_result)
         self.assertTrue(plugin.engine.state.done(Step.TRACK))
 
+    def test_scrolling_the_window_over_its_fields_changes_nothing(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtWidgets import QApplication
+
+        window, plugin, exp = self.tracked_experiment()
+        st = plugin.engine.state
+        before = (st.ref_image_global, st.force_channel, st.crop_start, st.crop_end, st.offset_ms)
+        # One notch over each field, as when scrolling the long panel with the mouse wheel.
+        for widget in (plugin.ref_spin, plugin.force_box, plugin.crop_lo, plugin.crop_hi):
+            for notches in (1, -1):
+                position = QPointF(widget.width() / 2, widget.height() / 2)
+                event = QWheelEvent(position, QPointF(widget.mapToGlobal(position.toPoint())),
+                                    QPoint(0, 0), QPoint(0, 120 * notches), Qt.MouseButton.NoButton,
+                                    Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+                QApplication.sendEvent(widget, event)
+                _app().processEvents()
+        self.assertEqual((st.ref_image_global, st.force_channel, st.crop_start, st.crop_end,
+                          st.offset_ms), before)
+        self.assertTrue(window.session.has_result)
+        self.assertEqual(self.saved_files(exp), {"trackers.npz": True, "reference.json": True})
+
 
 def _one_hour_east():
     from datetime import datetime

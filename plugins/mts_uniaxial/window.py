@@ -16,9 +16,11 @@ from __future__ import annotations
 import os
 
 import numpy as np
-from PySide6.QtCore import QLocale, Qt
+from PySide6.QtCore import QEvent, QLocale, Qt
 from PySide6.QtGui import QBrush, QColor, QDoubleValidator, QPen
 from PySide6.QtWidgets import (
+    QAbstractSlider,
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -93,6 +95,14 @@ class MtsUniaxialWindow(QWidget):
         outer.addWidget(self._build_export_section())
         outer.addStretch(1)
 
+        # A wheel turned to scroll this long panel must not change the fields it passes over (a
+        # reference, crop bound or force channel each discard results): they take the wheel only
+        # once they have keyboard focus, otherwise the panel scrolls.
+        for kind in (QAbstractSpinBox, QAbstractSlider, QComboBox):
+            for widget in content.findChildren(kind):
+                widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                widget.installEventFilter(self)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(content)
@@ -113,6 +123,13 @@ class MtsUniaxialWindow(QWidget):
     def state(self):
         """The engine's project state (read-only)."""
         return self.engine.state
+
+    def eventFilter(self, watched, event) -> bool:
+        if (event.type() == QEvent.Type.Wheel and not watched.hasFocus()
+                and isinstance(watched, (QAbstractSpinBox, QAbstractSlider, QComboBox))):
+            event.ignore()  # passed on to the scroll area, which scrolls the panel
+            return True
+        return super().eventFilter(watched, event)
 
     # ----------------------------------------------------------------- section builders
     def _build_load_section(self) -> QGroupBox:
