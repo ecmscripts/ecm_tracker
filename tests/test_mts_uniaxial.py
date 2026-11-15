@@ -803,6 +803,8 @@ def test_failed_resume_never_wipes_saved_tracking():
 
 
 def test_resume_tears_down_previous_experiment_views():
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
     w = _main_window()
     win = _plugin_window(w)
     d = tempfile.mkdtemp(prefix="mts_")
@@ -812,7 +814,10 @@ def test_resume_tears_down_previous_experiment_views():
     win._on_load()
     win._on_detect_reference()
     win._set_root_candidate(exp_a["root"])  # A: tracked, with kinematics and a plot window open
-    win._on_load()
+    # B's experiment setup is unsaved work of the analysis (its folder keeps it for resuming).
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard) as asked:
+        win._on_load()
+    assert asked.call_count == 1
     win._on_detect_reference()
     _track_in_app(w)
     assert win.engine.kinematics() is not None

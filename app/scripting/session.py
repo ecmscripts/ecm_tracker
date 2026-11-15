@@ -411,9 +411,24 @@ class Session:
         previous, self._origin = self._origin, engine
         try:
             with self._change(PROJECT):
-                self.state.touch_settings()
+                self.state.touch_plugin_state()
         finally:
             self._origin = previous
+
+    def _plugin_state_outside_trackers(self) -> bool:
+        """Whether the analysis holds plugin project state that a tracker file cannot store:
+        the state of any plugin except the one whose command is running (an engine that writes
+        a tracker file as part of its own saved record, like MTS Uniaxial, persists its state
+        itself). Such an analysis is not saved by writing or loading a tracker file."""
+        try:
+            states = self._plugin_project_states()
+        except SessionError:
+            return True  # a state that cannot be read cannot be known to be saved
+        owner = None
+        if self._origin is not None and self._plugins is not None:
+            owner = next((plugin_id for plugin_id, engine in self._plugins._engines.items()
+                          if engine is self._origin), None)
+        return any(plugin_id != owner for plugin_id in states)
 
     def _mark_saved(self) -> None:
         """The live state is the saved one now, the plugins' states as they are included (an
@@ -1381,7 +1396,8 @@ class Session:
     def save_trackers(self, path) -> str:
         """Save seeds, ROI, range, parameters and (if tracked) the full result + mask to one
         ``.npz``; returns the written path. Without an open project file this marks the session
-        saved (with one, the project is the document: see :meth:`save_project`)."""
+        saved (with one, the project is the document: see :meth:`save_project`), unless plugins
+        keep project state a tracker file cannot hold (e.g. affine zones)."""
         with self.save_trackers_transaction(path) as written:
             return written
 
@@ -1399,7 +1415,8 @@ class Session:
         written = tracker_io.save_trackers(path, **self._tracker_snapshot())
         key, entry = self._content_key(), self._active_entry()
         yield written
-        if s.project_path is None and self._active_entry() is entry and self._content_key() == key:
+        if (s.project_path is None and self._active_entry() is entry and self._content_key() == key
+                and not self._plugin_state_outside_trackers()):
             with self._change(PROJECT, WORKSPACE):
                 self._mark_saved()
                 self._drop_scratch(entry)  # its recovery copy is obsolete
@@ -1412,7 +1429,8 @@ class Session:
         self._require_sequence()
         bundle = tracker_io.load_trackers(path)
         self._check_bundle(bundle, s.sequence, expected_range)
-        self._apply_bundle(bundle, self._bundle_result(bundle), saved=s.project_path is None)
+        saved = s.project_path is None and not self._plugin_state_outside_trackers()
+        self._apply_bundle(bundle, self._bundle_result(bundle), saved=saved)
         return bundle
 
     @staticmethod

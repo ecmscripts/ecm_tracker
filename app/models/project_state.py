@@ -171,6 +171,13 @@ class ProjectState:
         in projects)."""
         self.settings_revision += 1
 
+    def touch_plugin_state(self) -> None:
+        """A plugin's project state changed. It is saved in projects like the parameters, but
+        it is also work worth keeping before there are seeds (affine zones, a loaded pressure
+        file), so from now on a change of the document is unsaved work."""
+        self.touch_settings()
+        self._has_document_work = True
+
     @property
     def _has_work(self) -> bool:
         return (self.features is not None and len(self.features) > 0) or self.result is not None
