@@ -203,6 +203,55 @@ class PressureRestoreIsVerified(TemporaryCase):
         np.testing.assert_array_equal(engine.aligned.pressure_mbar, expected)
 
 
+class MtsEnergyReferenceFailsLoudly(TemporaryCase):
+    """CR-5: a failed elastic-energy fit is an error, not a reference at the window's start."""
+
+    def experiment(self, hold=0):
+        from tests.test_mts_uniaxial import _write_sensor, make_mts_experiment
+
+        exp = make_mts_experiment(str(self.root / "experiment"), n_frames=10)
+        if hold:  # the crop begins with a displacement hold before the loading ramp
+            k = 520
+            ramp = np.linspace(0.0, 2.0, k - hold)
+            u = np.concatenate([np.zeros(hold), ramp])
+            f = np.concatenate([np.zeros(hold), np.maximum(0.0, 3.0 * (ramp - 0.5))])
+            _write_sensor(exp["sensor_file"], [np.linspace(0.0, 0.9, k), u, f, np.zeros(k), f],
+                          ["Time", "Achse-2 Weg", "Achse-2 Kraft Filter", "Achse-4 Weg",
+                           "Achse-4 Kraft Filter"], ["Sec", "mm", "N", "mm", "N"])
+        engine = Session().plugin("mts_uniaxial")
+        engine.load_experiment(exp["root"], resume=False)
+        return engine
+
+    def test_failed_fit_is_reported_and_sets_no_reference(self):
+        import warnings
+        from app.scripting.session import SessionError
+        from plugins.mts_uniaxial.reference_algorithms import ELASTIC_ENERGY
+        from plugins.mts_uniaxial.state import Step
+
+        engine = self.experiment(hold=120)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with self.assertRaises(SessionError):
+                engine.detect_reference(ELASTIC_ENERGY)  # default search window = whole crop
+        self.assertFalse(engine.state.done(Step.REFERENCE))
+        self.assertIsNone(engine.state.ref_sensor_index)
+
+    def test_successful_fit_gives_the_same_reference_as_before(self):
+        import warnings
+        from plugins.mts_uniaxial import sync
+        from plugins.mts_uniaxial.reference_algorithms import ELASTIC_ENERGY, elastic_energy_minimum
+
+        engine = self.experiment()
+        st = engine.state
+        disp = sync.composite_displacement(st.sensor)[st.crop_start:st.crop_end + 1]
+        force = sync.composite_force(st.sensor, st.force_channel)[st.crop_start:st.crop_end + 1]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            expected = elastic_energy_minimum(disp, force)
+            engine.detect_reference(ELASTIC_ENERGY)
+        self.assertEqual(st.ref_sensor_index, st.crop_start + expected)
+
+
 def _one_hour_east():
     from datetime import datetime
 

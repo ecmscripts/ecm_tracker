@@ -30,7 +30,7 @@ from app.plugins import (
 from app.plugins.analysis import ransac_parameters
 
 from . import kinematics, parsers, project_io, sync
-from .reference_algorithms import ELASTIC_ENERGY, PREFORCE, REGISTRY
+from .reference_algorithms import ELASTIC_ENERGY, PREFORCE, REGISTRY, _elastic_energy_index, elastic_energy_minimum
 from .state import STEP_ARTIFACTS, MtsProjectState, Step
 
 DEFAULT_IMAGES_SUBDIR = "veddac"
@@ -82,6 +82,25 @@ def _fmt_cell(key, val) -> str:
         return str(int(val))
     v = float(val)
     return "nan" if not np.isfinite(v) else f"{v:.6g}"
+
+
+def _energy_fit_index(displacement, force) -> int:
+    """The elastic-energy reference of a search window: the unchanged fit of
+    :func:`~.reference_algorithms.elastic_energy_minimum`, without that function's fallback to
+    index 0 (too few samples, failed or degenerate fit), which would silently zero every
+    quantity at the window's first sample. Raises SessionError instead."""
+    u = np.asarray(displacement, dtype=float)
+    f = np.asarray(force, dtype=float)
+    if u.size < 20:
+        raise SessionError("The elastic-energy fit needs at least 20 sensor samples in the "
+                           "search window.")
+    try:
+        return int(_elastic_energy_index(u, f))
+    except (ValueError, RuntimeError, FloatingPointError) as exc:
+        raise SessionError(
+            f"The elastic-energy fit failed in this search window ({exc}). Limit the search "
+            "window to the loading ramp (e.g. exclude a displacement hold at its start), or "
+            "use another reference method.") from exc
 
 
 class MtsUniaxialEngine(PluginEngine):
@@ -458,8 +477,9 @@ class MtsUniaxialEngine(PluginEngine):
         sen = st.sensor
         disp = sync.composite_displacement(sen)[lo:hi + 1]
         force = sync.composite_force(sen, st.force_channel)[lo:hi + 1]
-        # Keep the published-in-preparation energy method exactly as implemented.
-        # Other methods can distinguish failed detection from a genuine first-sample result.
+        # Keep the published-in-preparation energy method exactly as implemented (its own
+        # failures are reported by _energy_fit_index). Other methods can distinguish failed
+        # detection from a genuine first-sample result.
         if algorithm != ELASTIC_ENERGY:
             if disp.size < 3 or not np.isfinite(disp).all() or not np.isfinite(force).all():
                 raise SessionError("Reference search needs at least three finite samples.")
@@ -472,7 +492,10 @@ class MtsUniaxialEngine(PluginEngine):
             if algorithm.startswith("Force-displacement knee") and (np.ptp(disp) == 0 or np.ptp(force) == 0):
                 raise SessionError("The reference window has no identifiable knee.")
         # local index within the sub-window -> absolute sensor index -> nearest global image frame.
-        local = int(fn(disp, force, preforce) if algorithm == PREFORCE else fn(disp, force))
+        if fn is elastic_energy_minimum:
+            local = _energy_fit_index(disp, force)
+        else:
+            local = int(fn(disp, force, preforce) if algorithm == PREFORCE else fn(disp, force))
         abs_idx = lo + max(0, min(local, hi - lo))
         last_idx = self.sensor_to_image(st.crop_end)  # last frame is the crop end, not the sub-window
         ref_idx = self.sensor_to_image(abs_idx)
