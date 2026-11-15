@@ -1525,6 +1525,19 @@ class Session:
             manifest["plugins"] = plugins
         return manifest
 
+    def _claim_project(self, path, entry) -> None:
+        """SessionError if project file ``path`` belongs to an open analysis other than ``entry``
+        (None: a new one): two analyses bound to one file would show each other's data and
+        overwrite each other's saves."""
+        target = os.path.normcase(project_io.with_suffix(path))
+        for other in self._analyses:
+            project = self.state.project_path if other is self._active else other.project_path
+            if other is not entry and project and os.path.normcase(os.path.abspath(project)) == target:
+                label = self._info(other, other is self._active).label
+                raise SessionError(
+                    f"{project_io.with_suffix(path)} is the project of another open analysis "
+                    f"({label}). Switch to that analysis, or close it first, or use another file.")
+
     def _write_project(self, path, **extra) -> str:
         s = self.state
         path = project_io.with_suffix(path)
@@ -1538,8 +1551,10 @@ class Session:
         """Save the whole session as a project file (``.ecmproj``): the image sequence (paths and
         content fingerprint), frame range, ROI, parameters, seeds and, once tracked, the result
         and cleanup mask, plus the plugins' state of this analysis (e.g. affine zones, the MTS
-        experiment). The session becomes that project; returns the written path."""
+        experiment). The session becomes that project; returns the written path. A project file
+        another open analysis uses is refused."""
         s = self.state
+        self._claim_project(path, self._active_entry())
         written = self._write_project(path)
         with self._change(PROJECT, WORKSPACE):
             s.project_path = written
@@ -1649,8 +1664,11 @@ class Session:
         cannot is reported as a plugin warning, and its saved state is kept for the next save).
         ``as_new`` opens the contents as a new, unsaved project (no project path), as when
         restoring an autosave. ``new_analysis`` adds it as a new analysis instead of replacing
-        the active one's content (see :meth:`open_analysis`). Returns the number of frames."""
+        the active one's content (see :meth:`open_analysis`). Returns the number of frames.
+        A project that is already open as another analysis is refused (switch to it with
+        :meth:`switch_analysis` or :meth:`open_analysis`)."""
         s = self.state
+        self._claim_project(path, None if new_analysis else self._active_entry())
         loaded = self._load_project_file(path, progress)
         # Everything is verified: only now does the session change.
         self.adopt_sequence(loaded.sequence, loaded.source_dir, new_analysis=new_analysis)
@@ -1843,6 +1861,7 @@ class Session:
             raise SessionError(f"{entry.label} has not been opened, so it has nothing to save.")
         target = project_io.with_suffix(path) if path is not None else (
             entry.project_path or self._default_path(entry))
+        self._claim_project(target, entry)
         if entry.file_signature is not None and file_signature(entry.file) != entry.file_signature:
             raise SessionError(f"The project file of {entry.label} changed on disk since the "
                                "analysis was last active. Open it to save it.")

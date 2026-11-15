@@ -82,5 +82,57 @@ class PluginWorkIsUnsavedWork(TemporaryCase):
         self.assertTrue(self.recovery_copies())
 
 
+class OneProjectFilePerAnalysis(TemporaryCase):
+    """CR-2: two open analyses are never bound to the same project file."""
+
+    def two_analyses(self):
+        s = Session()
+        s.open_analysis(self.folder("exp_B", seed=2))
+        s.set_roi_rectangle(60, 50, 240, 180)
+        s.detect_corners(maxCorners=20)
+        s.track()
+        project_b = s.save_project(self.root / "exp_B" / "exp_B.ecmproj")
+        s.open_analysis(self.folder("exp_A", n_frames=5, seed=1))
+        s.set_roi_rectangle(60, 50, 240, 180)
+        s.detect_corners(maxCorners=50)
+        return s, project_b
+
+    def test_save_as_onto_another_analysis_project_is_refused(self):
+        from app.core import project_io
+        from app.scripting.session import SessionError
+
+        s, project_b = self.two_analyses()
+        before = project_io.read_manifest(project_b)
+        with self.assertRaises(SessionError):
+            s.save_project(project_b)  # GUI Save As onto B's project (the OS already asked "replace?")
+        self.assertEqual(project_io.read_manifest(project_b), before, "B's project was overwritten")
+        self.assertIsNone(s.project_path)
+        labels = {info.label: info.project_path for info in s.analyses}
+        self.assertEqual(labels["exp_B"], project_b)
+        self.assertIsNone(labels["exp_A"])
+        with self.assertRaises(SessionError):
+            s.save_analysis(None, project_b)  # the active analysis, saved by path
+        s.switch_analysis(str(self.root / "exp_B"))
+        self.assertEqual(s.n_images, 4)  # B still holds its own images
+        a_project = s.default_project_path(str(self.root / "exp_A"))
+        with self.assertRaises(SessionError):  # a parked analysis cannot take B's file either
+            s.save_analysis(str(self.root / "exp_A"), project_b)
+        self.assertNotEqual(a_project, project_b)
+
+    def test_opening_a_project_that_is_already_open_is_refused(self):
+        from app.scripting.session import SessionError
+
+        s, project_b = self.two_analyses()
+        for new_analysis in (False, True):
+            with self.assertRaises(SessionError):
+                s.open_project(project_b, new_analysis=new_analysis)
+        self.assertEqual(sorted(i.label for i in s.analyses), ["exp_A", "exp_B"])
+        self.assertEqual(s.n_images, 5)  # A, unchanged
+        paths = [i.project_path for i in s.analyses if i.project_path]
+        self.assertEqual(paths, [project_b])
+        s.open_analysis(project_b)  # the documented way: switches to the open analysis
+        self.assertEqual(s.n_images, 4)
+
+
 if __name__ == "__main__":
     unittest.main()
