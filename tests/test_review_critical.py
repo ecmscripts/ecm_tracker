@@ -320,6 +320,72 @@ class MtsResumeUsesTheSelectedFiles(TemporaryCase):
         self.assertEqual(os.path.normpath(plugin.images_edit.text()), "veddac")
 
 
+class MtsWindowNeverDestroysByAccident(TemporaryCase):
+    """CR-7 / CR-8: dismissing a question or scrolling the MTS window never discards work."""
+
+    def tracked_experiment(self):
+        from app.gui.main_window import MainWindow
+        from app.plugins import PluginContext
+        from plugins.mts_uniaxial.reference_algorithms import PREFORCE
+        from plugins.mts_uniaxial.window import MtsUniaxialWindow
+        from tests.test_mts_uniaxial import make_mts_experiment
+        from tests.windows import close_discarding
+
+        app = _app()
+        window = MainWindow()
+        self.addCleanup(close_discarding, window)
+        exp = make_mts_experiment(str(self.root / "experiment"), n_frames=10)
+        engine = window.session.plugin("mts_uniaxial")
+        engine.load_experiment(exp["root"], resume=False)
+        engine.detect_reference(PREFORCE, search=(20, 150), preforce=0.2)
+        window.session.set_roi_rectangle(60, 50, 240, 180)
+        window.session.detect_corners(maxCorners=60)
+        window.session.track()
+        plugin = MtsUniaxialWindow(PluginContext(window, "mts_uniaxial"), engine)
+        self.addCleanup(plugin.close)
+        self.addCleanup(plugin.dispose)
+        plugin.show()
+        app.processEvents()
+        return window, plugin, exp
+
+    def saved_files(self, exp):
+        from plugins.mts_uniaxial import project_io
+
+        folder = project_io.project_dir(exp["root"])
+        return {name: os.path.isfile(os.path.join(folder, name))
+                for name in ("trackers.npz", "reference.json")}
+
+    def test_escape_on_the_resume_question_changes_nothing(self):
+        from PySide6.QtCore import QTimer, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        from plugins.mts_uniaxial.state import Step
+
+        window, plugin, exp = self.tracked_experiment()
+        self.assertEqual(self.saved_files(exp), {"trackers.npz": True, "reference.json": True})
+        seen = []
+
+        def answer():
+            box = QApplication.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                QTimer.singleShot(20, answer)
+                return
+            seen.append(box.windowTitle())
+            if box.windowTitle() == "Resume project?":
+                QTest.keyClick(box, Qt.Key.Key_Escape)  # the user means "never mind"
+            else:  # an unsaved-work question first: go on to the resume question
+                box.button(QMessageBox.StandardButton.Discard).click()
+                QTimer.singleShot(20, answer)
+
+        plugin._set_root_candidate(exp["root"])
+        QTimer.singleShot(50, answer)
+        plugin._on_load()
+        self.assertIn("Resume project?", seen)
+        self.assertEqual(self.saved_files(exp), {"trackers.npz": True, "reference.json": True})
+        self.assertTrue(window.session.has_result)
+        self.assertTrue(plugin.engine.state.done(Step.TRACK))
+
+
 def _one_hour_east():
     from datetime import datetime
 

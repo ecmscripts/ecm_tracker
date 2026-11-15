@@ -513,12 +513,19 @@ class MtsUniaxialWindow(QWidget):
             return
         resume = False
         if self.engine.has_project(root):  # offer to resume an existing project rather than overwrite it
+            # Cancel is the Esc / close-button answer: dismissing the question must never mean
+            # "start fresh", which deletes the saved reference and tracking.
             choice = QMessageBox.question(
                 self, "Resume project?",
                 "An MTS Uniaxial project already exists in this folder.\n\n"
-                "Resume it (restore channel, crop and reference), or start fresh (overwrite)?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes,
+                "Yes: resume it (restore channel, crop, reference and tracking).\n"
+                "No: start fresh and overwrite it, including any saved tracking.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes,
             )
+            if choice not in (QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No):
+                self.ctx.status("Load cancelled; the saved MTS project was left untouched.", 8000)
+                return
             resume = choice == QMessageBox.StandardButton.Yes
         try:
             self._load(root, resume)
