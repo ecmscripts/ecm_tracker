@@ -16,7 +16,7 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
 _V1_COLOR = "#2563eb"  # major / tensile axis
 _V2_COLOR = "#f59e0b"  # minor / lateral axis
@@ -108,26 +108,45 @@ class DirectionGaugeWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.Window)
         self.setWindowTitle("Direction gauge — principal strain axes")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)  # owner drops its reference on close
-        self.resize(560, 600)
+        self.resize(640, 660)
 
         self.canvas = _GaugeCanvas()
         self.info = QLabel("—")
         self.info.setWordWrap(True)
+        self.info.setStyleSheet("font-size: 13px;")
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.valueChanged.connect(lambda *_: self._update_display())
+        self.position = QLabel("")
+        self.position.setStyleSheet("color: #6b727a; font-size: 12px;")
+        self.position.setMinimumWidth(60)
+        self.position.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        back, forward = QPushButton("‹"), QPushButton("›")
+        for button, step in ((back, -1), (forward, 1)):
+            button.setFixedWidth(34)
+            button.setAutoRepeat(True)
+            button.clicked.connect(lambda _=False, s=step: self.slider.setValue(self.slider.value() + s))
 
         layout = QVBoxLayout(self)
-        layout.addWidget(self.canvas, 1)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        top = QHBoxLayout()
+        top.addWidget(self.info, 1)
         legend = QLabel(
-            f"<span style='color:{_V1_COLOR}'>■</span> major axis (λ₁)   "
-            f"<span style='color:{_V2_COLOR}'>■</span> minor axis (λ₂)"
+            f"<span style='color:{_V1_COLOR}; font-size:15px'>━</span> major (λ₁)&nbsp;&nbsp;&nbsp;"
+            f"<span style='color:{_V2_COLOR}; font-size:15px'>━</span> minor (λ₂)"
         )
-        layout.addWidget(legend)
-        layout.addWidget(self.info)
+        legend.setStyleSheet("color: #4b5563; font-size: 12px;")
+        top.addWidget(legend)
+        layout.addLayout(top)
+        layout.addWidget(self.canvas, 1)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Frame:"))
+        row.setSpacing(6)
+        row.addWidget(back)
         row.addWidget(self.slider, 1)
+        row.addWidget(forward)
+        row.addWidget(self.position)
         layout.addLayout(row)
+        self.slider.setFocus()
 
         self.ctx.signals.result_changed.connect(self.refresh)
         self.ctx.signals.mask_changed.connect(self.refresh)
@@ -148,6 +167,7 @@ class DirectionGaugeWindow(QWidget):
         if series is None or not self.ctx.has_sequence or self.ctx.frame_count == 0:
             self.canvas.set_frame(None, None, None, None)
             self.info.setText("No tracking result.")
+            self.position.setText("")
             return
         cut = max(0, min(self.slider.value(), self.ctx.frame_count - 1))
         g = self.ctx.cut_to_global(cut)
@@ -163,8 +183,9 @@ class DirectionGaugeWindow(QWidget):
         sl1 = l1 if np.isfinite(l1) else 1.0
         sl2 = l2 if np.isfinite(l2) else 1.0
         self.canvas.set_frame(qimg, centroid, v1, v2, sl1, sl2)
-        self.info.setText(f"frame {g} (cut {cut}/{self.ctx.frame_count - 1}) — "
-                          f"λ₁ = {l1:.4f}, λ₂ = {l2:.4f}")
+        self.info.setText(f"<b>Frame {g}</b>&nbsp;&nbsp;·&nbsp;&nbsp;λ₁ = {l1:.4f}&nbsp;&nbsp;"
+                          f"λ₂ = {l2:.4f}")
+        self.position.setText(f"{cut + 1} / {self.ctx.frame_count}")
 
     def _centroid_at(self, cut):
         coords = self.ctx.coords(active_only=True)

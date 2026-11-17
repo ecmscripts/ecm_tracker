@@ -394,7 +394,8 @@ class MtsWindowNeverDestroysByAccident(TemporaryCase):
         st = plugin.engine.state
         before = (st.ref_image_global, st.force_channel, st.crop_start, st.crop_end, st.offset_ms)
         # One notch over each field, as when scrolling the long panel with the mouse wheel.
-        for widget in (plugin.ref_spin, plugin.force_box, plugin.crop_lo, plugin.crop_hi):
+        for widget in (plugin.ref_spin, plugin.force_box, plugin.offset_spin, plugin.crop_range,
+                       plugin.search_range, plugin.axis_angle):
             for notches in (1, -1):
                 position = QPointF(widget.width() / 2, widget.height() / 2)
                 event = QWheelEvent(position, QPointF(widget.mapToGlobal(position.toPoint())),

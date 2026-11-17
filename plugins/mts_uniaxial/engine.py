@@ -340,18 +340,32 @@ class MtsUniaxialEngine(PluginEngine):
         when ``root`` holds no readable project (nothing is parsed)."""
         return project_io.saved_inputs(os.fspath(root))
 
-    @staticmethod
-    def _resolve_inputs(root: str, images: str, sensor: str):
-        def resolve(text):
-            text = os.fspath(text).strip()
-            if not text:
-                return None
-            return text if os.path.isabs(text) else os.path.join(root, text)
+    def check_inputs(self, root, images: str, sensor: str) -> dict:
+        """Where ``images`` and ``sensor`` (as for :meth:`load_experiment`) resolve below
+        ``root``, without parsing anything: ``{"images": (images_dir, log_path) or None,
+        "sensor": path or None, "images_error": str or None, "sensor_error": str or None}``."""
+        root = os.fspath(root)
+        result = {"images": None, "sensor": None, "images_error": None, "sensor_error": None}
+        try:
+            result["images"] = self._resolve_images(root, images)
+        except SessionError as exc:
+            result["images_error"] = str(exc)
+        try:
+            result["sensor"] = self._resolve_sensor(root, sensor)
+        except SessionError as exc:
+            result["sensor_error"] = str(exc)
+        return result
 
-        images_dir, sensor_path = resolve(images), resolve(sensor)
-        if sensor_path and os.path.isdir(sensor_path):  # a folder was given — find the .dat inside
-            dats = sorted(glob.glob(os.path.join(sensor_path, "*.dat")))
-            sensor_path = dats[0] if dats else sensor_path
+    @staticmethod
+    def _resolve_path(root: str, text) -> Optional[str]:
+        text = os.fspath(text).strip()
+        if not text:
+            return None
+        return text if os.path.isabs(text) else os.path.join(root, text)
+
+    @classmethod
+    def _resolve_images(cls, root: str, images) -> Tuple[str, str]:
+        images_dir = cls._resolve_path(root, images)
         if not (images_dir and os.path.isdir(images_dir)):
             raise SessionError(f"Images folder not found:\n{images_dir}")
         log_path = os.path.join(images_dir, LOG_NAME)
@@ -360,8 +374,22 @@ class MtsUniaxialEngine(PluginEngine):
             if not logs:
                 raise SessionError(f"No image log ({LOG_NAME} or *.log) found in:\n{images_dir}")
             log_path = logs[0]
+        return images_dir, log_path
+
+    @classmethod
+    def _resolve_sensor(cls, root: str, sensor) -> str:
+        sensor_path = cls._resolve_path(root, sensor)
+        if sensor_path and os.path.isdir(sensor_path):  # a folder was given — find the .dat inside
+            dats = sorted(glob.glob(os.path.join(sensor_path, "*.dat")))
+            sensor_path = dats[0] if dats else sensor_path
         if not (sensor_path and os.path.isfile(sensor_path)):
             raise SessionError(f"Sensor file not found:\n{sensor_path}")
+        return sensor_path
+
+    @classmethod
+    def _resolve_inputs(cls, root: str, images: str, sensor: str):
+        images_dir, log_path = cls._resolve_images(root, images)
+        sensor_path = cls._resolve_sensor(root, sensor)
         return images_dir, sensor_path, log_path
 
     def _load_sequence(self, paths, root) -> None:

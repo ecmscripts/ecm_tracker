@@ -33,6 +33,7 @@ class MtsUniaxialPlugin(TrackerPlugin):
             self._window = MtsUniaxialWindow(self.ctx, self.engine)
         self._window.show()
         self._window.raise_()
+        self._window.activateWindow()
         return self._window
 
     def on_unload(self):

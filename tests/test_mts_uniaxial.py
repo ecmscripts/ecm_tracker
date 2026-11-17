@@ -378,8 +378,7 @@ def test_sets_reference_and_last():
 
     # Narrowing the reference search sub-window keeps the detected reference inside it
     # (guards the local -> absolute sub-window transform).
-    win.ref_lo.setValue(30)
-    win.ref_hi.setValue(60)
+    win.search_range.applyValues(30, 60)
     win._on_detect_reference()
     assert win.engine.state.ref_sensor_index is not None
     assert 30 <= win.engine.state.ref_sensor_index <= 60
@@ -490,31 +489,85 @@ def test_channel_change_invalidates_reference():
     win.close()
 
 
-def test_crop_plot_builds():
-    from plugins.mts_uniaxial.crop_plot import (
-        CropPlotWidget,
-        ReferencePlotWidget,
-        matplotlib_available,
-    )
+def test_signal_plot_draws_decimated_lines_and_edits_its_span():
+    """The window's QPainter chart: a long signal becomes a per-pixel envelope, NaNs break the
+    line, and dragging the span reports live and once on release (in data units)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
 
-    if not matplotlib_available():
-        print("  (matplotlib unavailable — crop plot test skipped)")
-        return
+    from plugins.mts_uniaxial.signal_plot import SignalPlot, format_tick, nice_ticks
+
     _app()
-    widget = CropPlotWidget()
-    assert widget.available
-    t = np.linspace(0, 100, 50)
-    disp = np.linspace(0, 1, 50)
-    force = np.linspace(0, 5, 50)
-    img = dict(img_t=np.array([0.0, 50.0, 100.0]),
-               img_disp=np.array([0.0, 0.5, 1.0]),
-               img_force=np.array([0.0, 2.5, 5.0]))
-    widget.update_data(t, disp, force, 10, 40, **img)
-    widget.update_data(t, disp, force, 10, 40, show_images=False, ref=1, **img)  # toggle + marker
+    plot = SignalPlot(x_label="time (s)", y_label="force (N)")
+    plot.resize(400, 240)
+    assert not plot.has_data()
+    plot.grab()  # the empty state paints its placeholder
+    t = np.linspace(0.0, 10.0, 200_000)
+    force = np.sin(t)
+    force[100_000:100_010] = np.nan
+    plot.set_series("all", t, force, color="#888888")
+    plot.set_series("dots", t[::20000], force[::20000], color="red", kind="scatter", label="frames")
+    plot.set_marker("ref", 2.0, np.sin(2.0), color="green", label="ref")
+    plot.set_vline("ref", 2.0, color="green")
+    plot.set_span(1.0, 4.0, editable=True, limits=(0.0, 10.0))
+    plot.set_hover("all", lambda x, y: f"{x:.2f} {y:.2f}")
+    plot.grab()
+    polys = plot._series["all"].polys + plot._series["all"].bands
+    assert len(polys) == 2  # the NaN run splits the line in two
+    assert sum(len(p) for p in polys) < 4 * plot.width()  # envelope, not 200 000 vertices
 
-    ref_widget = ReferencePlotWidget()
-    assert ref_widget.available
-    ref_widget.update_data(disp, force, 10, 40, ref_disp=0.5, ref_force=2.5)
+    moved, edited = [], []
+    plot.spanMoved.connect(lambda a, b: moved.append((a, b)))
+    plot.spanEdited.connect(lambda a, b: edited.append((a, b)))
+    xs, _ = plot._to_screen(np.array([4.0]), np.array([0.0]))
+    y = int(plot._plot_rect.center().y())
+    start, end = QPoint(int(round(xs[0])), y), QPoint(int(round(xs[0])) + 40, y)
+    QTest.mousePress(plot, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    QTest.mouseMove(plot, end)
+    QTest.mouseRelease(plot, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end)
+    assert moved and len(edited) == 1
+    lo, hi = edited[0]
+    assert lo == 1.0 and 4.5 < hi <= 10.0  # the right edge moved right, the left one stayed
+
+    ticks, step = nice_ticks(0.0, 0.93, 5)
+    assert step == 0.2 and ticks[0] == 0.0 and ticks[-1] <= 0.93
+    assert format_tick(-0.5, 0.25) == "\u22120.50" and format_tick(1e-12, 0.5) == "0.0"
+
+
+def test_range_slider_commits_once_per_drag():
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from plugins.mts_uniaxial.widgets import RangeSlider
+
+    _app()
+    slider = RangeSlider()
+    slider.resize(300, 26)
+    slider.setRange(0, 100)
+    slider.setValues(10, 90)
+    moved, changed = [], []
+    slider.valuesMoved.connect(lambda lo, hi: moved.append((lo, hi)))
+    slider.valuesChanged.connect(lambda lo, hi: changed.append((lo, hi)))
+    y = slider.height() // 2
+    grab = QPoint(int(slider._pos(10)), y)
+    QTest.mousePress(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, grab)
+    for x in (60, 80, 120):
+        QTest.mouseMove(slider, QPoint(x, y))
+    assert len(moved) >= 2 and not changed  # live while dragging, nothing committed yet
+    QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(120, y))
+    assert len(changed) == 1 and changed[0][1] == 90 and changed[0][0] > 10
+    lo, hi = slider.values()
+    # Dragging the band between the handles shifts the interval, keeping its width.
+    middle = QPoint(int((slider._pos(lo) + slider._pos(hi)) / 2), y)
+    QTest.mousePress(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, middle)
+    QTest.mouseMove(slider, middle + QPoint(-400, 0))
+    QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, middle + QPoint(-400, 0))
+    assert slider.values() == (0, hi - lo) and changed[-1] == (0, hi - lo)
+    slider.setValues(5, 6)  # the state's value: silent
+    slider.preview(7, 8)    # a plot drag shows its value: silent too, nothing committed
+    assert slider.values() == (7, 8) and changed[-1] == (0, hi - lo)
+    slider.applyValues(7, 8)
+    assert changed[-1] == (7, 8)
 
 
 # --------------------------------------------------------------------------- kinematics math
@@ -839,12 +892,19 @@ def test_crop_sliders_commit_on_release():
     exp = make_mts_experiment(d, n_frames=10)
     win._set_root_candidate(exp["root"])
     win._on_load()
-    assert not win.crop_lo.hasTracking() and not win.crop_hi.hasTracking()
-    win.crop_lo.sliderMoved.emit(7)  # dragging only updates the read-out ...
-    assert win.crop_lo_label.text().startswith("7 (")
+    lo, hi = win.crop_range.values()
+    win.crop_range.valuesMoved.emit(7, hi)  # dragging only updates the chart and read-out ...
+    assert "samples 7" in win.crop_label.text()
+    assert win.crop_plot._series["window"].x.size == hi - 7 + 1
     assert win.engine.state.crop_start == 0
-    win.crop_lo.setValue(7)  # ... the release commits the crop
+    win.crop_range.applyValues(7, hi)  # ... the release commits the crop
     assert win.engine.state.crop_start == 7
+    # The same through the chart: dragging its span previews, releasing commits.
+    t = win._signals().t
+    win.crop_plot.spanMoved.emit(float(t[12]), float(t[hi]))
+    assert win.crop_range.values() == (12, hi) and win.engine.state.crop_start == 7
+    win.crop_plot.spanEdited.emit(float(t[12]), float(t[hi]))
+    assert win.engine.state.crop_start == 12
     win.close()
 
 
@@ -871,7 +931,7 @@ def test_panels_gate_and_refresh():
         assert win.engine.kinematics() is not series  # recomputed for the new active set
 
     # Exercise the gauge (no matplotlib needed) and, if available, the plot windows.
-    from plugins.mts_uniaxial.crop_plot import matplotlib_available
+    from plugins.mts_uniaxial.plots import matplotlib_available
     from plugins.mts_uniaxial import gauge
     g = gauge.DirectionGaugeWindow(win)
     g.slider.setValue(min(2, win.ctx.frame_count - 1))
@@ -1102,7 +1162,7 @@ def test_window_shows_the_restored_experiment():
     w.session.open_project(path)
     win = _plugin_window(w)
     assert win.root_edit.text() == exp["root"]
-    assert (win.crop_lo.value(), win.crop_hi.value()) == (10, mts.state.crop_end)
+    assert win.crop_range.values() == (10, mts.state.crop_end)
     assert win.offset_spin.value() == 25.0 and win.width_edit.text() == "12"
     assert win.ref_spin.value() == mts.state.ref_image_global and not w.isWindowModified()
     win.close()
@@ -1179,9 +1239,9 @@ def test_gui_workflow_records_a_macro_that_replays_headless():
     win._on_material_param_changed()
     win._set_root_candidate(exp["root"])
     win._on_load()
-    win.crop_hi.setValue(win.crop_hi.value() - 5)  # slider release commits the crop
-    win.ref_lo.setValue(20)
-    win.ref_hi.setValue(150)
+    lo, hi = win.crop_range.values()
+    win.crop_range.applyValues(lo, hi - 5)  # slider release commits the crop
+    win.search_range.applyValues(20, 150)
     win._on_detect_reference()
     _track_in_app(w)
     win.ransac_reproj.setValue(0.5)
@@ -1231,6 +1291,122 @@ def test_gui_workflow_records_a_macro_that_replays_headless():
         assert a.read() == b.read()
     win.close()
     w.close()
+
+
+def test_engine_checks_inputs_and_reads_saved_progress():
+    """The reads behind the window's Experiment step: where the inputs resolve (nothing parsed)
+    and what a saved project holds (from its manifest)."""
+    from app.scripting import Session
+
+    exp = make_mts_experiment(tempfile.mkdtemp(prefix="mts_inputs_"), n_frames=10)
+    mts = Session().plugin("mts_uniaxial")
+    found = mts.check_inputs(exp["root"], "veddac", "mts")  # a folder holding the .dat is fine
+    assert found["images"][1].endswith("VDCCam.log") and found["sensor"].endswith("specimen.dat")
+    assert found["images_error"] is None and found["sensor_error"] is None
+    missing = mts.check_inputs(exp["root"], "nope", "mts/nope.dat")
+    assert missing["images"] is None and "Images folder not found" in missing["images_error"]
+    assert missing["sensor"] is None and "Sensor file not found" in missing["sensor_error"]
+
+    assert project_io.saved_progress(exp["root"]) is None
+    mts.load_experiment(exp["root"], resume=False)
+    assert project_io.saved_progress(exp["root"])["step"] == int(Step.CROP)
+    mts.detect_reference(PREFORCE, preforce=0.2)
+    progress = project_io.saved_progress(exp["root"])
+    assert progress["step"] == int(Step.REFERENCE) and progress["n_images"] == 10
+    assert progress["reference"] == (mts.state.ref_image_global, mts.state.last_image_global)
+
+
+def test_window_steps_unlock_with_the_workflow():
+    """The stepper: later steps stay locked until the engine reaches them, a load opens the next
+    step, the Track checklist follows the main window, and an upstream change (here from the
+    console) locks the steps it invalidated again."""
+    from plugins.mts_uniaxial import window as mts_window
+
+    w = _main_window()
+    win = _plugin_window(w)
+    win._set_root_candidate("")  # whatever an earlier test left as the last folder
+    assert win._page == mts_window.EXPERIMENT and win.drop_zone.isVisible()
+    assert all(win.nav.state(i) == "locked" for i in range(1, 6))
+    win._go_to_step(mts_window.REFERENCE)  # locked: nothing happens
+    assert win._page == mts_window.EXPERIMENT and not win.next_btn.isEnabled()
+
+    exp = make_mts_experiment(tempfile.mkdtemp(prefix="mts_steps_"), n_frames=10)
+    win._set_root_candidate(exp["root"])
+    assert not win.drop_zone.isVisible() and win.load_btn.isVisible() and not win.resume_btn.isVisible()
+    assert "lists 10 frames" in win.images_status.text()
+    win.sensor_edit.setText("mts/missing.dat")
+    win._validate_inputs()
+    assert not win.load_btn.isEnabled() and "not found" in win.sensor_status.text()
+    win.sensor_edit.setText("mts/specimen.dat")
+    win._validate_inputs()
+    assert win.load_btn.isEnabled()
+
+    win._on_load()
+    assert win._page == mts_window.SYNC_CROP and win.nav.state(mts_window.EXPERIMENT) == "done"
+    assert win.nav.state(mts_window.TRACK) == "locked"
+    assert win._settings["recent"][0] == exp["root"] and win._settings["last_root"] == exp["root"]
+    win._go_next()
+    assert win._page == mts_window.REFERENCE
+    win._on_detect_reference()
+    assert win.ref_tiles.isVisible() and win.tile_ref.value.text() == f"Frame {win.engine.state.ref_image_global}"
+    assert win.nav.state(mts_window.TRACK) == "open" and win.next_btn.isEnabled()
+
+    win._go_next()
+    assert win._page == mts_window.TRACK
+    assert win.row_range.glyph._state == "done" and win.row_roi.glyph._state == "active"
+    assert not win.track_banner.isVisible() and win.nav.state(mts_window.ANALYZE) == "locked"
+    _track_in_app(w)
+    assert win.row_roi.glyph._state == "done" and win.row_track.glyph._state == "done"
+    assert win.track_banner.isVisible()
+
+    win._go_to_step(mts_window.ANALYZE)
+    assert win._page == mts_window.ANALYZE
+    for i in range(win.results_tabs.count()):
+        win.results_tabs.setCurrentIndex(i)
+        assert win.results_plot.has_data(), win.results_tabs.itemData(i)
+    assert win.tile_points.value.text() == f"{win.ctx.n_active:,}"
+    win.engine.set_incompressible(False)  # true stress needs the flag: its view steps aside
+    assert win.results_tabs.currentData() == "pk" and win.results_plot.has_data()
+
+    win.engine.set_force_channel("A")  # from the console: the reference and all after it go
+    assert win.nav.state(mts_window.TRACK) == "locked" and win.nav.state(mts_window.ANALYZE) == "locked"
+    assert win._page == mts_window.SYNC_CROP and win.force_box.currentData() == "A"
+    win.close()
+    close_discarding(w)
+
+
+def test_window_resume_and_start_fresh_buttons():
+    """A folder with a saved project offers Resume (no question: the button says it) and Start
+    fresh (which asks before deleting the saved work)."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
+    from plugins.mts_uniaxial import window as mts_window
+
+    exp = make_mts_experiment(tempfile.mkdtemp(prefix="mts_buttons_"), n_frames=10)
+    w = _main_window()
+    win = _plugin_window(w)
+    win._set_root_candidate(exp["root"])
+    win._on_load()
+    win._on_detect_reference()
+    win.close()
+
+    w2 = _main_window()
+    win2 = _plugin_window(w2)
+    win2._set_root_candidate(exp["root"])
+    assert win2.resume_btn.isVisible() and win2.fresh_btn.isVisible() and not win2.load_btn.isVisible()
+    assert "reference set" in win2.project_banner.label.text()
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel) as asked:
+        win2.fresh_btn.click()
+    assert asked.call_count == 1 and not win2.engine.state.done(Step.LOAD)  # cancelled: untouched
+    assert os.path.isfile(os.path.join(project_io.project_dir(exp["root"]), "reference.json"))
+    win2.resume_btn.click()
+    assert win2.engine.state.done(Step.REFERENCE) and win2._page == mts_window.TRACK
+    win2._go_to_step(mts_window.EXPERIMENT)
+    assert win2.loaded_banner.isVisible() and not win2.resume_btn.isVisible()
+    assert win2.fresh_btn.text() == "Start over…"
+    win2.close()
+    close_discarding(w)
+    close_discarding(w2)
 
 
 if __name__ == "__main__":

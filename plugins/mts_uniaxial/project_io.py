@@ -332,6 +332,29 @@ def saved_inputs(root: str) -> Optional[tuple]:
     return paths[0], paths[1]
 
 
+def saved_progress(root: str) -> Optional[dict]:
+    """What the project saved in ``root`` holds, for display before resuming it (read from the
+    manifest; nothing is parsed or verified): ``step`` (the progress a resume reaches at most:
+    TRACK only with ``trackers.npz``), ``n_images``, ``n_samples`` and ``reference`` (``(ref,
+    last)`` global frames or None). None without a readable project."""
+    pdir = project_dir(root)
+    manifest = _read_json(pdir, MANIFEST)
+    if not isinstance(manifest, dict) or manifest.get("schema_version") not in (1, SCHEMA_VERSION):
+        return None
+    step = manifest.get("completed_through")
+    step = step if isinstance(step, int) and not isinstance(step, bool) else -1
+    if step >= int(Step.TRACK) and not os.path.isfile(os.path.join(pdir, "trackers.npz")):
+        step = int(Step.REFERENCE)
+    ref, last = manifest.get("ref_image_global"), manifest.get("last_image_global")
+    reference = (ref, last) if isinstance(ref, int) and isinstance(last, int) and step >= int(Step.REFERENCE) else None
+
+    def count(key):
+        value = manifest.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return {"step": step, "n_images": count("n_images"), "n_samples": count("n_samples"),
+            "reference": reference}
+
+
 def _source_paths(manifest: dict, root: str) -> Optional[tuple]:
     """``(images_dir, sensor_file, log_path)`` of a manifest for the experiment now in ``root``:
     root-relative where recorded, else the absolute path relocated into ``root`` when it exists

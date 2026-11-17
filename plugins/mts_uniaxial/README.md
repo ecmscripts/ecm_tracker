@@ -5,47 +5,66 @@ lower-frequency image sequence for uniaxial tensile testing, then hands off to t
 ROI / tracking / cleanup. It does **not** reimplement any of those — it scopes the experiment in
 time and exports the result aligned with the mechanical state.
 
-## Workflow (top to bottom in the window)
+## Workflow (the window's steps)
 
-1. **Load experiment** — pick the experiment **root** folder. Defaults resolve `veddac/` (frames
-   + `VDCCam.log`) and `mts/specimen.dat`; override either with the `…` buttons. Both paths are
-   always shown relative to the root, even when picked manually. Images are loaded in
-   **acquisition-log order** (the `VDCCam.log` row order), never filename sort. Also set the
-   specimen's reference cross-section — **width** (default 10 mm) and **thickness** (default
-   0.5 mm), always in mm — and the **Incompressible material** flag (on by default). These are
-   *parameters*, not a workflow step: editing them never invalidates tracking; they only feed the
-   stress curves and the measures CSV. A₀ = width × thickness is shown live.
-2. **Channels & temporal offset** — displacement is always clamp A + clamp B. Force is clamp A,
-   clamp B, or their average. The temporal offset (ms) corrects imperfect hardware sync:
-   **positive = the sensor recorded later than the images** (added to the sensor timeline).
-3. **Crop experiment window** — two sliders set the first/last sensor sample; the force-vs-time
-   and force-vs-displacement plots update live, with image frames overlaid (toggle the overlay
-   with **Show image frames**).
-4. **Find reference** — two sliders set a **search sub-window** inside the crop (shown as a
-   force-vs-displacement plot of just that window); a chosen algorithm finds the zero-stress
-   reference sample within it. The local index is mapped back to an absolute sensor index and then
-   to the nearest image frame, which becomes the reference (cut 0). Displacement and force are
-   zeroed at that frame (value shift only — time is never altered). The crop end maps to the last
-   frame. The core app's reference/last range is set automatically. **Set preforce** picks the
-   first sample whose force exceeds the pre-force threshold (N). An override spinbox nudges the
-   reference frame manually. The found reference is marked on all three plots.
-5. **Track in the main window** — define the ROI, seed points, run tracking, and filter as usual.
-6. **Homogeneous RANSAC filtering** — once a reference is set and points are tracked, the plugin
-   fits **one homogeneous in-plane deformation gradient F per frame** across all active points
+The window is a guided stepper: a sidebar lists the six steps with a live status line each, one
+page per step, and **Back / Next** in the footer (also <kbd>Ctrl</kbd>+<kbd>PgUp</kbd> /
+<kbd>PgDn</kbd>). A step unlocks once the engine's dependency chain allows it; changing an earlier
+step locks the steps it invalidated again. The window opens on the furthest step the loaded
+experiment reached, remembers its size and position, and lists recent experiment folders.
+
+1. **Experiment** — choose the experiment **folder** (button, recent list, or drop the folder on
+   the window). Defaults resolve `veddac/` (frames + `VDCCam.log`) and `mts/specimen.dat`; override
+   either by typing or with **Browse…**. Both paths are always shown relative to the folder, and are
+   checked as you type (frames listed in the log, sensor file found). Images are loaded in
+   **acquisition-log order** (the `VDCCam.log` row order), never filename sort. A folder that
+   already holds a project shows what it contains and offers **Resume project** or **Start
+   fresh…** (which asks before overwriting). The **Specimen** card sets the reference
+   cross-section — **width** (default 10 mm) and **thickness** (default 0.5 mm), always in mm, with
+   A₀ = width × thickness shown live — and the **Incompressible material** flag (on by default).
+   These are *parameters*, not a workflow step: editing them never invalidates tracking; they only
+   feed the stress curves and the measures CSV.
+2. **Sync & crop** — displacement is always clamp A + clamp B. Force is clamp A, clamp B, or their
+   average. The temporal offset (ms) corrects imperfect hardware sync: **positive = the sensor
+   recorded later than the images** (added to the sensor timeline). The **experiment window** is
+   one interval: drag its edges or body on the force-vs-time chart, or the two-handle slider below
+   it (the read-out gives its times, image count and sensor samples). The charts follow the drag
+   live; the crop is committed once, on release. The force-vs-displacement chart and the image
+   frames overlay (the **Image frames** chip) follow it.
+3. **Reference** — pick a method and **Find reference**; the result shows the reference and last
+   frames, the tracked frame count and the zero offsets, and **Set by hand** moves the reference
+   to any frame. The method searches a **search window** inside the crop, set like the crop (chart
+   or slider; a detection parameter, not a step). The local index is mapped back to an absolute
+   sensor index and then to the nearest image frame, which becomes the reference (cut 0).
+   Displacement and force are zeroed at that frame (value shift only — time is never altered).
+   The crop end maps to the last frame. The core app's reference/last range is set automatically.
+   **Set preforce** picks the first sample whose force exceeds the threshold (N), shown only for
+   that method. Errors (no onset found, a failed fit) appear under the method.
+4. **Track** — define the ROI, seed points, run tracking, and filter in the main window as usual.
+   A checklist follows along (range, ROI, seeds, tracking, cleanup).
+5. **Analyze** — once a reference is set and points are tracked, the plugin fits **one
+   homogeneous in-plane deformation gradient F per frame** across all active points
    (least-squares affine, reference → current) and derives the left Cauchy–Green tensor B = F Fᵀ →
    principal stretches λ₁ ≥ λ₂, principal directions (current config), and linear strains
-   εᵢ = λᵢ − 1. This is computed lazily and cached regardless of RANSAC. **Apply RANSAC** fits the
-   reference → **last** frame correspondence, drops the outliers through the app's undoable active
-   set (so it's reversible in the main window's Cleanup), and refreshes every open plot.
-7. **Plotting** — opens standalone, live-refreshing matplotlib windows: **Kinematics** (ε₁/ε₂ over
-   time and ε₂ vs ε₁, with the incompressible prediction ε₂ = (1+ε₁)^(−1/2) − 1 overlaid when the
-   flag is on), **Piola–Kirchhoff stress** P = force/A₀ vs ε₁, **Cauchy stress** σ = λ₁·P vs ε₁
-   (enabled only when incompressible), and a **Direction gauge** — the image sequence with its own
-   local frame slider and the principal-strain axes drawn at the points' centroid.
-8. **Export aligned data & measures** — *Export aligned data* writes the tracked coordinates with
-   the per-frame interpolated, zeroed force & displacement (as before). *Export measures (CSV)*
-   writes one row per frame with a checkbox-selected subset of the derived columns (strains,
-   stretches, PK/Cauchy stress, force, displacement, principal-direction angle, …).
+   εᵢ = λᵢ − 1 (computed lazily and cached). **Results** shows them live: ε₁/ε₂ over time and ε₂
+   vs ε₁ (with the incompressible prediction ε₂ = (1+ε₁)^(−1/2) − 1 when the flag is on), nominal
+   (first Piola–Kirchhoff) stress P = force/A₀ and true (Cauchy) stress σ = λ₁·P (incompressible
+   only) against axial strain, plus final strains, peak stress and the point count. **Open as
+   figure…** opens the chart as a matplotlib window (zoom, save as image); **Direction gauge** steps
+   through the frames with the principal-strain axes drawn at the points' centroid. The **outlier
+   filter (RANSAC)** fits the reference → **last** frame correspondence, previews the points it
+   would drop in red on the canvas, and **Remove outliers** drops them through the app's undoable
+   active set (reversible in the main window's Cleanup). **Mechanics** sets the stress force basis
+   and an optional measured loading axis.
+6. **Export** — *Export data* writes the tracked coordinates with the per-frame interpolated,
+   zeroed force & displacement. *Export measures* writes one row per frame with a checkbox-selected
+   subset of the derived columns (strains, stretches, PK/Cauchy stress, force, displacement,
+   principal-direction angle, …). **Open folder** shows the written files.
+
+The window's charts are drawn by `signal_plot.py` (QPainter: per-pixel min/max decimation and
+cached layers, so a slider drag over hundreds of thousands of samples redraws in milliseconds);
+matplotlib is loaded only for the pop-out figures. The reusable controls (two-handle range slider,
+segmented control, stepper, cards) are in `widgets.py`, the window's stylesheet in `style.py`.
 
 ## Scripting and macros
 
@@ -58,17 +77,18 @@ recorded in macros exactly as clicked:
 |---|---|
 | Width / thickness | `set_specimen(width_mm, thickness_mm)` |
 | Incompressible / force basis / loading axis | `set_incompressible(flag)` / `set_force_basis("reference_change" \| "absolute")` / `set_loading_axis(degrees or None)` |
-| Load (and the resume question) | `load_experiment(root, images="veddac", sensor="mts/specimen.dat", resume=True/False)` |
+| Load experiment / Resume project / Start fresh | `load_experiment(root, images="veddac", sensor="mts/specimen.dat", resume=True/False)` |
 | Force channel / temporal offset | `set_force_channel("A" \| "B" \| "average")` / `set_offset(ms)` |
-| Crop sliders | `set_crop(first_sample, last_sample)` |
-| Detect reference (search sliders, pre-force) | `detect_reference(algorithm, search=(first, last), preforce=0.1)` |
-| Reference override | `set_reference(frame)` |
-| Apply RANSAC | `apply_ransac(sample_size=6, reproj=3.0, max_iters=2000, confidence=0.99)` |
-| Export aligned data / measures | `export_aligned()` / `export_measures(columns=None)` |
+| Experiment window (chart or slider, on release) | `set_crop(first_sample, last_sample)` |
+| Find reference (search window, threshold) | `detect_reference(algorithm, search=(first, last), preforce=0.1)` |
+| Set by hand | `set_reference(frame)` |
+| Remove outliers | `apply_ransac(sample_size=6, reproj=3.0, max_iters=2000, confidence=0.99)` |
+| Export data / Export measures | `export_aligned()` / `export_measures(columns=None)` |
 
 Reads (not recorded): `state` (the project), `summary()`, `kinematics()`, `per_frame_force_N()`,
-`aligned_force_displacement()`, `ransac_outliers(...)`, `ALGORITHMS`. Plots, the outlier preview
-and the direction gauge are views and are not recorded.
+`aligned_force_displacement()`, `ransac_outliers(...)`, `check_inputs(root, images, sensor)`,
+`ALGORITHMS`; `project_io.saved_progress(root)` describes a saved project without loading it. Charts, figures, the outlier
+preview, the direction gauge and navigating the steps are views and are not recorded.
 
 ## Project folder (`<root>/mts_uniaxial_project/`)
 
