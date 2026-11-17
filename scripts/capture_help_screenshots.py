@@ -1,8 +1,9 @@
 """Capture real Qt widgets for the offline manual using disposable demonstration data.
 
-Run from the repository: .venv/bin/python scripts/capture_help_screenshots.py
+Run from the repository: uv run python scripts/capture_help_screenshots.py [--only mts]
 All experiment files and settings stay in a temporary directory. Only the manual's
 PNG assets are written into the repository. No personal plugins are loaded.
+``--only mts`` captures just the MTS Uniaxial figures (``mts-*.png``).
 """
 from datetime import datetime
 from pathlib import Path
@@ -12,9 +13,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+ASSETS = ROOT / "app" / "gui" / "help-assets"
 
 
 def main():
+    only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
+    if only not in (None, "mts"):
+        raise SystemExit("--only takes: mts")
     with tempfile.TemporaryDirectory(prefix="ecm-manual-") as temporary:
         scratch = Path(temporary)
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -22,36 +27,28 @@ def main():
         os.environ["TRACKER_CONFIG_DIR"] = str(scratch / "config")
         os.environ["MPLCONFIGDIR"] = str(scratch / "matplotlib")
         os.environ["XDG_CACHE_HOME"] = str(scratch / "cache")
-        capture(scratch)
+        if sys.platform == "win32":  # the offscreen platform finds no fonts by itself there
+            fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+            os.environ.setdefault("QT_QPA_FONTDIR", fonts)
+        if only == "mts":
+            _app, shot, settle = _qt()
+            capture_mts(scratch, shot, settle)
+        else:
+            capture(scratch)
 
 
-def capture(scratch):
-    import cv2
-    import numpy as np
-    from PySide6.QtCore import QPointF, QRect, Qt
-    from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QMessageBox
-    from unittest.mock import patch
-    from app.core.cleanup import BandFilter
-    from app.core.image_pair import AlignedImagePairSequence, save_pair_setup, load_pair_setup
-    from app.core.pair_transform import PairAlignment
-    from app.core.roi import ROI
-    from app.core.export import export, export_csv
-    from app.gui.main_window import MainWindow
-    from app.gui.pair_alignment import PairAlignmentDialog
+def _qt():
+    """The themed QApplication plus the ``shot(widget, name)`` and ``settle()`` helpers."""
+    from PySide6.QtWidgets import QApplication
     from app.gui.theme import apply_theme
-    from app.plugins.api import PluginContext
-    from plugins.affine_zones.zones import AffineZonesWindow
-    from plugins.mts_uniaxial.window import MtsUniaxialWindow
-    from plugins.pressure_strain.window import PressureStrainWindow
-    from plugins.pressure_strain.analysis import export_plot_csv
-    from tests.test_mts_uniaxial import make_mts_experiment
 
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("ECM Tracker")
+    if sys.platform == "win32":  # what a real Windows session uses; offscreen picks another
+        from PySide6.QtGui import QFont
+        app.setFont(QFont("Segoe UI"))
     apply_theme(app)
-    assets = ROOT / "app" / "gui" / "help-assets"
-    assets.mkdir(exist_ok=True)
+    ASSETS.mkdir(exist_ok=True)
 
     def settle():
         for _ in range(5):
@@ -60,12 +57,18 @@ def capture(scratch):
     def shot(widget, name, rect=None):
         settle()
         pixmap = widget.grab(rect) if rect is not None else widget.grab()
-        assert pixmap.save(str(assets / name)), name
+        assert pixmap.save(str(ASSETS / name)), name
         print(f"Captured {name}: {pixmap.width()} × {pixmap.height()} px", flush=True)
 
-    experiment = make_mts_experiment(str(scratch / "demonstration"), n_frames=12)
-    image_dir = Path(experiment["images_dir"])
-    # A reproducible speckle specimen with gentle extension and a locally slipping patch.
+    return app, shot, settle
+
+
+def write_speckle_frames(image_dir, names):
+    """A reproducible speckle specimen with gentle extension and a locally slipping patch.
+    Returns the undeformed frame."""
+    import cv2
+    import numpy as np
+
     rng = np.random.default_rng(2026)
     base = np.full((420, 640, 3), 207, dtype=np.uint8)
     for _ in range(2500):
@@ -73,15 +76,118 @@ def capture(scratch):
         value = int(rng.integers(35, 165))
         cv2.circle(base, (int(x), int(y)), int(rng.integers(1, 4)), (value,) * 3, -1, cv2.LINE_AA)
     base = cv2.GaussianBlur(base, (3, 3), .5)
-    for t, name in enumerate(experiment["names"]):
+    for t, name in enumerate(names):
         matrix = np.float32([[1 + .007 * t, 0, -.007 * t * 320], [0, 1 - .002 * t, .002 * t * 210]])
         frame = cv2.warpAffine(base, matrix, (640, 420), borderMode=cv2.BORDER_REFLECT)
         if t:
             shifted = cv2.warpAffine(frame, np.float32([[1, 0, 1.1*t], [0, 1, .3*t]]), (640, 420))
             frame[120:220, 410:540] = shifted[120:220, 410:540]
-        path = image_dir / name
+        path = Path(image_dir) / name
         assert cv2.imwrite(str(path), frame)
         os.utime(path, (1700000000 + t*.1, 1700000000 + t*.1))
+    return base
+
+
+def write_demo_sensor(path, duration_s):
+    """A tensile test as the MTS records it: slack with noise, a toe region, then a linear ramp."""
+    import numpy as np
+    from tests.test_mts_uniaxial import _write_sensor
+
+    rng = np.random.default_rng(7)
+    t = np.linspace(0.0, duration_s, 2400)
+    onset, toe = 0.18 * duration_s, 0.14 * duration_s
+    load = np.clip((t - onset) / toe, 0, None)
+    force = np.where(load < 1, 0.9 * load ** 2, 0.9 + 1.8 * (load - 1)) * 1.6
+    force_a = force + 0.025 * rng.standard_normal(t.size) + 0.02
+    force_b = 0.96 * force + 0.025 * rng.standard_normal(t.size) + 0.01
+    disp = 0.6 * t / duration_s
+    _write_sensor(str(path), [t, disp, force_a, 0.8 * disp, force_b],
+                  ["Time", "Achse-2 Weg", "Achse-2 Kraft Filter", "Achse-4 Weg", "Achse-4 Kraft Filter"],
+                  ["Sec", "mm", "N", "mm", "N"])
+
+
+def capture_mts(scratch, shot, settle):
+    """The MTS Uniaxial window on a demonstration test: Sync & crop, Reference and Analyze."""
+    from PySide6.QtWidgets import QMessageBox
+    from unittest.mock import patch
+    from app.gui.main_window import MainWindow
+    from app.plugins.api import PluginContext
+    from plugins.mts_uniaxial import window as mts_window
+    from plugins.mts_uniaxial.reference_algorithms import PREFORCE
+    from tests.test_mts_uniaxial import make_mts_experiment
+
+    experiment = make_mts_experiment(str(scratch / "mts-demonstration" / "specimen-3"), n_frames=12)
+    write_speckle_frames(experiment["images_dir"], experiment["names"])
+    write_demo_sensor(experiment["sensor_file"], duration_s=1.2)
+
+    host = MainWindow()
+    host.resize(1400, 850)
+    host.show()
+    mts = mts_window.MtsUniaxialWindow(PluginContext(host, "mts_uniaxial"),
+                                       host.session.plugin("mts_uniaxial"))
+    mts.resize(1040, 760)
+    mts.show()
+    mts._set_root_candidate(experiment["root"])
+    mts._on_load()
+    assert mts._page == mts_window.SYNC_CROP
+    n = mts.engine.state.sensor.n_samples
+    mts.crop_range.applyValues(int(n * .06), int(n * .93))
+    shot(mts, "mts-crop.png")
+
+    mts._go_to_step(mts_window.REFERENCE)
+    lo, hi = mts.search_range.values()
+    mts.search_range.applyValues(lo, lo + int((hi - lo) * .45))
+    mts.algo_box.setCurrentText(PREFORCE)
+    mts.preforce_spin.setValue(0.2)
+    mts._on_detect_reference()
+    assert mts.engine.state.ref_image_global is not None
+    mts.resize(1040, 1100)  # tall enough for the method, the result and the search window
+    shot(mts, "mts-reference.png")
+    mts.resize(1040, 760)
+
+    host.session.set_roi_rectangle(65, 55, 575, 365)
+    host.session.detect_corners(maxCorners=160, minDistance=18)
+    host.session.track()
+    mts._go_to_step(mts_window.ANALYZE)
+    assert mts.engine.kinematics() is not None
+    mts.show_outliers_chk.setChecked(True)
+    shot(mts, "mts-analyze.png")
+    mts._on_apply_ransac()
+    mts._on_export()
+    mts._on_export_measures()
+    assert (Path(experiment["root"]) / "mts_uniaxial_project" / "measures.csv").is_file()
+    mts.close()
+    # The demonstration session is never saved: discard it when the window asks.
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
+        host.close()
+    print("MTS checks passed: load, crop, reference, tracking, RANSAC, both exports.")
+
+
+def capture(scratch):
+    import cv2
+    import numpy as np
+    from PySide6.QtCore import QPointF, QRect, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMessageBox
+    from unittest.mock import patch
+    from app.core.cleanup import BandFilter
+    from app.core.image_pair import AlignedImagePairSequence, save_pair_setup, load_pair_setup
+    from app.core.pair_transform import PairAlignment
+    from app.core.roi import ROI
+    from app.core.export import export, export_csv
+    from app.gui.main_window import MainWindow
+    from app.gui.pair_alignment import PairAlignmentDialog
+    from app.plugins.api import PluginContext
+    from plugins.affine_zones.zones import AffineZonesWindow
+    from plugins.pressure_strain.window import PressureStrainWindow
+    from plugins.pressure_strain.analysis import export_plot_csv
+    from tests.test_mts_uniaxial import make_mts_experiment
+
+    app, shot, settle = _qt()
+
+    experiment = make_mts_experiment(str(scratch / "demonstration"), n_frames=12)
+    image_dir = Path(experiment["images_dir"])
+    base = write_speckle_frames(image_dir, experiment["names"])
 
     host = MainWindow()
     host.menuBar().setNativeMenuBar(False)
@@ -195,24 +301,7 @@ def capture(scratch):
     shot(alignment, "alignment.png")
     alignment.close()
 
-    mts = MtsUniaxialWindow(PluginContext(host, "mts_uniaxial"))
-    mts.resize(870, 920)
-    mts.show()
-    mts._set_root_candidate(experiment["root"])
-    mts._on_load()
-    mts._on_detect_reference()
-    settle()
-    shot(mts.sec_crop, "mts-crop.png")
-    shot(mts.sec_reference, "mts-reference.png")
-    assert mts.pstate.ref_image_global is not None
-    host.state.roi = ROI([(65, 55), (575, 55), (575, 365), (65, 365)])
-    host._detect_shi_tomasi()
-    host._run_tracking()
-    assert mts.kinematics() is not None
-    mts._on_export()
-    mts._on_export_measures()
-    assert (Path(experiment["root"]) / "mts_uniaxial_project" / "measures.csv").is_file()
-    mts.close()
+    capture_mts(scratch, shot, settle)
     # The demonstration session is never saved: discard it when the window asks.
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
         host.close()

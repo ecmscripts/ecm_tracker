@@ -67,7 +67,7 @@ from .engine import (
     MEASURE_COLUMNS,
     ResumeError,
 )
-from .reference_algorithms import PREFORCE, REGISTRY
+from .reference_algorithms import ELASTIC_ENERGY, PREFORCE, REGISTRY
 from .signal_plot import SignalPlot
 from .state import Step
 from .widgets import (
@@ -157,11 +157,25 @@ def _size_text(path: str) -> str:
     return ""
 
 
+_ALGORITHM_HINTS = {
+    "Force onset (5x baseline noise)":
+        "The first sample where the force rises above five times the noise of the window's start.",
+    "Force-displacement knee (max curvature)":
+        "The point of strongest curvature of the force–displacement curve (toe to linear region).",
+    PREFORCE: "The first sample whose force exceeds the threshold.",
+    ELASTIC_ENERGY:
+        "Fits a spring-hinge model and takes its minimum stored elastic energy: the start of the "
+        "clean tensile branch. Needs at least 20 samples in the search window.",
+}
+
+
 def _algorithm_hint(name: str) -> str:
+    """One line on what a reference method picks (its docstring for methods added later)."""
+    if name in _ALGORITHM_HINTS:
+        return _ALGORITHM_HINTS[name]
     fn = REGISTRY.get(name)
     doc = inspect.getdoc(fn) if fn is not None else ""
-    first = (doc or "").split("\n\n")[0].replace("\n", " ").replace("``", "")
-    return first.replace("threshold (a user-set", "threshold below (a user-set")
+    return (doc or "").split("\n\n")[0].replace("\n", " ").replace("``", "")
 
 
 def _same_path(a, b) -> bool:
