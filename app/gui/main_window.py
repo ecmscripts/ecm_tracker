@@ -173,6 +173,8 @@ class MainWindow(QMainWindow):
         self.analyses_panel.saveRequested.connect(self._save_analysis)
         self.analyses_panel.saveAsRequested.connect(self._save_analysis_as)
         self.analyses_panel.closeRequested.connect(self._close_analysis)
+        self.analyses_panel.flagRequested.connect(self._set_analysis_flag)
+        self.analyses_panel.viewChanged.connect(self._update_analysis_steps)
         self.analyses_panel.openFoldersRequested.connect(self._open_folders)
         self.analyses_panel.saveAllRequested.connect(self._save_all)
         analyses_layout.addWidget(self.analyses_panel)
@@ -763,8 +765,7 @@ class MainWindow(QMainWindow):
         active = self.session.active_analysis
         self.save_all_action.setEnabled(any(info.unsaved for info in infos))
         self.close_analysis_action.setEnabled(active is not None)
-        self.next_analysis_action.setEnabled(bool(infos) and (active is None or active < len(infos) - 1))
-        self.previous_analysis_action.setEnabled(bool(infos) and (active is None or active > 0))
+        self._update_analysis_steps()
         self.canvas.set_empty_hint(SELECT_HINT if infos and active is None else EMPTY_HINT)
 
     def _run_workspace(self, command, *args, **kwargs):
@@ -850,13 +851,35 @@ class MainWindow(QMainWindow):
         box.exec()
         return box.clickedButton() is images
 
-    def _step_analysis(self, step: int) -> None:
-        """Ctrl+PgDown / Ctrl+PgUp: the next / previous analysis of the list."""
-        count = len(self.session.analyses)
+    def _update_analysis_steps(self) -> None:
+        if hasattr(self, "next_analysis_action"):  # the panel exists before the menus
+            self.next_analysis_action.setEnabled(self._adjacent_analysis(1) is not None)
+            self.previous_analysis_action.setEnabled(self._adjacent_analysis(-1) is not None)
+
+    def _adjacent_analysis(self, step: int):
+        """The analysis ``step`` rows after (-1: before) the active one, as the Analyses list
+        shows them (sorted, filtered rows skipped); None at either end."""
+        shown = self.analyses_panel.visible_indices()
         active = self.session.active_analysis
-        target = (0 if step > 0 else count - 1) if active is None else active + step
-        if 0 <= target < count:
+        if active not in shown:  # nothing active, or it is filtered out: start at an end
+            return (shown[0] if step > 0 else shown[-1]) if shown else None
+        position = shown.index(active) + step
+        return shown[position] if 0 <= position < len(shown) else None
+
+    def _step_analysis(self, step: int) -> None:
+        """Ctrl+PgDown / Ctrl+PgUp: the next / previous analysis of the list as shown."""
+        target = self._adjacent_analysis(step)
+        if target is not None:
             self._switch_analysis(target)
+
+    def _set_analysis_flag(self, index: int, flag) -> None:
+        """Set the quality flag of analysis ``index`` (kept in its image folder at once)."""
+        if self.session.busy or self.scripting.busy:
+            return
+        try:
+            self.session.set_analysis_flag(self._analysis_ref(index), flag)
+        except (OSError, ValueError, IndexError) as exc:
+            QMessageBox.warning(self, "Could not set the quality flag", str(exc))
 
     def _open_folders(self) -> None:
         """File → Open Multiple Folders: choose a folder, then the image folders in it to open."""

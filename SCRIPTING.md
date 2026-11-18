@@ -125,6 +125,8 @@ session.analyses / session.active_analysis  # what is open (label, folder, count
 session.save_analysis(i) / session.save_all_projects()  # never-saved ones go next to their images
 session.default_project_path()            # <image folder>/<folder name>.ecmproj (numbered if taken)
 session.close_analysis(i)                 # discards its unsaved work
+session.set_analysis_flag(folder, "green")  # quality flag: "green" / "yellow" / "red" / None
+                                          # (written at once to <folder>/.ecm_tracker.json)
 session.open_files(paths, new_analysis=True)  # every open_* command takes new_analysis=True
 
 # parameters
@@ -201,7 +203,7 @@ session.save_all_projects()                    # exp_1/exp_1.ecmproj, exp_2/exp_
 * `open_directory`, `open_files`, `load_sequence`, `open_image_pair`, `open_pair_setup` and
   `open_project` replace the active analysis's content, as they always did; pass
   `new_analysis=True` to add a new analysis instead.
-* `switch_analysis`, `close_analysis` and `save_analysis` take an index of `session.analyses`
+* `switch_analysis`, `close_analysis`, `save_analysis` and `set_analysis_flag` take an index of `session.analyses`
   or the folder / project path an analysis was opened as (`session.analyses[i].key`). The GUI
   records the path, so a macro finds the same experiment again (one that is not open yet is
   opened) and replays headless.

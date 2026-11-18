@@ -187,6 +187,23 @@ QListWidget#analysisList::item { border-radius: 4px; }
 QListWidget#analysisList::item:hover { background: #f0f2f5; }
 QListWidget#analysisList::item:selected { background: #e7efff; }
 QLabel#analysisEmpty { color: #8a9099; }
+QWidget#analysisHeader { background: transparent; }
+QLabel#analysisSummary { background: transparent; color: #6b727a; font-size: 11px; }
+QToolButton#listToolButton { padding: 4px; border-radius: 6px; }
+QToolButton#listToolButton::menu-indicator { image: none; width: 0px; }
+QFrame#analysisFilterPopup {
+    background: #ffffff;
+    border: 1px solid #c9ced4;
+}
+QFrame#analysisFilterPopup QLabel, QFrame#analysisFilterPopup QCheckBox { background: transparent; }
+QLabel#analysisFilterHeading { font-weight: 600; color: #2b2f33; }
+QLabel#analysisFilterHint { color: #6b727a; font-size: 11px; }
+QListWidget#nameFilterList {
+    background: #ffffff;
+    border: 1px solid #d6dade;
+    border-radius: 6px;
+    outline: none;
+}
 
 /* ---- Plugin Manager window -------------------------------------------- */
 QListWidget#pluginList {

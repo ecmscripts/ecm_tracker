@@ -52,6 +52,9 @@ class AnalysisInfo:
     # place of the list index, so a recorded macro finds the same analysis again. None for one
     # opened another way and never saved.
     key: Optional[str] = None
+    # Its quality flag ("green", "yellow", "red"; None: not flagged), set by hand with
+    # Session.set_analysis_flag and kept in the image folder (app.core.analysis_flags).
+    flag: Optional[str] = None
 
 
 def file_signature(path) -> Optional[Tuple[int, int]]:
@@ -117,6 +120,8 @@ class Analysis:
         # While active: (content key, file signature) of its project file when that file held
         # the live state (after a save or open), so parking can tell the file still is that save.
         self.saved_state = None
+        # ((folder, key), flag): its quality flag as last read from (or written to) its folder.
+        self.flag_cache = None
 
     @property
     def opened(self) -> bool:

@@ -452,6 +452,64 @@ class SessionWorkspace(_Experiments):
         self.assertFalse(session.analyses[index].recovered)
         self.assertEqual(saved, session.project_path)
 
+    def test_quality_flags_are_kept_in_the_image_folder(self):
+        from app.core import analysis_flags
+        from app.core.image_sequence import discover
+        session = Session()
+        session.add_analyses(self.folders)
+        session.switch_analysis(1)
+        self.track(session)
+        session.save_all_projects()
+        self.assertEqual([i.flag for i in session.analyses], [None, None, None])
+        kinds = []
+        session.add_listener(kinds.append)
+        session.set_analysis_flag(str(self.folders[0]), "green")  # listed, never opened
+        session.set_analysis_flag(None, "RED")  # the active one; case is ignored
+        session.set_analysis_flag(2, "yellow")
+        self.assertEqual(kinds, [frozenset({WORKSPACE})] * 3)
+        self.assertEqual([i.flag for i in session.analyses], ["green", "red", "yellow"])
+        self.assertFalse(session.has_unsaved_changes)  # a note, not part of the analysis
+        self.assertFalse(any(i.unsaved for i in session.analyses))
+        self.assertEqual(analysis_flags.read_flags(self.folders[1]), {".": "red"})
+        session.switch_analysis(0)  # parking and opening keep the flags
+        self.assertEqual([i.flag for i in session.analyses], ["green", "red", "yellow"])
+        fresh = Session()
+        fresh.add_analyses(self.folders)
+        self.assertEqual([i.flag for i in fresh.analyses], ["green", "red", "yellow"])
+        session.set_analysis_flag(str(self.folders[2]), None)
+        self.assertEqual(analysis_flags.read_flags(self.folders[2]), {})
+        self.assertIsNone(session.analyses[2].flag)
+        with self.assertRaises(ValueError):
+            session.set_analysis_flag(0, "blue")
+        with self.assertRaises(SessionError):
+            session.set_analysis_flag(str(self.root), "green")  # not an open analysis
+        # The flag file is not an image, and keys it does not know are kept.
+        (self.folders[0] / analysis_flags.FILE_NAME).write_text(
+            '{"flags": {".": "green", "a ↔ b": "red"}, "other": 1}', encoding="utf-8")
+        analysis_flags.write_flag(self.folders[0], ".", "yellow")
+        self.assertEqual(analysis_flags.read_flags(self.folders[0]), {".": "yellow", "a ↔ b": "red"})
+        self.assertIn('"other": 1', (self.folders[0] / analysis_flags.FILE_NAME).read_text("utf-8"))
+        self.assertEqual(len(discover(str(self.folders[0]))), 6)
+        # Removing a flag that was never set writes nothing.
+        analysis_flags.write_flag(self.folders[2], ".", None)
+        os.remove(self.folders[2] / analysis_flags.FILE_NAME)
+        analysis_flags.write_flag(self.folders[2], ".", None)
+        self.assertFalse((self.folders[2] / analysis_flags.FILE_NAME).exists())
+
+    def test_a_flag_command_is_recorded_and_replays(self):
+        session = Session()
+        recorder = session.start_recording()
+        session.add_analyses(self.folders)
+        session.set_analysis_flag(str(self.folders[1]), "red")
+        script = recorder.script()
+        self.assertIn("set_analysis_flag(", script)
+        session.set_analysis_flag(str(self.folders[1]), None)
+        macro = self.root / "flags.py"
+        macro.write_text(script, encoding="utf-8")
+        replay = Session()
+        run_script(str(macro), session=replay)
+        self.assertEqual([i.flag for i in replay.analyses], [None, "red", None])
+
     def test_events_and_recording(self):
         session = Session()
         kinds = []
@@ -780,6 +838,104 @@ class WindowWorkspace(_Experiments):
         script = recorder.script()
         self.assertIn(f'switch_analysis(\n    r"{self.folders[2]}"', script)
         self.assertIn(f'close_analysis(\n    r"{self.folders[0]}"', script)
+
+    def test_flags_from_the_panel(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+        window = self.window()
+        window._add_analyses(self.folders)
+        session, panel = window.session, window.analyses_panel
+        panel.list.setCurrentRow(1)
+        QApplication.sendEvent(panel.list, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_3,
+                                                     Qt.KeyboardModifier.NoModifier, "3"))
+        self.assertEqual(session.analyses[1].flag, "red")
+        self.assertEqual(session.active_analysis, 0)  # flagging does not switch
+        # A click on a row's flag opens the flag menu instead of switching to the row.
+        rect = panel.list.visualItemRect(panel.list.item(2))
+        press = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(rect.left() + 10, rect.center().y()),
+                            QPointF(), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                            Qt.KeyboardModifier.NoModifier)
+        with patch.object(panel, "_show_flag_menu") as menu:
+            QApplication.sendEvent(panel.list.viewport(), press)
+        self.assertEqual(menu.call_args.args[0], 2)
+        flag_menu = panel._flag_menu(2, panel)
+        self.addCleanup(flag_menu.deleteLater)
+        self.assertEqual([a.isChecked() for a in flag_menu.actions() if not a.isSeparator()],
+                         [False, False, False, True])
+        self.assertEqual(session.active_analysis, 0)
+        recorder = session.start_recording()
+        panel._request_flag(2, "green")
+        self.assertIn("set_analysis_flag(", recorder.script())
+        self.assertIn(str(self.folders[2]), recorder.script())
+        self.assertEqual([i.flag for i in session.analyses], [None, "red", "green"])
+
+    def test_panel_sorts_and_filters_without_changing_the_session(self):
+        from app.core import settings
+        from app.gui.analyses_panel import SETTINGS_SECTION, AnalysesPanel, ListView, NameFilter
+        window = self.window()
+        window._add_analyses(self.folders)
+        session, panel = window.session, window.analyses_panel
+        session.set_analysis_flag(str(self.folders[0]), "yellow")
+        session.set_analysis_flag(str(self.folders[2]), "green")
+        panel._set_sort("flag", False)
+        self.assertEqual(panel.visible_indices(), [2, 0, 1])  # green, yellow, then unflagged
+        panel.list.itemClicked.emit(panel.list.item(0))  # the first row shows analysis 2
+        self.assertEqual(session.active_analysis, 2)
+        self.assertEqual([i.label for i in session.analyses], ["exp_1", "exp_2", "exp_3"])
+        window._step_analysis(1)  # the next row as shown: exp_1
+        self.assertEqual(session.active_analysis, 0)
+        panel._set_sort("name", True)
+        self.assertEqual(panel.visible_indices(), [2, 1, 0])
+
+        panel.set_view(ListView(sort="order", flags=frozenset({"green", "none"})))
+        self.assertEqual(panel.visible_indices(), [1, 2])
+        self.assertTrue(panel.summary.isVisibleTo(window))
+        self.assertIn("Showing 2 of 3", panel.summary.text())
+        self.assertEqual(settings.get_section(SETTINGS_SECTION)["flags"], ["green", "none"])
+        window._step_analysis(1)  # exp_1 (active) is filtered out: start at the first shown
+        self.assertEqual(session.active_analysis, 1)
+        panel.set_view(ListView(name_filters=[NameFilter("exp_2"), NameFilter("_3"), NameFilter("1", False)]))
+        self.assertEqual(panel.visible_indices(), [1, 2])
+        panel.set_view(ListView(name_filters=[NameFilter("exp_*3"), NameFilter("EXP_1")], match_all=False))
+        self.assertEqual(panel.visible_indices(), [0, 2])
+        panel.set_view(ListView(name_filters=[NameFilter("!_2")]))
+        self.assertEqual(panel.visible_indices(), [0, 2])
+        panel.clear_filters()
+        self.assertEqual(panel.visible_indices(), [0, 1, 2])
+        self.assertFalse(panel.summary.isVisibleTo(window))
+        self.assertEqual(panel.view.name_filters, [NameFilter("!_2", False)])  # kept, turned off
+        # A new panel (the next start) shows the remembered view.
+        panel.set_view(ListView(sort="name", descending=True, progress="untracked"))
+        other = AnalysesPanel()
+        self.addCleanup(other.deleteLater)
+        self.assertEqual(other.view, panel.view)
+
+    def test_the_filter_popup_edits_the_view(self):
+        window = self.window()
+        window._add_analyses(self.folders)
+        panel = window.analyses_panel
+        panel.show_filter_popup()
+        popup = panel._popup
+        self.addCleanup(popup.hide)
+        popup.new_name.setText("exp_1")
+        popup._add_name()
+        popup.new_name.setText("exp_3")
+        popup._add_name()
+        self.assertEqual(panel.visible_indices(), [0, 2])
+        popup.match.setCurrentIndex(1)  # all words: no name has both
+        self.assertEqual(panel.visible_indices(), [])
+        self.assertIn("No analysis matches", panel.summary.text())
+        popup.match.setCurrentIndex(0)
+        popup.names.item(0).setCheckState(Qt.CheckState.Unchecked)
+        self.assertEqual(panel.visible_indices(), [2])
+        popup.flag_boxes["none"].setChecked(False)
+        self.assertEqual(panel.visible_indices(), [])
+        popup._reset()
+        self.assertEqual(panel.visible_indices(), [0, 1, 2])
+        self.assertTrue(popup.flag_boxes["none"].isChecked())
+        popup.names.setCurrentRow(0)
+        popup._remove_name()
+        self.assertEqual([f.text for f in panel.view.name_filters], ["exp_3"])
 
     def test_scripts_lock_the_panel(self):
         window = self.window()

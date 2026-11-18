@@ -60,7 +60,7 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from app.core import project_io, tracker_io, trackers
+from app.core import analysis_flags, project_io, tracker_io, trackers
 from app.core.cleanup import Metrics, build_mask, compute_metrics, thresholds_from_filters
 from app.core.export import export, export_csv, export_strain
 from app.core.feature_detection import regular_grid, shi_tomasi
@@ -1848,6 +1848,33 @@ class Session:
                     successor.error = str(exc) or type(exc).__name__
 
     @command
+    def set_analysis_flag(self, analysis, flag) -> None:
+        """Mark an analysis (None: the active one) with a quality flag: ``"green"``,
+        ``"yellow"`` or ``"red"``, or None to remove it. The flag is a note about the
+        measurement, not part of its analysis: it is written at once to
+        ``.ecm_tracker.json`` in its image folder (so it is never an unsaved change, and a
+        folder that was only listed can be flagged too) and shown by :attr:`analyses`."""
+        flag = analysis_flags.validate_flag(flag)
+        entry = self._target(analysis)
+        if entry is None:
+            raise SessionError("No analysis is open.")
+        slot = self._flag_slot(entry)
+        if slot is None:
+            raise SessionError("This analysis has no image folder to keep its flag in.")
+        if self._flag(entry) == flag and analysis_flags.read_flag(*slot) == flag:
+            return
+        try:
+            analysis_flags.write_flag(*slot, flag)
+        except OSError as exc:
+            raise SessionError(f"Could not write the quality flag to {slot[0]}: {exc}") from exc
+        with self._change(WORKSPACE):
+            # Every analysis of that folder and key (normally one) shows the new flag.
+            for other in self._analyses:
+                if other.flag_cache is not None and other.flag_cache[0] == slot:
+                    other.flag_cache = (slot, flag)
+            entry.flag_cache = (slot, flag)
+
+    @command
     def save_analysis(self, analysis=None, path=None) -> str:
         """Save an analysis (default: the active one) as a project without switching to it: to
         ``path``, else to its project file, else to :meth:`default_project_path` (next to its
@@ -2038,13 +2065,41 @@ class Session:
                 folder=self._folder_of(s.sequence, s.source_dir), project_path=s.project_path,
                 active=True, opened=True, unsaved=s.has_unsaved_changes, n_frames=s.total_images,
                 n_seeds=self.n_seeds, n_points=self.n_points, n_active=self.n_active,
-                recovered=entry.recovered, key=key)
+                recovered=entry.recovered, key=key, flag=self._flag(entry))
         summary = entry.summary
         return AnalysisInfo(
             label=entry.label, folder=entry.folder, project_path=entry.project_path, active=False,
             opened=entry.opened, unsaved=entry.unsaved, n_frames=entry.n_frames,
             n_seeds=summary.get("seeds"), n_points=summary.get("points"),
-            n_active=summary.get("active"), recovered=entry.recovered, error=entry.error, key=key)
+            n_active=summary.get("active"), recovered=entry.recovered, error=entry.error, key=key,
+            flag=self._flag(entry))
+
+    def _flag_slot(self, entry: Analysis) -> Optional[Tuple[str, str]]:
+        """``(folder, key)``: where the quality flag of an analysis is kept (see
+        :mod:`app.core.analysis_flags`), or None when it has no folder."""
+        if entry is self._active:
+            sequence, source_dir = self.state.sequence, self.state.source_dir
+        else:
+            sequence, source_dir = entry.sequence, entry.source_dir
+        if sequence is not None:
+            folder = self._folder_of(sequence, source_dir)
+            pair = isinstance(sequence, AlignedImagePairSequence)
+            label = sequence_label(sequence, source_dir)
+        else:  # listed: what its folder or project says
+            folder, label = entry.folder, entry.label
+            pair = entry.stem is not None or " ↔ " in label
+        if not folder:
+            return None
+        return os.path.abspath(folder), (label if pair else analysis_flags.FOLDER_KEY)
+
+    def _flag(self, entry: Analysis) -> Optional[str]:
+        """The quality flag of an analysis (read from its folder once, then cached)."""
+        slot = self._flag_slot(entry)
+        if slot is None:
+            return None
+        if entry.flag_cache is None or entry.flag_cache[0] != slot:
+            entry.flag_cache = (slot, analysis_flags.read_flag(*slot))
+        return entry.flag_cache[1]
 
     def _new_analysis(self, path: str) -> Analysis:
         """A listed (not yet opened) analysis for an image folder or a project file."""
