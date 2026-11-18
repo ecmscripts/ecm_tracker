@@ -170,6 +170,16 @@ class ImageSequence:
                 return False
         return True
 
+    def relocate(self, paths: List[str]) -> None:
+        """The same files were moved (their folder renamed): read them from ``paths`` now. The
+        validation is kept, since renaming a folder changes neither the content nor the size and
+        modification time of its files (:meth:`unchanged_on_disk` checks them at the new paths)."""
+        paths = list(paths)
+        if len(paths) != len(self.paths):
+            raise ValueError("A moved sequence must keep its number of images")
+        self.paths = paths
+        self._cache.clear()
+
     def release_frames(self) -> None:
         """Drop the cached decoded frames; they are decoded again when next needed. The
         validation (fingerprint and file signatures) is kept."""

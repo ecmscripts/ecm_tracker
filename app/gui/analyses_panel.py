@@ -4,8 +4,10 @@ A row shows the analysis's quality flag (a green, yellow or red dot set by hand;
 when it has none), its name (its image folder) and a status line (frames, seeds, tracked and
 kept points, or that it has not been opened yet); the active analysis has an accent bar, and a
 dot marks unsaved changes. Clicking a row (or Enter) asks to switch to it; clicking its flag
-(or the keys 1, 2, 3 and 0) sets the flag. The window owns every action and refreshes the panel
-from ``Session.analyses``.
+(or the keys 1, 2, 3 and 0) sets the flag. Ctrl- and Shift-clicks select several rows without
+switching: flags then apply to every selected row, and F2 (or Rename in the context menu) renames
+one row's folder in place or opens the batch rename for several. The window owns every action
+and refreshes the panel from ``Session.analyses``; the selection survives refreshes.
 
 Above the list, a search box, a sort menu and a filter popup (flags, progress and saved *name
 filters*: words the analysis's name must, or with ``!`` must not, contain) choose which rows are
@@ -18,7 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, List, Optional
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -277,12 +279,61 @@ def paint_flag(painter: QPainter, rect: QRect, flag: Optional[str]) -> None:
     painter.restore()
 
 
+def folder_name(info: AnalysisInfo) -> str:
+    """The name a rename of the analysis changes: its image folder's name."""
+    return os.path.basename(os.path.normpath(info.folder)) if info.folder else info.label
+
+
+def _uid(info: AnalysisInfo, index: int):
+    """What identifies a row across refreshes: the analysis's uid (its list index without one)."""
+    return info.uid if info.uid is not None else ("index", index)
+
+
+def _item_uid(item: Optional[QListWidgetItem]):
+    if item is None or item.data(INFO_ROLE) is None:
+        return None
+    return _uid(item.data(INFO_ROLE), item.data(INDEX_ROLE))
+
+
 class _AnalysisDelegate(QStyledItemDelegate):
+    """Paints a row; its editor renames the row's folder in place (see AnalysesPanel.start_rename)."""
+
     ROW_HEIGHT = 44
     FLAG_SIZE = 11
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.initial_text: Optional[str] = None  # the next editor's text (else the folder name)
+        self.on_rename = None  # called with (info, new name) when an edit is committed
+
     def sizeHint(self, option, index) -> QSize:
         return QSize(max(0, option.rect.width()), self.ROW_HEIGHT)
+
+    # ---- the in-place rename editor --------------------------------------------------
+    def createEditor(self, parent, option, index):
+        editor = QLineEdit(parent)
+        editor.setObjectName("analysisRenameEditor")
+        editor.setToolTip("New folder name: Enter renames the folder, Esc cancels")
+        return editor
+
+    def setEditorData(self, editor, index) -> None:
+        info: AnalysisInfo = index.data(INFO_ROLE)
+        text = self.initial_text if self.initial_text is not None else folder_name(info)
+        self.initial_text = None
+        editor.setText(text)
+        editor.selectAll()
+
+    def updateEditorGeometry(self, editor, option, index) -> None:
+        rect = option.rect
+        height = max(editor.sizeHint().height(), 22)
+        editor.setGeometry(QRect(rect.left() + FLAG_COLUMN - 4, rect.top() + 2,
+                                 max(40, rect.width() - FLAG_COLUMN - 2), height))
+
+    def setModelData(self, editor, model, index) -> None:
+        # The list is never written: the window renames the folder and refreshes the panel.
+        info: AnalysisInfo = index.data(INFO_ROLE)
+        if info is not None and self.on_rename is not None:
+            self.on_rename(info, editor.text())
 
     @classmethod
     def flag_rect(cls, row_rect: QRect) -> QRect:
@@ -510,6 +561,8 @@ class AnalysesPanel(QWidget):
     saveAsRequested = Signal(int)
     closeRequested = Signal(int)
     flagRequested = Signal(int, object)  # index, "green" / "yellow" / "red" / None
+    renameRequested = Signal(int, str)  # index, the folder's new name (typed in place)
+    batchRenameRequested = Signal(object)  # [index, ...] in the order shown
     viewChanged = Signal()  # the rows shown or their order changed (sort, filters, search)
     openFoldersRequested = Signal()
     saveAllRequested = Signal()
@@ -519,6 +572,8 @@ class AnalysesPanel(QWidget):
         self._infos: List[AnalysisInfo] = []
         self._labels: List[str] = []
         self._row_keys = None
+        self._active_uid = None  # the active analysis the selection last followed
+        self._press_modifiers = Qt.KeyboardModifier.NoModifier
         self._popup: Optional[FilterPopup] = None
         self.view = ListView.from_dict(settings.get_section(SETTINGS_SECTION))
         layout = QVBoxLayout(self)
@@ -557,14 +612,18 @@ class AnalysesPanel(QWidget):
 
         self.list = QListWidget()
         self.list.setObjectName("analysisList")
-        self.list.setItemDelegate(_AnalysisDelegate(self.list))
-        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.delegate = _AnalysisDelegate(self.list)
+        self.delegate.on_rename = self._commit_rename
+        self.list.setItemDelegate(self.delegate)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        # Double-click opens a row; the in-place rename starts with F2 or the context menu.
+        self.list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.list.setUniformItemSizes(True)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._show_menu)
-        self.list.itemClicked.connect(self._on_item_chosen)
+        self.list.itemClicked.connect(self._on_item_clicked)
         self.list.itemActivated.connect(self._on_item_chosen)
         self.list.installEventFilter(self)
         self.list.viewport().installEventFilter(self)
@@ -602,10 +661,14 @@ class AnalysesPanel(QWidget):
     def _fill(self) -> None:
         infos, labels = self._infos, self._labels
         order = display_order(infos, labels, self.view)
-        row_keys = [(index, labels[index], infos[index].folder) for index in order]
+        row_keys = [(_uid(infos[index], index), labels[index], infos[index].folder) for index in order]
+        selected = {_item_uid(item) for item in self.list.selectedItems()}
+        current_uid = _item_uid(self.list.currentItem())
+        active_uid = next((_uid(info, i) for i, info in enumerate(infos) if info.active), None)
         self.list.blockSignals(True)
         try:
-            if row_keys != self._row_keys:
+            rebuilt = row_keys != self._row_keys
+            if rebuilt:
                 scroll = self.list.verticalScrollBar().value()
                 self.list.clear()
                 for _ in order:
@@ -621,12 +684,27 @@ class AnalysesPanel(QWidget):
                 item.setData(INFO_ROLE, info)
                 item.setData(INDEX_ROLE, index)
                 item.setToolTip(tooltip_text(info))
+                flags = item.flags() | Qt.ItemFlag.ItemIsEditable
+                item.setFlags(flags if not info.pair else flags & ~Qt.ItemFlag.ItemIsEditable)
                 if info.active:
                     active_row = row
-            if active_row is not None:
-                self.list.setCurrentRow(active_row)
-            else:
-                self.list.clearSelection()
+            if active_uid != self._active_uid or (rebuilt and not selected):
+                # Another analysis became active: the selection follows it.
+                if active_row is not None:
+                    self.list.setCurrentRow(active_row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                else:
+                    self.list.clearSelection()
+            elif rebuilt:  # the same rows in a new order (sorted, renamed, one closed): kept
+                selection = self.list.selectionModel()
+                for row in range(self.list.count()):
+                    item = self.list.item(row)
+                    uid = _item_uid(item)
+                    if uid == current_uid:
+                        self.list.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
+                    item.setSelected(uid in selected)
+                if not selection.hasSelection() and active_row is not None:
+                    self.list.setCurrentRow(active_row, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self._active_uid = active_uid
         finally:
             self.list.blockSignals(False)
         self.list.viewport().update()
@@ -717,10 +795,30 @@ class AnalysesPanel(QWidget):
         self._popup.show()
         self._popup.new_name.setFocus()
 
+    def selected_indices(self) -> List[int]:
+        """The selected analyses' indices (in ``Session.analyses``) in the order shown; rows
+        hidden by the filters are left out."""
+        items = (self.list.item(row) for row in range(self.list.count()))
+        return [item.data(INDEX_ROLE) for item in items
+                if item.isSelected() and not item.isHidden() and self._index(item) is not None]
+
     # ---- interaction ----------------------------------------------------
     def _index(self, item: Optional[QListWidgetItem]) -> Optional[int]:
         index = None if item is None else item.data(INDEX_ROLE)
         return index if index is not None and 0 <= index < len(self._infos) else None
+
+    def _targets(self, index: int) -> List[int]:
+        """The rows an action on row ``index`` applies to: the selection when ``index`` is part
+        of it, else ``index`` alone."""
+        selected = self.selected_indices()
+        return selected if index in selected else [index]
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        # Ctrl / Shift (Cmd / Shift on macOS) clicks only select.
+        if self._press_modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+                                    | Qt.KeyboardModifier.MetaModifier):
+            return
+        self._on_item_chosen(item)
 
     def _on_item_chosen(self, item: QListWidgetItem) -> None:
         index = self._index(item)
@@ -731,16 +829,17 @@ class AnalysesPanel(QWidget):
         kind = event.type()
         if watched is self.list and kind == QEvent.Type.KeyPress:
             index = self._index(self.list.currentItem())
-            if index is not None:
+            if index is not None and self.list.state() != QAbstractItemView.State.EditingState:
                 if event.matches(QKeySequence.StandardKey.Delete):
                     self.closeRequested.emit(index)
                     return True
                 if event.key() in FLAG_KEYS and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
-                    self._request_flag(index, FLAG_KEYS[event.key()])
+                    self._request_flags(self._targets(index), FLAG_KEYS[event.key()])
                     return True
         elif watched is self.list.viewport() and kind in (
                 QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick) \
                 and event.button() == Qt.MouseButton.LeftButton:
+            self._press_modifiers = event.modifiers()
             position = event.position().toPoint()
             item = self.list.itemAt(position)
             index = self._index(item)
@@ -751,28 +850,80 @@ class AnalysesPanel(QWidget):
         return super().eventFilter(watched, event)
 
     def _request_flag(self, index: int, flag: Optional[str]) -> None:
-        if self._infos[index].flag != flag:
-            self.flagRequested.emit(index, flag)
+        self._request_flags([index], flag)
+
+    def _request_flags(self, indices: List[int], flag: Optional[str]) -> None:
+        for index in indices:
+            if self._infos[index].flag != flag:
+                self.flagRequested.emit(index, flag)
 
     def _flag_menu(self, index: int, parent) -> QMenu:
-        menu = QMenu("Quality Flag", parent)
-        current = self._infos[index].flag
+        indices = self._targets(index)
+        title = "Quality Flag" if len(indices) == 1 else f"Quality Flag ({len(indices)} Analyses)"
+        menu = QMenu(title, parent)
+        flags = {self._infos[i].flag for i in indices}
         for flag in FLAGS + (None,):
             if flag is None:
                 menu.addSeparator()
             action = menu.addAction(flag_icon(flag), f"{FLAG_TITLES[flag]}\t{FLAG_SHORTCUTS[flag]}",
-                                    lambda flag=flag: self._request_flag(index, flag))
+                                    lambda flag=flag: self._request_flags(indices, flag))
             action.setCheckable(True)
-            action.setChecked(current == flag)
+            action.setChecked(flags == {flag})
         return menu
 
     def _show_flag_menu(self, index: int, global_position) -> None:
         self._flag_menu(index, self).exec(global_position)
 
+    # ---- renaming -------------------------------------------------------
+    def rename_selected(self) -> None:
+        """F2: rename the selected row's folder in place, or open the batch rename for several
+        selected rows (with none selected: the active analysis)."""
+        indices = self.selected_indices()
+        if not indices:
+            indices = [i for i, info in enumerate(self._infos) if info.active]
+        if len(indices) > 1:
+            if any(not self._infos[i].pair for i in indices):
+                self.batchRenameRequested.emit(indices)
+        elif indices and not self._infos[indices[0]].pair:
+            self.start_rename(indices[0])
+
+    def start_rename(self, index: int, text: Optional[str] = None) -> bool:
+        """Open the in-place editor on analysis ``index``'s row, with ``text`` (default: the
+        folder's name) selected. False when the row is not shown or cannot be renamed."""
+        item = next((self.list.item(row) for row in range(self.list.count())
+                     if self.list.item(row).data(INDEX_ROLE) == index), None)
+        if (item is None or item.isHidden() or not item.flags() & Qt.ItemFlag.ItemIsEditable
+                or self.list.state() == QAbstractItemView.State.EditingState):
+            return False
+        # Selects only it (only a click opens a row).
+        self.list.setCurrentItem(item, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.list.scrollToItem(item)
+        self.delegate.initial_text = text
+        self.list.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.list.editItem(item)
+        return True
+
+    def _commit_rename(self, info: AnalysisInfo, text: str) -> None:
+        """The in-place editor was committed (Enter, or the focus moved away)."""
+        uid = info.uid
+        if text == folder_name(info) or uid is None:
+            return
+
+        def request():  # once the editor has closed: the rename rebuilds the rows
+            index = next((i for i, other in enumerate(self._infos) if other.uid == uid), None)
+            if index is not None:
+                self.renameRequested.emit(index, text)
+
+        QTimer.singleShot(0, request)
+
     def _show_menu(self, position) -> None:
         item = self.list.itemAt(position)
         index = self._index(item)
         if index is None:
+            return
+        indices = self._targets(index)
+        if len(indices) > 1:
+            self._show_selection_menu(indices, index, position)
             return
         info = self._infos[index]
         menu = QMenu(self)
@@ -784,6 +935,8 @@ class AnalysesPanel(QWidget):
         flags = self._flag_menu(index, menu)
         flags.setIcon(flag_icon(info.flag))
         menu.addMenu(flags)
+        rename = menu.addAction("Rename Folder…\tF2", lambda: self.start_rename(index))
+        rename.setEnabled(not info.pair)
         menu.addSeparator()
         can_save = info.active or info.opened or info.recovered
         save = menu.addAction("Save", lambda: self.saveRequested.emit(index))
@@ -794,6 +947,18 @@ class AnalysesPanel(QWidget):
             menu.addAction("Show Images Folder", lambda: self._show_folder(info.folder))
         menu.addSeparator()
         menu.addAction("Close", lambda: self.closeRequested.emit(index))
+        menu.exec(self.list.viewport().mapToGlobal(position))
+
+    def _show_selection_menu(self, indices: List[int], index: int, position) -> None:
+        """The context menu of several selected rows."""
+        menu = QMenu(self)
+        rename = menu.addAction(f"Rename {len(indices)} Folders…\tF2",
+                                lambda: self.batchRenameRequested.emit(indices))
+        rename.setEnabled(any(not self._infos[i].pair for i in indices))
+        flags = self._flag_menu(index, menu)
+        shown = {self._infos[i].flag for i in indices}
+        flags.setIcon(flag_icon(shown.pop() if len(shown) == 1 else None))
+        menu.addMenu(flags)
         menu.exec(self.list.viewport().mapToGlobal(position))
 
     @staticmethod

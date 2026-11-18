@@ -60,7 +60,7 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from app.core import analysis_flags, project_io, tracker_io, trackers
+from app.core import analysis_flags, project_io, renaming, tracker_io, trackers
 from app.core.cleanup import Metrics, build_mask, compute_metrics, thresholds_from_filters
 from app.core.export import export, export_csv, export_strain
 from app.core.feature_detection import regular_grid, shi_tomasi
@@ -1874,6 +1874,253 @@ class Session:
                     other.flag_cache = (slot, flag)
             entry.flag_cache = (slot, flag)
 
+    def check_rename(self, names) -> List[Optional[str]]:
+        """Why the analyses of ``names`` (as for :meth:`rename_analyses`) cannot get these folder
+        names: one entry per item, in order, None where the rename is possible (or the name is
+        unchanged). Changes nothing; a batch-rename preview shows these."""
+        return self._rename_plan(names)[1]
+
+    @command
+    def rename_analysis(self, analysis, name: str, *, rename_projects: bool = True) -> str:
+        """Rename the image folder of one analysis (None: the active one) to ``name`` (a folder
+        name, not a path); see :meth:`rename_analyses`. Returns the folder's new path."""
+        return self.rename_analyses({analysis: name}, rename_projects=rename_projects)[0]
+
+    @command
+    def rename_analyses(self, names, *, rename_projects: bool = True) -> List[str]:
+        """Rename the image folders of analyses on disk: ``names`` maps each analysis (an index
+        of :attr:`analyses`, or the folder / project path it was opened as) to its folder's new
+        name (a name, not a path), as a dict or as ``(analysis, name)`` pairs.
+
+        Everything that refers to the folders follows them: with ``rename_projects``, the
+        project files in a folder named after it (``<old>.ecmproj``, ``<old>-2.ecmproj`` ...)
+        get the new name; every project file in the renamed folders and every project and
+        crash-recovery copy of an open analysis is rewritten with the new image paths (keeping
+        its modification time), and every open analysis is updated (the active one keeps its
+        unsaved changes, current frame and cleanup history). Quality flags move with their folder.
+
+        All or nothing: the names are checked first (see :meth:`check_rename`, a SessionError
+        lists the problems), and if renaming fails on disk (e.g. a file in the folder is in use)
+        everything renamed so far is renamed back before the error is raised. An image pair has
+        no folder of its own; an open image pair whose images would move must be closed first.
+        Returns the new folder path of each item, in order."""
+        rows, problems = self._rename_plan(names)
+        if any(problems):
+            lines = [f"{self._rename_title(entry, folder, analysis)}: {problem}"
+                     for (analysis, entry, folder, _), problem in zip(rows, problems) if problem]
+            raise SessionError(("Cannot rename this folder" if len(lines) == 1 else
+                                f"Cannot rename {len(lines)} folders") + ":\n" + "\n".join(lines))
+        moves = {}
+        for _, _, folder, name in rows:
+            target = os.path.join(os.path.dirname(folder), name)
+            if name != os.path.basename(folder):
+                moves.setdefault(os.path.normcase(folder), (folder, target))
+        moves = list(moves.values())
+        if moves:
+            self._rename_folders(moves, rename_projects)
+        return [os.path.join(os.path.dirname(folder), name) for _, _, folder, name in rows]
+
+    def _rename_plan(self, names):
+        """``(rows, problems)``: ``rows`` is ``[(analysis, entry, folder, name), ...]`` for the
+        items of ``names`` (entry / folder None where it cannot be found), ``problems`` why each
+        cannot be renamed (None: it can, or keeps its name)."""
+        if isinstance(names, dict):
+            items = list(names.items())
+        elif isinstance(names, (str, bytes, os.PathLike)) or not isinstance(names, Iterable):
+            raise TypeError("names maps each analysis to its folder's new name (a dict, or "
+                            "(analysis, name) pairs)")
+        else:
+            items = [tuple(item) for item in names]
+            if any(len(item) != 2 for item in items):
+                raise TypeError("names holds (analysis, new folder name) pairs")
+        self._active_entry()
+        by_key = {}  # the analyses by the paths they are named by (one lookup for many items)
+        for entry in self._analyses:
+            for key in self._keys(entry):
+                by_key.setdefault(os.path.normcase(os.path.abspath(key)), entry)
+        rows, problems = [], []
+        for analysis, name in items:
+            entry = folder = problem = None
+            try:
+                if isinstance(analysis, (str, os.PathLike)):
+                    entry = by_key.get(os.path.normcase(os.path.abspath(os.fspath(analysis))))
+                    if entry is None:
+                        raise SessionError(f"No open analysis was opened from {os.fspath(analysis)}")
+                else:
+                    entry = self._target(analysis)
+                if entry is None:
+                    raise SessionError("No analysis is open.")
+            except (SessionError, IndexError, TypeError) as exc:
+                problem = str(exc)
+            if problem is None and not isinstance(name, str):
+                problem = f"A folder name is text, not {type(name).__name__}."
+            if problem is None:
+                folder = self._rename_folder(entry)
+                if folder is None:
+                    problem = "An image pair has no folder of its own to rename."
+            rows.append((analysis, entry, folder, name))
+            problems.append(problem)
+        # The same folder named more than once (two analyses of one folder): one rename.
+        first = {}
+        for i, (_, _, folder, name) in enumerate(rows):
+            if problems[i] is None:
+                j = first.setdefault(os.path.normcase(folder), i)
+                if j != i and rows[j][3] != name:
+                    problems[i] = f"The same folder is also renamed to {rows[j][3]}."
+        unique = [i for i in first.values() if problems[i] is None]
+        checked = renaming.check_renames([rows[i][2] for i in unique], [rows[i][3] for i in unique])
+        for i, problem in zip(unique, checked):
+            problems[i] = problem
+        for i, (_, _, folder, name) in enumerate(rows):  # repeats share their first's verdict
+            if problems[i] is None and first.get(os.path.normcase(folder or "")) not in (None, i):
+                problems[i] = problems[first[os.path.normcase(folder)]]
+        # An open image pair cannot follow its images (its sources are fixed when it is built).
+        pairs = [other for other in self._analyses
+                 if isinstance(self._sequence_of(other)[0], AlignedImagePairSequence)]
+        for i in unique:
+            folder, name = rows[i][2], rows[i][3]
+            if problems[i] is not None or name == os.path.basename(folder):
+                continue
+            for other in pairs:
+                if any(renaming.is_inside(p, folder) for p in self._sequence_of(other)[0].paths):
+                    problems[i] = (f"The open image pair {self._info(other, other is self._active).label} "
+                                   "uses images in this folder. Close it first.")
+                    break
+        return rows, problems
+
+    def _rename_folder(self, entry: Analysis) -> Optional[str]:
+        """The image folder a rename of ``entry`` renames (None: an image pair)."""
+        if self._is_pair(entry):
+            return None
+        sequence, source_dir = self._sequence_of(entry)
+        folder = self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
+        return os.path.normpath(folder) if folder else None
+
+    def _rename_title(self, entry, folder, analysis) -> str:
+        if folder:
+            return os.path.basename(folder)
+        if entry is not None:
+            return self._info(entry, entry is self._active).label
+        return str(analysis)
+
+    def _rename_folders(self, moves, rename_projects: bool) -> None:
+        """Rename the checked folders ``[(old, new), ...]`` and update everything that refers to
+        them (see :meth:`rename_analyses`)."""
+        folders = renaming.PathMap(moves)
+        active = self._active_entry()
+        s = self.state
+        # The active analysis is parked around the rename when anything it uses moves, so it
+        # comes back exactly as it was, reading its files (and its plugins' files) from the new
+        # place.
+        park = active is not None and (
+            any(folders.moved(p) for p in (s.source_dir, s.project_path, s.pair_setup_path))
+            or self._sequence_moves(s.sequence, folders))
+        with self._change(*(_ANALYSIS_KINDS if park else (WORKSPACE,))), self._transition():
+            if park:
+                self._park(active)  # raises (changing nothing) if it cannot be stored
+                self._active = None
+            try:
+                paths, signatures = self._move_on_disk(moves, rename_projects)
+                for entry in self._analyses:
+                    self._move_entry(entry, paths, signatures)
+            finally:
+                if park:
+                    try:
+                        self._install_analysis(active, self._prepare_analysis(active, False, None))
+                    except Exception as exc:  # the rename itself is done (or undone)
+                        self._unload_live()
+                        active.error = str(exc) or type(exc).__name__
+
+    @staticmethod
+    def _sequence_moves(sequence, paths: "renaming.PathMap") -> bool:
+        if sequence is None:
+            return False
+        return any(paths.moved(folder) for folder in {os.path.dirname(p) for p in sequence.paths})
+
+    def _move_on_disk(self, moves, rename_projects: bool):
+        """Rename the folders, then the project files named after them, then rewrite the paths
+        in every project file concerned. Returns ``(paths, signatures)``: the
+        :class:`~app.core.renaming.PathMap` of all renames, and ``{normcase(path): (signature
+        before, after)}`` of the rewritten files. On failure everything is undone and the error
+        raised."""
+        mover = renaming.Mover()
+        rewritten = []  # (path now, path before) of the rewritten project files
+        paths = renaming.PathMap(moves)
+        try:
+            mover.move_folders(moves)
+            files = []
+            if rename_projects:
+                for old, new in moves:
+                    for path, target in renaming.project_renames(new, os.path.basename(old),
+                                                                 os.path.basename(new)):
+                        if path != target:  # (only the case differs: still renamed)
+                            mover.rename(path, target)
+                            files.append((path, target))
+            paths = renaming.PathMap(moves, files)
+            before = paths.inverse()
+            projects = {}  # normcase(path now): (path now, path before)
+            for _, new in moves:
+                for name in sorted(os.listdir(new)):
+                    path = os.path.join(new, name)
+                    if (name.lower().endswith(project_io.SUFFIX) and not name.startswith(".")
+                            and os.path.isfile(path)):
+                        projects.setdefault(os.path.normcase(path), (path, before(path)))
+            for entry in self._analyses:
+                kept = [entry.file, entry.project_path, entry.copy_of,
+                        self._scratch_path(entry) if entry.has_scratch else None]
+                for path in filter(None, kept):
+                    now = paths(path)
+                    if os.path.isfile(now):
+                        projects.setdefault(os.path.normcase(now), (now, path))
+            signatures = {}
+            for key, (path, old_path) in projects.items():
+                signature = file_signature(path)
+                try:
+                    changed = project_io.relocate_project(path, paths, old_path)
+                except ValueError:
+                    continue  # not a readable project: nothing of the analyses to update
+                if changed:
+                    rewritten.append((path, old_path))
+                    signatures[key] = (signature, file_signature(path))
+        except BaseException as exc:
+            problems = mover.rollback()
+            back = paths.inverse()
+            for path, old_path in reversed(rewritten):
+                try:
+                    project_io.relocate_project(old_path, back, path)
+                except (OSError, ValueError) as undo:
+                    problems.append(f"{old_path}: {undo}")
+            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            if problems:
+                raise SessionError(f"{reason}\n\nUndoing the rename failed too:\n" + "\n".join(problems)) from exc
+            if isinstance(exc, OSError):
+                raise SessionError(f"{reason}\n\nNothing was renamed.") from exc
+            raise
+        return paths, signatures
+
+    def _move_entry(self, entry: Analysis, paths: "renaming.PathMap", signatures: dict) -> None:
+        """Point an analysis's bookkeeping at the renamed folders and files."""
+        moved_folder = paths.moved(entry.folder)
+        entry.folder = paths(entry.folder)
+        entry.file = paths(entry.file)
+        entry.project_path = paths(entry.project_path)
+        entry.copy_of = paths(entry.copy_of)
+        entry.source_dir = paths(entry.source_dir)
+        entry.pair_setup_path = paths(entry.pair_setup_path)
+        if entry.origin is not None:
+            entry.origin = (entry.origin[0], paths(entry.origin[1]))
+        sequence = entry.sequence
+        if (sequence is not None and not isinstance(sequence, AlignedImagePairSequence)
+                and self._sequence_moves(sequence, paths)):
+            sequence.relocate([paths(p) for p in sequence.paths])
+        if entry.file_signature is not None and entry.file:
+            change = signatures.get(os.path.normcase(entry.file))
+            if change is not None:  # rewritten: still its save if it was before
+                entry.file_signature = change[1] if entry.file_signature == change[0] else None
+        if moved_folder and not self._is_pair(entry):
+            entry.label = folder_label(entry.folder)
+        entry.flag_cache = None
+
     @command
     def save_analysis(self, analysis=None, path=None) -> str:
         """Save an analysis (default: the active one) as a project without switching to it: to
@@ -2065,29 +2312,39 @@ class Session:
                 folder=self._folder_of(s.sequence, s.source_dir), project_path=s.project_path,
                 active=True, opened=True, unsaved=s.has_unsaved_changes, n_frames=s.total_images,
                 n_seeds=self.n_seeds, n_points=self.n_points, n_active=self.n_active,
-                recovered=entry.recovered, key=key, flag=self._flag(entry))
+                recovered=entry.recovered, key=key, flag=self._flag(entry), uid=entry.uid,
+                pair=self._is_pair(entry))
         summary = entry.summary
         return AnalysisInfo(
             label=entry.label, folder=entry.folder, project_path=entry.project_path, active=False,
             opened=entry.opened, unsaved=entry.unsaved, n_frames=entry.n_frames,
             n_seeds=summary.get("seeds"), n_points=summary.get("points"),
             n_active=summary.get("active"), recovered=entry.recovered, error=entry.error, key=key,
-            flag=self._flag(entry))
+            flag=self._flag(entry), uid=entry.uid, pair=self._is_pair(entry))
+
+    def _sequence_of(self, entry: Analysis):
+        """``(sequence, source_dir)`` of an analysis: the live ones while it is active, its
+        parked ones (None, None before it was opened)."""
+        if entry is self._active:
+            return self.state.sequence, self.state.source_dir
+        return entry.sequence, entry.source_dir
+
+    def _is_pair(self, entry: Analysis) -> bool:
+        sequence, _ = self._sequence_of(entry)
+        if sequence is not None:
+            return isinstance(sequence, AlignedImagePairSequence)
+        return entry.stem is not None or " ↔ " in entry.label  # listed: what its project says
 
     def _flag_slot(self, entry: Analysis) -> Optional[Tuple[str, str]]:
         """``(folder, key)``: where the quality flag of an analysis is kept (see
         :mod:`app.core.analysis_flags`), or None when it has no folder."""
-        if entry is self._active:
-            sequence, source_dir = self.state.sequence, self.state.source_dir
-        else:
-            sequence, source_dir = entry.sequence, entry.source_dir
+        sequence, source_dir = self._sequence_of(entry)
+        pair = self._is_pair(entry)
         if sequence is not None:
             folder = self._folder_of(sequence, source_dir)
-            pair = isinstance(sequence, AlignedImagePairSequence)
             label = sequence_label(sequence, source_dir)
         else:  # listed: what its folder or project says
             folder, label = entry.folder, entry.label
-            pair = entry.stem is not None or " ↔ " in label
         if not folder:
             return None
         return os.path.abspath(folder), (label if pair else analysis_flags.FOLDER_KEY)

@@ -22,7 +22,8 @@ SECTIONS = [
     ("Projects", ["save_project", "open_project", "save_project_copy"]),
     ("Several analyses (the workspace)", [
         "add_analyses", "open_analysis", "switch_analysis", "close_analysis", "save_analysis",
-        "set_analysis_flag", "save_all_projects", "find_analysis", "default_project_path",
+        "set_analysis_flag", "rename_analysis", "rename_analyses", "check_rename",
+        "save_all_projects", "find_analysis", "default_project_path",
         "recover_analyses", "checkpoint"]),
     ("Export / save", ["export_npy", "export_csv", "export_strain", "save_trackers", "load_trackers"]),
     ("Plugins", ["plugin"]),

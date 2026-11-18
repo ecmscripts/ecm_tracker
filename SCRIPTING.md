@@ -127,6 +127,9 @@ session.default_project_path()            # <image folder>/<folder name>.ecmproj
 session.close_analysis(i)                 # discards its unsaved work
 session.set_analysis_flag(folder, "green")  # quality flag: "green" / "yellow" / "red" / None
                                           # (written at once to <folder>/.ecm_tracker.json)
+session.rename_analysis(folder, "new name")  # rename its image folder on disk (see below)
+session.rename_analyses({folder_a: "A", folder_b: "B"}, rename_projects=True)
+session.check_rename({folder_a: "A"})     # [problem or None, ...]: what a rename would refuse
 session.open_files(paths, new_analysis=True)  # every open_* command takes new_analysis=True
 
 # parameters
@@ -209,6 +212,16 @@ session.save_all_projects()                    # exp_1/exp_1.ecmproj, exp_2/exp_
   opened) and replays headless.
 * Plugin engines see a switch as a new image sequence (`SEQUENCE`). The list itself changing
   is the `WORKSPACE` change kind.
+* `rename_analyses` renames image folders on disk and everything follows them: project files
+  named after their folder (`<old>.ecmproj`, `<old>-2.ecmproj` ..., unless
+  `rename_projects=False`), the image paths inside every project file in the renamed folders
+  and of every open analysis (crash-recovery copies included; relative paths stay valid even
+  where a project's absolute paths come from another computer), the parked and active analyses
+  (the active one keeps its unsaved work, current frame and cleanup history), the quality
+  flags. It is all or nothing: every name is checked first (`check_rename`; names must be
+  valid on Windows and macOS, not taken, and not nested in another renamed folder), and a
+  failure on disk (a file in use) renames everything back. Image pairs have no folder of their
+  own; an open pair whose images would move must be closed first.
 
 ## Plugins
 

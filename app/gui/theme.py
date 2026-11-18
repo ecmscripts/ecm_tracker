@@ -186,6 +186,10 @@ QListWidget#analysisList {
 QListWidget#analysisList::item { border-radius: 4px; }
 QListWidget#analysisList::item:hover { background: #f0f2f5; }
 QListWidget#analysisList::item:selected { background: #e7efff; }
+QLineEdit#analysisRenameEditor { border: 1px solid #2563eb; border-radius: 4px; padding: 1px 4px; background: #ffffff; }
+QLabel#renameHint { color: #6b727a; }
+QLabel#renameError { color: #b42318; }
+QLabel#renameSummary[problem="true"] { color: #b42318; }
 QLabel#analysisEmpty { color: #8a9099; }
 QWidget#analysisHeader { background: transparent; }
 QLabel#analysisSummary { background: transparent; color: #6b727a; font-size: 11px; }

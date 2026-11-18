@@ -32,7 +32,7 @@ import json
 import os
 import zipfile
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 import numpy as np
 
@@ -158,6 +158,84 @@ def rebase_manifest(manifest: dict, base_dir) -> dict:
         spec["images"] = path_entry(spec["images"]["absolute"], base_dir)
         spec["source_dir"] = path_entry(spec["source_dir"]["absolute"], base_dir)
     return manifest
+
+
+def relocate_manifest(manifest: dict, moved: Callable, old_base, new_base) -> dict:
+    """A copy of ``manifest`` after files were moved or renamed (folders renamed on disk).
+
+    ``moved(path)`` says where an absolute path is now, returning ``path`` itself when it did
+    not move (an :class:`app.core.renaming.PathMap`); the project itself was in ``old_base``
+    and is in ``new_base`` now (the same folder when it did not move). Each relative path is
+    resolved from the old location and written for the new one, so it stays exact even where
+    the absolute path is stale (a project saved on another computer); the absolute paths, the
+    ``copy_of`` entry and the absolute paths in the plugins' states are moved as they are."""
+    manifest = copy.deepcopy(manifest)
+    old_base = os.path.abspath(os.fspath(old_base))
+    new_base = os.path.abspath(os.fspath(new_base))
+    same_base = os.path.normcase(old_base) == os.path.normcase(new_base)
+
+    def relative(path: str) -> str:
+        resolved = os.path.normpath(os.path.join(old_base, path))
+        now = moved(resolved)
+        if now is resolved and same_base:
+            return path
+        return portable_path(now, new_base)
+
+    def absolute(path: str) -> str:
+        now = moved(path)
+        return path if now is path else os.fspath(now).replace(os.sep, "/")
+
+    def relocate_entry(entry: dict) -> dict:
+        return {"relative": [relative(p) for p in entry["relative"]],
+                "absolute": [absolute(p) for p in entry["absolute"]]}
+
+    spec = manifest["sequence"]
+    if spec["kind"] == "pair":
+        spec["sources"] = relocate_entry(spec["sources"])
+        sources = spec["setup"].get("sources")
+        if isinstance(sources, list) and all(isinstance(p, str) for p in sources):
+            spec["setup"]["sources"] = [relative(p) for p in sources]
+    else:
+        spec["images"] = relocate_entry(spec["images"])
+        spec["source_dir"] = relocate_entry(spec["source_dir"])
+    if isinstance(manifest.get("copy_of"), str):
+        manifest["copy_of"] = os.fspath(moved(manifest["copy_of"]))
+    if "plugins" in manifest:
+        manifest["plugins"] = _move_strings(manifest["plugins"], moved)
+    return manifest
+
+
+def _move_strings(value, moved):
+    """``value`` (JSON data) with every string that is a moved absolute path replaced."""
+    if isinstance(value, dict):
+        return {key: _move_strings(item, moved) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_move_strings(item, moved) for item in value]
+    if isinstance(value, str):
+        return os.fspath(moved(value))
+    return value
+
+
+def relocate_project(path, moved: Callable, old_path=None) -> bool:
+    """Rewrite the paths in project file ``path`` after files were moved (see
+    :func:`relocate_manifest`; ``old_path``: where the project file itself was before, default
+    ``path``). The tracker data is copied as it is and the file keeps its modification time (it
+    still is the same save, and :func:`find_project` picks the newest). Returns True if the
+    file was rewritten, False when nothing in it moved. ValueError for a file that is not a
+    readable project, OSError when it cannot be written."""
+    path = os.path.abspath(os.fspath(path))
+    old_path = path if old_path is None else os.path.abspath(os.fspath(old_path))
+    manifest = read_manifest(path)
+    relocated = relocate_manifest(manifest, moved, os.path.dirname(old_path), os.path.dirname(path))
+    if relocated == manifest:
+        return False
+    project = read_project(path)
+    if project.manifest != manifest:
+        raise ValueError(f"The project file {path} changed while it was being updated.")
+    stat = os.stat(path)
+    write_project(path, relocated, tracker_bytes=project.trackers)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    return True
 
 
 def manifest_folder(manifest: dict, base_dir) -> str:

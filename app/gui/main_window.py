@@ -40,7 +40,7 @@ from app.core.pair_transform import PairAlignment
 from app.core.quality import frame_quality
 from app.core.roi import ROI
 from app.gui import autosave
-from app.gui.analyses_panel import AnalysesPanel
+from app.gui.analyses_panel import AnalysesPanel, folder_name
 from app.gui.canvas_view import EMPTY_HINT, CanvasView
 from app.gui.folders_dialog import OpenFoldersDialog
 from app.gui.point_tools import AddPointsTool, DeletePointsTool, snap
@@ -174,6 +174,8 @@ class MainWindow(QMainWindow):
         self.analyses_panel.saveAsRequested.connect(self._save_analysis_as)
         self.analyses_panel.closeRequested.connect(self._close_analysis)
         self.analyses_panel.flagRequested.connect(self._set_analysis_flag)
+        self.analyses_panel.renameRequested.connect(self._rename_analysis)
+        self.analyses_panel.batchRenameRequested.connect(self._batch_rename)
         self.analyses_panel.viewChanged.connect(self._update_analysis_steps)
         self.analyses_panel.openFoldersRequested.connect(self._open_folders)
         self.analyses_panel.saveAllRequested.connect(self._save_all)
@@ -323,6 +325,11 @@ class MainWindow(QMainWindow):
         self.previous_analysis_action = file_menu.addAction("Pre&vious Analysis")
         self.previous_analysis_action.setShortcut(QKeySequence(Qt.Modifier.CTRL | Qt.Key.Key_PageUp))
         self.previous_analysis_action.triggered.connect(lambda: self._step_analysis(-1))
+        self.rename_analyses_action = file_menu.addAction("&Rename Folders…")
+        self.rename_analyses_action.setShortcut("F2")
+        self.rename_analyses_action.setStatusTip(
+            "Rename the image folder of the selected analysis, or of several at once")
+        self.rename_analyses_action.triggered.connect(self._rename_selected)
         file_menu.addSeparator()
         self.save_trackers_action = file_menu.addAction("Save &Trackers...")
         self.save_trackers_action.triggered.connect(self._save_trackers)
@@ -765,6 +772,8 @@ class MainWindow(QMainWindow):
         active = self.session.active_analysis
         self.save_all_action.setEnabled(any(info.unsaved for info in infos))
         self.close_analysis_action.setEnabled(active is not None)
+        if hasattr(self, "rename_analyses_action"):  # the panel exists before the menus
+            self.rename_analyses_action.setEnabled(any(not info.pair for info in infos))
         self._update_analysis_steps()
         self.canvas.set_empty_hint(SELECT_HINT if infos and active is None else EMPTY_HINT)
 
@@ -880,6 +889,99 @@ class MainWindow(QMainWindow):
             self.session.set_analysis_flag(self._analysis_ref(index), flag)
         except (OSError, ValueError, IndexError) as exc:
             QMessageBox.warning(self, "Could not set the quality flag", str(exc))
+
+    # ---- renaming analysis folders -----------------------------------------
+    def _rename_selected(self) -> None:
+        """F2 / File → Rename Folders: rename the selected analyses' folders (one in place in
+        the Analyses list, several in the batch rename dialog)."""
+        if self.session.busy or self.scripting.busy:
+            return
+        self.analyses_panel.rename_selected()
+
+    def _rename_analysis(self, index: int, name: str) -> bool:
+        """Rename analysis ``index``'s folder to ``name`` (typed in the Analyses list). A failure
+        is reported and the list's editor opens again with the typed name. True on success."""
+        if not self._workspace_ready():
+            self.statusBar().showMessage("Could not rename now: another operation is running.", 5000)
+            return False
+        info = self.session.analyses[index]
+        new_folder, error = self._run_workspace(self.session.rename_analysis,
+                                                self._analysis_ref(index), name)
+        if error is not None:
+            QMessageBox.warning(self, "Could not rename the folder", self._rename_error_text(error))
+            QTimer.singleShot(0, lambda: self.analyses_panel.start_rename(index, name))
+            return False
+        self._folders_renamed([(info.folder, new_folder)])
+        return True
+
+    def _batch_rename(self, indices) -> bool:
+        """Rename the folders of the analyses ``indices`` with the batch rename dialog."""
+        from app.gui.rename_dialog import RenameFoldersDialog, RenameItem
+        if not self._workspace_ready():
+            return False
+        infos = self.session.analyses
+        items = [RenameItem(ref=self._analysis_ref(i), name=folder_name(infos[i]), folder=infos[i].folder,
+                            problem="An image pair has no folder of its own." if infos[i].pair else None)
+                 for i in indices if 0 <= i < len(infos)]
+        if not items:
+            return False
+        dialog = RenameFoldersDialog(items, self.session.check_rename, self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.renames():
+                return False
+            renames, rename_projects = dialog.renames(), dialog.rename_projects
+        finally:
+            dialog.deleteLater()
+        folders = {item.ref: item.folder for item in items}
+        new_folders, error = self._run_workspace(self.session.rename_analyses, dict(renames),
+                                                 rename_projects=rename_projects)
+        if error is not None:
+            QMessageBox.warning(self, "Could not rename the folders", self._rename_error_text(error))
+            return False
+        self._folders_renamed([(folders[ref], new) for (ref, _), new in zip(renames, new_folders)])
+        return True
+
+    @staticmethod
+    def _rename_error_text(error) -> str:
+        text = str(error)
+        if isinstance(error.__cause__, PermissionError) or "denied" in text.lower() or "in use" in text.lower() \
+                or "used by another process" in text.lower():
+            text += ("\n\nA program may be using a file in the folder (an Explorer or Finder window "
+                     "showing it, an image viewer, a sync client). Close it and try again.")
+        return text
+
+    def _folders_renamed(self, moves) -> None:
+        """After a rename: the recent list follows the folders, and the status bar says what
+        happened."""
+        from app.core.renaming import PathMap, renamed_project_name
+        moves = [(old, new) for old, new in moves if old and new and old != new]
+        if not moves:
+            return
+        paths = PathMap(moves)
+
+        def follow(path: str) -> str:
+            path = os.fspath(paths(path))
+            for old, new in moves:  # a project named after its folder was renamed with it
+                if os.path.normcase(os.path.dirname(path)) == os.path.normcase(new):
+                    name = renamed_project_name(os.path.basename(path), os.path.basename(old),
+                                                os.path.basename(new))
+                    if name is not None and os.path.isfile(os.path.join(new, name)):
+                        return os.path.join(new, name)
+            return path
+
+        entries = self._recent()
+        moved = [dict(entry, path=follow(entry["path"])) for entry in entries]
+        if moved != entries:
+            try:
+                settings.update_section("recent", {"items": moved})
+            except OSError:
+                pass  # the recent list is a convenience
+        if len(moves) == 1:
+            old, new = moves[0]
+            message = f"Renamed {os.path.basename(old)} to {os.path.basename(new)}."
+        else:
+            message = f"Renamed {len(moves)} folders."
+        self.statusBar().showMessage(message, 6000)
 
     def _open_folders(self) -> None:
         """File → Open Multiple Folders: choose a folder, then the image folders in it to open."""

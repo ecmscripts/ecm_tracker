@@ -55,6 +55,10 @@ class AnalysisInfo:
     # Its quality flag ("green", "yellow", "red"; None: not flagged), set by hand with
     # Session.set_analysis_flag and kept in the image folder (app.core.analysis_flags).
     flag: Optional[str] = None
+    # Identifies the analysis for as long as it is open (also across a rename of its folder).
+    uid: Optional[str] = None
+    # An image pair: it has no folder of its own (so it cannot be renamed).
+    pair: bool = False
 
 
 def file_signature(path) -> Optional[Tuple[int, int]]:
