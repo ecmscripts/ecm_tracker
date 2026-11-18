@@ -223,6 +223,9 @@ def capture(scratch):
     seeded.detect_grid(spacing_x=40, spacing_y=40)
     seeded.save_project(extra[1] / "specimen_03.ecmproj")
     host.session.add_analyses(extra)
+    # Quality flags on two of them (the third stays unflagged: its faint ring shows).
+    host.session.set_analysis_flag(None, "green")
+    host.session.set_analysis_flag(str(extra[1]), "yellow")
     host.statusBar().clearMessage()
     shot(host, "workspace.png")
 
