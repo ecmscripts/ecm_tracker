@@ -252,7 +252,8 @@ def capture(scratch):
     export(host.state.result.coords_fw, mask, 0, 11, str(scratch))
     export_csv(host.state.result.coords_fw, mask, experiment["names"], str(scratch))
 
-    zones = AffineZonesWindow(PluginContext(host, "affine_zones"))
+    zones = AffineZonesWindow(PluginContext(host, "affine_zones"),
+                              host.session.plugin("affine_zones"))
     zones.resize(820, 260)
     zones.show()
     zones._start_zone()
@@ -278,7 +279,8 @@ def capture(scratch):
         "2026-01-01 12:00:00.800,800,75\n2026-01-01 12:00:01.200,1200,100\n",
         encoding="utf-8",
     )
-    pressure = PressureStrainWindow(PluginContext(host, "pressure_strain"))
+    pressure = PressureStrainWindow(PluginContext(host, "pressure_strain"),
+                                    host.session.plugin("pressure_strain"))
     # The MTS demo frames carry no capture time in their names; give them 0.1 s spacing.
     demo_start = datetime(2026, 1, 1, 12, 0, 0).timestamp()
     with patch("plugins.pressure_strain.analysis.image_capture_times",
