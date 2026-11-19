@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
 
 from app.plugins.analysis import principal_stretches
@@ -41,7 +41,7 @@ class _ZoneGaugeCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(360, 280)
         self._img = None        # QImage of the current frame
-        self._entries = []      # list of (centroid_xy, v1, v2, lam1, lam2, QColor)
+        self._entries = []      # list of (centroid_xy, v1, v2, lam1, lam2, color, label)
 
     def set_frame(self, img, entries):
         self._img = img
@@ -66,7 +66,10 @@ class _ZoneGaugeCanvas(QWidget):
         # Base length = the undeformed (λ = 1) axis; scale each axis by its principal stretch so the
         # arrows grow in tension (λ > 1) and shrink in compression (λ < 1) live with the frame.
         base = _AXIS_LENGTH_FRAC * min(dw, dh)
-        for centroid, v1, v2, lam1, lam2, color in self._entries:
+        font = QFont(painter.font())
+        font.setBold(True)
+        painter.setFont(font)
+        for centroid, v1, v2, lam1, lam2, color, label in self._entries:
             c = QPointF(ox + centroid[0] * scale, oy + centroid[1] * scale)
             qc = QColor(color)
             self._draw_axis(painter, c, v1, base * lam1, qc, dashed=False)  # major (solid)
@@ -74,6 +77,8 @@ class _ZoneGaugeCanvas(QWidget):
             painter.setPen(QPen(QColor("#ffffff"), 1))
             painter.setBrush(QBrush(QColor("#ffffff")))
             painter.drawEllipse(c, 2.5, 2.5)
+            painter.setPen(qc)
+            painter.drawText(QPointF(c.x() + 5, c.y() - 5), label)  # the zone number
 
     def _draw_axis(self, painter, c, v, length, color, dashed):
         vx, vy = float(v[0]), float(v[1])
@@ -175,8 +180,9 @@ class ZoneDirectionGaugeWindow(QWidget):
         entries = []
         include = self.owner.include_alignment_enabled()
         zones = self.engine.zones
-        for zone in zones:
-            fit = self.engine.fit_zone(zone, ref_pts, cur_pts, cut, valid, include_alignment=include)
+        for z, (zone, inside) in enumerate(zip(zones, self.engine.memberships())):
+            fit = self.engine.fit_zone(zone, ref_pts, cur_pts, cut, valid, include_alignment=include,
+                                       inside=inside)
             if fit is None:
                 continue
             local_idx, F = fit
@@ -190,7 +196,7 @@ class ZoneDirectionGaugeWindow(QWidget):
             # _draw_axis normalizes these mapped directions; lengths remain the reported λ.
             inverse = np.linalg.inv(self.engine.correction_at(cut, include))
             v1, v2 = inverse @ v1, inverse @ v2
-            entries.append((centroid, v1, v2, lam1, lam2, zone.color))
+            entries.append((centroid, v1, v2, lam1, lam2, zone.color, str(z + 1)))
         self.canvas.set_frame(qimg, entries)
         self.info.setText(
             f"frame {g} (cut {cut}/{self.ctx.frame_count - 1}) — "

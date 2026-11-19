@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import os
 import re
+import weakref
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -50,6 +51,20 @@ _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 def default_zone_color(index: int) -> str:
     """A distinct, non-red ``#rrggbb`` color for the zone at ``index`` (cycles ``PALETTE``)."""
     return PALETTE[index % len(PALETTE)]
+
+
+def next_zone_color(used) -> str:
+    """The least-used palette color among the zones' colors ``used`` (first in palette order on a
+    tie): a free color while there is one, then the palette cycles evenly.
+
+    After deleting a zone its color is free again, so a new zone never repeats a color that is
+    still on screen while the palette lasts."""
+    counts = {color: 0 for color in PALETTE}
+    for color in used:
+        color = str(color).lower()
+        if color in counts:
+            counts[color] += 1
+    return min(PALETTE, key=lambda color: counts[color])  # min() keeps the first of equals
 
 
 def _color(color) -> str:
@@ -133,7 +148,12 @@ def fit_zone_deformation(polygon, ref_pts, cur_pts, valid=None):
     track LK lost at this frame, whose last position was carried forward — are excluded so dead
     tracks don't bias the deformation gradient.
     """
-    inside = points_in_polygon(polygon, ref_pts)
+    return _fit_members(polygon, ref_pts, cur_pts, valid)
+
+
+def _fit_members(polygon, ref_pts, cur_pts, valid=None, inside=None):
+    """:func:`fit_zone_deformation` with an optional precomputed membership mask ``inside``."""
+    inside = points_in_polygon(polygon, ref_pts) if inside is None else np.array(inside, dtype=bool)
     if valid is not None:
         inside &= np.asarray(valid, dtype=bool)
     fit = fit_affine(ref_pts, cur_pts, inside)
@@ -168,16 +188,17 @@ def _ransac_affine(src, dst, sample_size, reproj, max_iters, confidence):
 
 
 def fit_zone_affine(polygon, ref_pts, cur_pts, reproj=3.0, sample_size=3, max_iters=2000,
-                    confidence=0.99, valid=None):
+                    confidence=0.99, valid=None, inside=None):
     """RANSAC affine fit for the points inside ``polygon`` (used by the cleaning dialog).
 
     Uses a custom RANSAC (:func:`_ransac_affine`) with ``sample_size`` points per hypothesis fit
     (3 = minimal exact sample, more = least-squares averaging). Returns ``(local_idx, M, inliers)``
     where ``M`` is the 2×3 affine (or None) and ``inliers`` is a bool array aligned to ``local_idx``.
     Returns ``None`` if the zone holds too few points. ``valid`` (optional) excludes lost tracks
-    before RANSAC, as in :func:`fit_zone_deformation`.
+    before RANSAC, as in :func:`fit_zone_deformation`; ``inside`` (optional) is a precomputed
+    membership mask over ``ref_pts``.
     """
-    inside = points_in_polygon(polygon, ref_pts)
+    inside = points_in_polygon(polygon, ref_pts) if inside is None else np.array(inside, dtype=bool)
     if valid is not None:
         inside = inside & np.asarray(valid, dtype=bool)
     local_idx = np.where(inside)[0]
@@ -204,10 +225,12 @@ class AffineZonesEngine(PluginEngine):
         zones = session.plugin("affine_zones")
         z = zones.add_zone([(60, 50), (240, 50), (240, 180), (60, 180)])
         zones.add_all_points_zone()               # convex hull of all active points
+        zones.set_zone_polygon(z, [(60, 40), (250, 40), (250, 180), (60, 180)])  # reshape
         zones.apply_ransac(z, reproj=2.0)         # judged at the last tracked frame
         for s in zones.stretches(session.last_index):
             print(s and (s.lambda_1, s.lambda_2))
         zones.export_csv(r"C:/data/zone_stretches.csv")
+        zones.remove_zone(1)                      # or remove_zones([...]), clear_zones()
 
     Zone indices are 0-based (the window shows them as "Zone 1", ...). ``include_alignment``
     restores an aligned image pair's scale/shear in the reported stretches (identity otherwise).
@@ -224,6 +247,9 @@ class AffineZonesEngine(PluginEngine):
         super().__init__(ctx)
         self._zones: List[Zone] = []
         self._reference_owner: Optional[int] = None  # reference frame the zones were drawn on
+        # (weakref to the coords array, {polygon: membership mask}): see memberships(). Keyed on
+        # the identity of the context's cached coords snapshot, replaced whenever the points change.
+        self._membership_cache = None
 
     # ---- reads ------------------------------------------------------------------------------
     @property
@@ -239,13 +265,15 @@ class AffineZonesEngine(PluginEngine):
         return self.ctx.alignment_affine(self.ctx.cut_to_global(cut))
 
     def fit_zone(self, zone: Zone, ref_pts, cur_pts, cut: int, valid=None, *,
-                 include_alignment: bool = True):
+                 include_alignment: bool = True, inside=None):
         """Reported ``(local_idx, F)`` of one zone between the reference and frame ``cut``, or None.
 
         Membership/validity are determined before restoring deformation. Translation is
         deliberately omitted; RANSAC continues to use the uncorrected pixel-space fit.
+        ``inside`` (optional) is the zone's precomputed membership mask over ``ref_pts``
+        (:meth:`memberships`); it only saves the point-in-polygon test, the fit is the same.
         """
-        fit = fit_zone_deformation(zone.polygon, ref_pts, cur_pts, valid=valid)
+        fit = _fit_members(zone.polygon, ref_pts, cur_pts, valid, inside)
         if fit is None:
             return None
         indices, F, _b = fit
@@ -254,6 +282,26 @@ class AffineZonesEngine(PluginEngine):
         if not np.isfinite(F).all() or np.linalg.det(F) <= 0 or np.linalg.cond(F) > 1e8:
             return None
         return indices, F
+
+    def memberships(self) -> List[np.ndarray]:
+        """Per zone, the read-only bool mask of the active points whose reference-frame position
+        lies inside it ([] without a result). Cached until the points or the zones change."""
+        coords = self.ctx.coords(active_only=True)
+        if coords is None:
+            self._membership_cache = None
+            return [np.zeros(0, dtype=bool) for _ in self._zones]
+        cache = self._membership_cache
+        known = cache[1] if cache is not None and cache[0]() is coords else {}
+        masks = {}  # only the current polygons: edited-away shapes are dropped
+        for zone in self._zones:
+            mask = masks.get(zone.polygon, known.get(zone.polygon))
+            if mask is None:
+                mask = points_in_polygon(zone.polygon, coords[0])
+                mask.setflags(write=False)
+            masks[zone.polygon] = mask
+        # A weak reference: the cache must not keep a discarded result's coordinates alive.
+        self._membership_cache = (weakref.ref(coords), masks)
+        return [masks[zone.polygon] for zone in self._zones]
 
     def fits(self, frame: Optional[int] = None, *, include_alignment: bool = True):
         """Per zone, ``(local_idx, F)`` at global ``frame`` (default: the current frame) or None
@@ -264,8 +312,30 @@ class AffineZonesEngine(PluginEngine):
             return [None] * len(self._zones)
         ref_pts, cur_pts = coords[0], coords[cut]
         valid = self._valid_at(cut)
-        return [self.fit_zone(zone, ref_pts, cur_pts, cut, valid, include_alignment=include_alignment)
-                for zone in self._zones]
+        return [self.fit_zone(zone, ref_pts, cur_pts, cut, valid,
+                              include_alignment=include_alignment, inside=inside)
+                for zone, inside in zip(self._zones, self.memberships())]
+
+    def outlines(self, frame: Optional[int] = None) -> List[Optional[np.ndarray]]:
+        """Per zone, its polygon carried to global ``frame`` (default: the current frame) by the
+        zone's pixel-space affine fit ``x' = F x + b`` -- the outline follows the material --
+        as an ``(N, 2)`` array; None where the zone has no valid fit there. On the reference
+        frame this is the drawn polygon."""
+        cut = self._cut(frame)
+        coords = self.ctx.coords(active_only=True)
+        if cut is None or coords is None or coords.shape[1] == 0:
+            return [None] * len(self._zones)
+        ref_pts, cur_pts = coords[0], coords[cut]
+        valid = self._valid_at(cut)
+        out = []
+        for zone, inside in zip(self._zones, self.memberships()):
+            polygon = np.asarray(zone.polygon, dtype=np.float64)
+            if cut == 0:
+                out.append(polygon)
+                continue
+            fit = _fit_members(zone.polygon, ref_pts, cur_pts, valid, inside)
+            out.append(None if fit is None else polygon @ fit[1].T + fit[2])
+        return out
 
     def stretches(self, frame: Optional[int] = None, *,
                   include_alignment: bool = True) -> List[Optional[ZoneStretch]]:
@@ -294,10 +364,11 @@ class AffineZonesEngine(PluginEngine):
         lam1 = np.full((len(self._zones), n), np.nan)
         lam2 = np.full((len(self._zones), n), np.nan)
         status = ctx.track_status(active_only=True)
-        for z, zone in enumerate(self._zones):
+        for z, (zone, inside) in enumerate(zip(self._zones, self.memberships())):
             for t in range(n):
                 valid = None if status is None else (status[t] == 1)
-                fit = self.fit_zone(zone, coords[0], coords[t], t, valid, include_alignment=include_alignment)
+                fit = self.fit_zone(zone, coords[0], coords[t], t, valid,
+                                    include_alignment=include_alignment, inside=inside)
                 if fit is not None:
                     lam1[z, t], lam2[z, t], _v1, _v2 = principal_stretches(fit[1])
         frames = np.array([ctx.cut_to_global(t) for t in range(n)], dtype=np.int64)
@@ -314,11 +385,29 @@ class AffineZonesEngine(PluginEngine):
         coords = self.ctx.coords(active_only=True)
         if cut is None or coords is None or coords.shape[1] == 0:
             return None
-        fit = fit_zone_affine(self._zones[z].polygon, coords[0], coords[cut], valid=self._valid_at(cut), **params)
+        fit = fit_zone_affine(self._zones[z].polygon, coords[0], coords[cut], valid=self._valid_at(cut),
+                              inside=self.memberships()[z], **params)
         if fit is None or fit[1] is None:
             return None
         local_idx, _M, inliers = fit
         return local_idx, inliers
+
+    def ransac_outliers(self, zones=None, *, frame: Optional[int] = None, sample_size: int = 6,
+                        reproj: float = 3.0, max_iters: int = 2000, confidence: float = 0.99):
+        """``(previews, outliers)`` that :meth:`apply_ransac_zones` would judge with the same
+        arguments: every listed zone (None = all) is fit against the **same** active points, so
+        overlapping zones don't influence each other. ``previews`` maps each zone with a valid fit
+        to ``(local_idx, inliers)``; ``outliers`` is the sorted, unique array of active-point
+        indices that are an outlier of at least one of them."""
+        params = ransac_parameters(sample_size, reproj, max_iters, confidence)
+        previews = {}
+        for z in self._zone_list(zones):
+            preview = self.ransac_preview(z, frame=frame, **params)
+            if preview is not None:
+                previews[z] = preview
+        parts = [local_idx[~inliers] for local_idx, inliers in previews.values()]
+        outliers = np.unique(np.concatenate(parts)) if parts else np.zeros(0, dtype=np.int64)
+        return previews, outliers
 
     @staticmethod
     def analysis_label(include_alignment: bool = True) -> str:
@@ -328,18 +417,24 @@ class AffineZonesEngine(PluginEngine):
 
     # ---- commands -----------------------------------------------------------------------------
     @command
-    def add_zone(self, polygon, color: Optional[str] = None) -> int:
+    def add_zone(self, polygon, color: Optional[str] = None, index: Optional[int] = None) -> int:
         """Add a zone: a polygon ``[(x, y), ...]`` of at least 3 vertices in image coordinates
-        (drawn on the reference frame). ``color`` is ``'#rrggbb'`` (default: the next palette
-        color). Returns the new zone's index."""
+        (drawn on the reference frame). ``color`` is ``'#rrggbb'`` (default: the first palette
+        color no zone uses). ``index`` inserts the zone at that position (later zones move down
+        one index; default: append). Returns the new zone's index."""
         if not self.ctx.has_sequence:
             raise SessionError("Load an image sequence before adding zones.")
-        zone = Zone(_polygon(polygon), default_zone_color(len(self._zones)) if color is None else color)
+        position = len(self._zones) if index is None else require_int(index, "index")
+        if not 0 <= position <= len(self._zones):
+            raise IndexError(f"index must lie in 0..{len(self._zones)}, got {position}")
+        if color is None:
+            color = next_zone_color(zone.color for zone in self._zones)
+        zone = Zone(_polygon(polygon), color)
         with self._change(self.ZONES):
             if not self._zones:
                 self._reference_owner = self.ctx.reference_index
-            self._zones.append(zone)
-        return len(self._zones) - 1
+            self._zones.insert(position, zone)
+        return position
 
     @command
     def add_all_points_zone(self, color: Optional[str] = None) -> int:
@@ -361,6 +456,31 @@ class AffineZonesEngine(PluginEngine):
             del self._zones[z]
             if not self._zones:
                 self._reference_owner = None
+
+    @command
+    def remove_zones(self, indices) -> None:
+        """Remove several zones at once, e.g. ``remove_zones([0, 2])`` (the remaining zones keep
+        their order and are renumbered)."""
+        if indices is None:
+            raise ValueError("indices is a sequence of zone indices (clear_zones() removes all)")
+        doomed = sorted(self._zone_list(indices), reverse=True)
+        if not doomed:
+            return
+        with self._change(self.ZONES):
+            for z in doomed:
+                del self._zones[z]
+            if not self._zones:
+                self._reference_owner = None
+
+    @command
+    def set_zone_polygon(self, index: int, polygon) -> None:
+        """Replace a zone's polygon (``[(x, y), ...]``, at least 3 vertices, image coordinates
+        on the reference frame): move it, or move, add or remove vertices. Keeps its color."""
+        z = self._zone_index(index)
+        zone = Zone(_polygon(polygon), self._zones[z].color)
+        if zone != self._zones[z]:
+            with self._change(self.ZONES):
+                self._zones[z] = zone
 
     @command
     def clear_zones(self) -> None:
@@ -408,6 +528,34 @@ class AffineZonesEngine(PluginEngine):
         return dropped
 
     @command
+    def apply_ransac_zones(self, zones=None, *, frame: Optional[int] = None, sample_size: int = 6,
+                           reproj: float = 3.0, max_iters: int = 2000, confidence: float = 0.99) -> int:
+        """RANSAC-clean several zones at once (``zones``: indices, None = all); returns how many
+        points were removed.
+
+        Unlike calling :meth:`apply_ransac` per zone, every zone is judged against the same
+        active points (:meth:`ransac_outliers`) and the union of their outliers is removed in one
+        step (undoable in the main window's Cleanup), so overlapping zones give the same result
+        in any order. Zones without a valid fit are skipped; raises :class:`SessionError` if
+        none has one."""
+        if not self.ctx.has_result:
+            raise SessionError("No tracking result. Run tracking first.")
+        revision = self.ctx.revision
+        previews, outliers = self.ransac_outliers(
+            zones, frame=frame, sample_size=sample_size, reproj=reproj, max_iters=max_iters,
+            confidence=confidence)
+        if not previews:
+            raise SessionError(f"No zone has a valid RANSAC fit at that frame (fewer than "
+                               f"{MIN_ZONE_POINTS} valid points or no consensus).")
+        if outliers.size:
+            keep = np.ones(self.ctx.n_active, dtype=bool)
+            keep[outliers] = False
+            self.ctx.apply_keep_mask(keep, revision=revision)
+            self.ctx.status(f"{len(previews)} zones: dropped {outliers.size} outlier(s). "
+                            "Undo in the Cleanup dialog.")
+        return int(outliers.size)
+
+    @command
     def export_csv(self, path, *, include_alignment: bool = True) -> str:
         """Write every zone's stretches for every tracked frame as CSV; returns the path.
 
@@ -427,11 +575,13 @@ class AffineZonesEngine(PluginEngine):
             w = csv.writer(f)
             w.writerow(["zone", "frame_global", "n_points",
                         "lambda1", "lambda2", "v1x", "v1y", "v2x", "v2y"])
+            members = self.memberships()
             for cut in range(ctx.frame_count):
                 cur_pts = coords[cut]
                 valid = None if status is None else (status[cut] == 1)
                 for z, zone in enumerate(self._zones):
-                    fit = self.fit_zone(zone, ref_pts, cur_pts, cut, valid, include_alignment=include_alignment)
+                    fit = self.fit_zone(zone, ref_pts, cur_pts, cut, valid,
+                                        include_alignment=include_alignment, inside=members[z])
                     if fit is None:
                         continue
                     local_idx, F = fit
@@ -490,6 +640,18 @@ class AffineZonesEngine(PluginEngine):
             raise IndexError(f"No zone {index}; zone indices are 0..{len(self._zones) - 1}"
                              if self._zones else f"No zone {index}; there are no zones")
         return index
+
+    def _zone_list(self, zones) -> List[int]:
+        """Validated, de-duplicated zone indices (None = every zone), in the given order."""
+        if zones is None:
+            return list(range(len(self._zones)))
+        if isinstance(zones, (str, bytes)):
+            raise ValueError("zones is a sequence of zone indices")
+        try:
+            items = list(zones)
+        except TypeError:
+            raise ValueError("zones is a sequence of zone indices") from None
+        return list(dict.fromkeys(self._zone_index(z) for z in items))
 
     def _cut(self, frame) -> Optional[int]:
         """Cut index of global ``frame`` (None = current frame); None outside the result."""
