@@ -391,7 +391,12 @@ class CanvasView(QWidget):
                 painter.restore()
 
     def _draw_roi(self, painter: QPainter) -> None:
+        """Draw the ROI, only on the reference frame: it is defined in the reference
+        configuration and does not follow the deformation, so on other frames it would
+        only cover the image."""
         if not self._state.display_params["show_roi"]:
+            return
+        if not self._state.on_reference_frame:
             return
         roi = self._state.roi
         if roi is None or not roi.corners:
