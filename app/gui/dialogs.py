@@ -268,6 +268,8 @@ class DisplayDialog(QDialog):
 
         self.show_roi = QCheckBox()
         self.show_roi.setChecked(bool(params["show_roi"]))
+        self.show_roi.setToolTip("Draw the ROI on the reference frame. Unchecked, it is still "
+                                 "shown until seed points are detected or defined.")
 
         self.color_by = _choice_box(COLOR_MODES, params["color_by"])
         self.color_by.setToolTip("Color tracked points by a per-point quantity, with a key in the "

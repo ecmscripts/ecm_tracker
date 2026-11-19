@@ -393,8 +393,9 @@ class CanvasView(QWidget):
     def _draw_roi(self, painter: QPainter) -> None:
         """Draw the ROI, only on the reference frame: it is defined in the reference
         configuration and does not follow the deformation, so on other frames it would
-        only cover the image."""
-        if not self._state.display_params["show_roi"]:
+        only cover the image. "Show ROI" off hides it only once there are points: while
+        the ROI is being drawn or no seeds exist yet it is always shown."""
+        if not self._state.display_params["show_roi"] and self._has_points():
             return
         if not self._state.on_reference_frame:
             return
@@ -418,6 +419,11 @@ class CanvasView(QWidget):
             painter.setPen(QPen(QColor(255, 0, 255), 1))
             for pt in screen_pts:
                 painter.drawEllipse(pt, 4, 4)
+
+    def _has_points(self) -> bool:
+        """Whether seed points (detected or defined) or a tracking result exist."""
+        feats = self._state.features
+        return (feats is not None and len(feats) > 0) or self._state.result is not None
 
     def _draw_features(self, painter: QPainter) -> None:
         """Draw the raw reference-frame seed points (only before tracking exists)."""
