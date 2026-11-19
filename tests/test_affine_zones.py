@@ -337,6 +337,67 @@ def test_window_shows_the_zones_of_each_analysis():
     close_discarding(main)
 
 
+def test_draw_and_edit_bring_the_main_window_forward_and_export_starts_in_the_project():
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QFileDialog
+
+    from app.gui.main_window import MainWindow
+
+    _app()
+    first, second = _rogue_sequence(), _rogue_sequence(5)
+    main = MainWindow()
+    main.show()
+    session = main.session
+    session.open_analysis(first)
+    session.set_roi_rectangle(60, 50, 240, 180)
+    session.detect_corners(maxCorners=60)
+    session.track()
+    main.plugin_manager.launch("affine_zones")
+    window = main.plugin_manager._records["affine_zones"].window
+    # An owned window stays above its owner on Windows: it could never go behind the canvas.
+    assert window.parent() is None and window.isWindow()
+
+    for start in (window._start_zone, window._start_edit):
+        window.engine.add_zone(ZONE)
+        window._end_mode()
+        with patch.object(main, "raise_") as raised, patch.object(main, "activateWindow") as activated:
+            start()
+        assert window._tool is not None and raised.called and activated.called
+    # Leaving the mode from the keyboard brings this window back; Esc first drops a shape.
+    window._start_zone()
+    window._drawing().vertices.append((80.0, 80.0))
+    with patch.object(window, "raise_") as raised:
+        window._handle_key(Qt.Key.Key_Escape)
+        assert window._drawing() is not None and not raised.called  # only the shape is dropped
+        window._handle_key(Qt.Key.Key_Escape)
+        assert window._tool is None and raised.called
+    window._start_edit()
+    with patch.object(window, "raise_") as raised:
+        window._handle_key(Qt.Key.Key_Return)
+        assert window._tool is None and raised.called
+
+    # Untitled: the image folder. Saved: the project's folder, even after an export elsewhere.
+    elsewhere = tempfile.mkdtemp(prefix="zones_elsewhere_")
+    exported = []
+
+    def save_dialog(_parent, _title, default_path, _filter):
+        exported.append(default_path)
+        return os.path.join(elsewhere, "zones.csv"), ""
+
+    with patch.object(QFileDialog, "getSaveFileName", side_effect=save_dialog):
+        window._export()
+        assert os.path.dirname(exported[-1]) == first
+        project_dir = tempfile.mkdtemp(prefix="zones_project_dir_")
+        session.save_project(os.path.join(project_dir, "saved.ecmproj"))
+        window._export()
+        assert os.path.dirname(exported[-1]) == project_dir
+    session.open_analysis(second)  # another analysis: its own folder, not the last export's
+    assert window.export_folder() == second
+    assert os.path.isfile(os.path.join(elsewhere, "zones.csv"))
+    close_discarding(main)
+    assert not window.isVisible()  # closing the main window closes the unowned plugin window
+
+
 def test_window_refreshes_on_a_new_sequence_without_zones():
     """A new sequence emits only sequence_changed and the engine reports nothing when it had no
     zones; the window must still drop the buttons that need the old result."""

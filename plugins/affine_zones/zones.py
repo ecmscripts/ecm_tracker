@@ -367,7 +367,10 @@ class _CanvasKeys(QObject):
 # ---------------------------------------------------------------------------------- the window
 class AffineZonesWindow(QWidget):
     def __init__(self, ctx, engine):
-        super().__init__(ctx.window)
+        # Deliberately not parented to the main window: an owned window always stays above its
+        # owner (Windows), so Draw / Edit could not send this one behind the canvas. The plugin
+        # manager closes it on unload and when the main window closes.
+        super().__init__()
         self.ctx = ctx
         self.engine = engine
         self.setWindowFlags(Qt.WindowType.Window)
@@ -376,6 +379,8 @@ class AffineZonesWindow(QWidget):
         self.setStyleSheet(_QSS)
         self.setMinimumWidth(600)
         self.resize(720, 480)
+        main = ctx.window.frameGeometry()  # first shown over the main window, as before
+        self.move(main.center().x() - self.width() // 2, main.center().y() - self.height() // 2)
         self._tool = None
         self._edit_preview = None   # (zone index, polygon) while a zone is dragged in edit mode
         self._ransac_dialog = None
@@ -659,6 +664,11 @@ class AffineZonesWindow(QWidget):
         canvas = self.ctx.canvas
         canvas.installEventFilter(self._key_filter)
         canvas.setCursor(cursor)
+        main = self.ctx.window  # bring the canvas to the front: this window goes behind it
+        if main.isMinimized():
+            main.showNormal()
+        main.raise_()
+        main.activateWindow()
         canvas.setFocus(Qt.FocusReason.OtherFocusReason)
         self._update_buttons()
         self.ctx.request_redraw()
@@ -672,6 +682,14 @@ class AffineZonesWindow(QWidget):
             self._release_canvas()
             self._update_buttons()
             self.ctx.request_redraw()
+
+    def _bring_to_front(self):
+        """Back in front of the main window once the user leaves Draw / Edit from the keyboard
+        (which sent this window behind the canvas)."""
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _release_canvas(self):
         canvas = self.ctx.canvas
@@ -722,11 +740,13 @@ class AffineZonesWindow(QWidget):
                 self.ctx.status("Shape dropped. Esc again stops drawing.")
             elif drawing is not None or editing is not None:
                 self._end_mode()
+                self._bring_to_front()
         elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if drawing is not None:
                 self._finish_zone(continue_drawing=True)
             elif editing is not None:
                 self._end_mode()
+                self._bring_to_front()
         elif key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
             if drawing is not None:
                 if drawing.vertices:
@@ -1283,9 +1303,7 @@ class AffineZonesWindow(QWidget):
         include = self.include_alignment_enabled()
         corrected = include and self._alignment_present()
         filename = "zone_stretches_with_alignment.csv" if corrected else "zone_stretches.csv"
-        folder = self.ctx.get_settings().get("export_dir")
-        if not (isinstance(folder, str) and os.path.isdir(folder)):
-            folder = self.ctx.source_dir
+        folder = self.export_folder()
         default_path = os.path.join(folder, filename) if folder else filename
         path, _ = QFileDialog.getSaveFileName(
             self, "Export per-frame stretches — " + self.analysis_label(), default_path, "CSV (*.csv)"
@@ -1299,9 +1317,16 @@ class AffineZonesWindow(QWidget):
         except (OSError, ValueError) as exc:  # SessionError is a ValueError
             QMessageBox.critical(self, "Export failed", str(exc))
             return
-        settings = self.ctx.get_settings()
-        settings["export_dir"] = os.path.dirname(os.path.abspath(path))
-        self.ctx.save_settings(settings)
+
+    def export_folder(self):
+        """Where the export dialog starts: the folder of the active analysis's project file, else
+        its image folder. Always the active analysis, never a folder remembered from an earlier
+        export (that pointed every analysis at whichever one was exported last)."""
+        project = self.ctx.session.project_path
+        for folder in (os.path.dirname(project) if project else None, self.ctx.source_dir):
+            if folder and os.path.isdir(folder):
+                return folder
+        return None
 
     # ---- overlay --------------------------------------------------------
     def _paint(self, painter, ctx):
