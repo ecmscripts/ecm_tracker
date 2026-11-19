@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core import folder_scan, project_io, settings, trackers
+from app.core import folder_scan, meta_project, project_io, settings, trackers
 from app.gui.icon_loader import ACCENT, load_icon
 from app.core.cleanup import (
     COMPLETE_TRACK_FILTERS,
@@ -74,6 +74,7 @@ from app.scripting.session import (
 )
 
 MAX_RECENT = 10  # File -> Open Recent entries
+MAX_RECENT_META = 10  # File -> Recent Meta Projects entries
 MAX_LISTED = 12  # analyses named in an unsaved-work question
 SELECT_HINT = "Select an analysis in the list on the left to open it."
 # What File -> Open Recent / drag-and-drop can open, by kind.
@@ -112,6 +113,8 @@ def classify_drop(paths):
             return "folder", path
         if lower.endswith(project_io.SUFFIX):
             return "project", path
+        if lower.endswith(meta_project.SUFFIX):
+            return "meta_project", path
         if lower.endswith(SETUP_SUFFIX):
             return "pair_setup", path
         if lower.endswith(".npz"):
@@ -164,7 +167,7 @@ class MainWindow(QMainWindow):
 
         # ---- left pane: titled cards --------------------------------------
         # The open analyses (one per experiment); the list takes the pane's spare height.
-        analyses_card = QGroupBox("Analyses")
+        analyses_card = self.analyses_card = QGroupBox("Analyses")
         analyses_layout = QVBoxLayout(analyses_card)
         analyses_layout.setContentsMargins(10, 8, 10, 10)
         self.analyses_panel = AnalysesPanel()
@@ -307,6 +310,20 @@ class MainWindow(QMainWindow):
         file_menu.addAction("Open Pair Setup...").triggered.connect(self._open_pair_setup)
         self.save_pair_setup_action = file_menu.addAction("Save Pair Setup...")
         self.save_pair_setup_action.triggered.connect(self._save_pair_setup)
+        file_menu.addSeparator()
+        open_meta = file_menu.addAction("Open Meta Pro&ject...")
+        open_meta.setStatusTip("Open a saved list of analyses together, continuing with the one "
+                               "that was active")
+        open_meta.triggered.connect(self._open_meta_project)
+        self._recent_meta_menu = file_menu.addMenu("Rece&nt Meta Projects")
+        self._recent_meta_menu.setToolTipsVisible(True)
+        self._recent_meta_menu.aboutToShow.connect(self._rebuild_recent_meta_menu)
+        self.save_meta_action = file_menu.addAction("Save Meta Pr&oject")
+        self.save_meta_action.setStatusTip("Save the list of open analyses, so they open together "
+                                           "again")
+        self.save_meta_action.triggered.connect(self._save_meta_project)
+        self.save_meta_as_action = file_menu.addAction("Save Meta Project As...")
+        self.save_meta_as_action.triggered.connect(self._save_meta_project_as)
         file_menu.addSeparator()
         self.save_project_action = file_menu.addAction("&Save Project")
         self.save_project_action.setShortcut("Ctrl+S")
@@ -781,6 +798,13 @@ class MainWindow(QMainWindow):
         active = self.session.active_analysis
         self.save_all_action.setEnabled(any(info.unsaved for info in infos))
         self.close_analysis_action.setEnabled(active is not None)
+        if hasattr(self, "save_meta_action"):  # the panel exists before the menus
+            self.save_meta_action.setEnabled(bool(infos))
+            self.save_meta_as_action.setEnabled(bool(infos))
+        meta = self.session.meta_project_path
+        self.analyses_card.setTitle(
+            f"Analyses — {os.path.splitext(os.path.basename(meta))[0]}" if meta else "Analyses")
+        self.analyses_card.setToolTip(f"Meta project {meta}" if meta else "")
         if hasattr(self, "rename_analyses_action"):  # the panel exists before the menus
             self.rename_analyses_action.setEnabled(any(not info.pair for info in infos))
         self._update_analysis_steps()
@@ -1107,6 +1131,226 @@ class MainWindow(QMainWindow):
             return False
         return error is None
 
+    # ---- meta projects: saved lists of analyses -----------------------------
+    def _open_meta_project(self) -> None:
+        current = self.session.meta_project_path
+        start = os.path.dirname(current) if current else self._default_meta_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Meta Project", start, f"ECM Tracker meta project (*{meta_project.SUFFIX})")
+        if path:
+            self._open_meta_project_file(path)
+
+    def _open_meta_project_file(self, path) -> bool:
+        """Open a meta project: its analyses are listed and the one that was active opens.
+        Analyses that are not part of it are closed (asking about unsaved changes) or kept open,
+        as the user chooses. True on success."""
+        if not self._workspace_ready():
+            return False
+        try:
+            closes = self.session.meta_project_closes(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Could not open the meta project", f"{path}\n\n{exc}")
+            return False
+        keep_open = False
+        if closes:
+            choice = self._ask_close_others(path, closes)
+            if choice is None:
+                return False
+            keep_open = choice == "keep"
+            if not keep_open and not self._confirm_close_unsaved(closes):
+                return False
+        indices, error = self._run_workspace(self.session.open_meta_project, path,
+                                             keep_open=keep_open)
+        if error is not None:
+            if not isinstance(error, OperationCancelled):
+                QMessageBox.critical(self, "Could not open the meta project", f"{path}\n\n{error}")
+            return False
+        self._remember_recent_meta(path)
+        name = os.path.basename(path)
+        missing = self.session.meta_project_missing
+        if missing:
+            listed = "\n".join(f"•  {p}" for p in missing[:MAX_LISTED])
+            more = len(missing) - MAX_LISTED
+            QMessageBox.warning(
+                self, "Analyses not found",
+                f"{len(missing)} of the analyses listed in {name} were not found:\n\n{listed}"
+                + (f"\n   and {more} more" if more > 0 else "")
+                + "\n\nThey stay in the meta project in case they come back (a disconnected drive).")
+        if self.session.active_analysis is None:
+            # The active one could not be opened: say why, offering its images without its project.
+            failed = next((i for i in indices if self.session.analyses[i].error), None)
+            if failed is not None:
+                self._switch_analysis(failed)
+        self.statusBar().showMessage(
+            f"Opened meta project {name}: {len(indices)} "
+            f"{'analysis' if len(indices) == 1 else 'analyses'}.", 6000)
+        return True
+
+    def _ask_close_others(self, path, indices):
+        """Opening a meta project: the open analyses ``indices`` are not part of it. "close",
+        "keep" (open next to its analyses) or None (cancel)."""
+        infos = self.session.analyses
+        names = "\n".join(f"•  {infos[i].label}" for i in indices[:MAX_LISTED])
+        more = len(indices) - MAX_LISTED
+        count = "1 open analysis is" if len(indices) == 1 else f"{len(indices)} open analyses are"
+        box = QMessageBox(
+            QMessageBox.Icon.Question, "Open meta project",
+            f"{count} not part of {os.path.basename(path)}:\n\n{names}"
+            + (f"\n   and {more} more" if more > 0 else "")
+            + "\n\nClose them, or keep them open next to the meta project's analyses?", parent=self)
+        close = box.addButton("Close Them", QMessageBox.ButtonRole.AcceptRole)
+        keep = box.addButton("Keep Them Open", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(close)
+        box.exec()
+        clicked = box.clickedButton()
+        return "close" if clicked is close else "keep" if clicked is keep else None
+
+    def _confirm_close_unsaved(self, indices) -> bool:
+        """Before analyses ``indices`` are closed: True to go ahead. With unsaved changes, asks
+        Save / Discard / Cancel."""
+        infos = self.session.analyses
+        unsaved = [i for i in indices if infos[i].unsaved]
+        if not unsaved:
+            return True
+        names = "\n".join(f"•  {infos[i].label}" for i in unsaved[:MAX_LISTED])
+        more = len(unsaved) - MAX_LISTED
+        answer = QMessageBox.question(
+            self, "Unsaved changes",
+            f"These analyses have unsaved changes:\n\n{names}"
+            + (f"\n   and {more} more" if more > 0 else "")
+            + "\n\nSave them before they are closed? Seed points, tracking and cleanup that are "
+            "not saved will be lost.",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
+        if answer == QMessageBox.StandardButton.Save:
+            return all(self._save_analysis(i) for i in unsaved)
+        return answer == QMessageBox.StandardButton.Discard
+
+    def _save_meta_project(self) -> bool:
+        """Save the list of open analyses to the current meta project (or ask where)."""
+        path = self.session.meta_project_path
+        return self._write_meta_project(path) if path else self._save_meta_project_as()
+
+    def _save_meta_project_as(self) -> bool:
+        if not self.session.analyses:
+            return False
+        default = self.session.meta_project_path or os.path.join(
+            self._default_meta_dir(), self._default_meta_name() + meta_project.SUFFIX)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Meta Project As", default, f"ECM Tracker meta project (*{meta_project.SUFFIX})")
+        return bool(path) and self._write_meta_project(path)
+
+    def _default_meta_dir(self) -> str:
+        """Where a new meta project goes: the folder that holds the analyses' folders."""
+        folders = [os.path.abspath(info.folder) for info in self.session.analyses if info.folder]
+        if not folders:
+            return ""
+        try:
+            common = os.path.commonpath(folders)
+        except ValueError:  # different drives
+            common = folders[0]
+        if any(os.path.normcase(common) == os.path.normcase(f) for f in folders):
+            common = os.path.dirname(common)  # one folder (or one inside another): its parent
+        return common
+
+    def _default_meta_name(self) -> str:
+        directory = self._default_meta_dir()
+        return os.path.basename(os.path.normpath(directory)) if directory else "analyses"
+
+    def _write_meta_project(self, path) -> bool:
+        if not self._workspace_ready():
+            return False
+        unsaved = [info for info in self.session.analyses if info.unsaved]
+        if unsaved:
+            count = "1 analysis has" if len(unsaved) == 1 else f"{len(unsaved)} analyses have"
+            answer = QMessageBox.question(
+                self, "Unsaved changes",
+                f"{count} unsaved changes. Save them too, so the meta project opens them as they "
+                "are now?\n\nThe meta project only lists the analyses; each one keeps its work in "
+                "its own project file.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes)
+            if answer == QMessageBox.StandardButton.Cancel:
+                return False
+            if answer == QMessageBox.StandardButton.Yes and not self._save_all():
+                return False
+        try:
+            written = self.session.save_meta_project(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+            return False
+        self._remember_recent_meta(written)
+        left_out = sum(1 for info in self.session.analyses if info.pair and not info.project_path)
+        self.statusBar().showMessage(
+            f"Saved meta project {written}"
+            + (f" ({left_out} unsaved image {'pair' if left_out == 1 else 'pairs'} left out)"
+               if left_out else ""), 6000)
+        return True
+
+    def _update_meta_project_on_quit(self) -> bool:
+        """When the window closes: the current meta project remembers the active analysis (so
+        it continues there) and, if the user agrees, analyses added or closed since. False to
+        cancel closing."""
+        path = self.session.meta_project_path
+        if path is None or not self.session.analyses or not os.path.isfile(path):
+            return True
+        if self.session.meta_project_changed:
+            answer = QMessageBox.question(
+                self, "Meta project",
+                f"Analyses were added or closed since {os.path.basename(path)} was opened.\n\n"
+                "Update the meta project to list the analyses open now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes)
+            if answer == QMessageBox.StandardButton.Cancel:
+                return False
+            if answer != QMessageBox.StandardButton.Yes:
+                return True
+        try:
+            self.session.save_meta_project(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not update the meta project", f"{path}\n\n{exc}")
+        return True
+
+    def _recent_meta(self) -> list:
+        entries = (settings.get_section("recent_meta_projects") or {}).get("items", [])
+        return [p for p in entries if isinstance(p, str)]
+
+    def _set_recent_meta(self, entries) -> None:
+        try:
+            settings.update_section("recent_meta_projects", {"items": entries[:MAX_RECENT_META]})
+        except OSError:
+            pass  # the list is a convenience; never fail an open/save over it
+
+    def _remember_recent_meta(self, path) -> None:
+        path = os.path.abspath(path)
+        self._set_recent_meta([path] + [p for p in self._recent_meta()
+                                        if os.path.normcase(p) != os.path.normcase(path)])
+
+    def _rebuild_recent_meta_menu(self) -> None:
+        menu = self._recent_meta_menu
+        menu.clear()
+        entries = self._recent_meta()
+        for number, path in enumerate(entries, start=1):
+            name = os.path.splitext(os.path.basename(path))[0] or path
+            action = menu.addAction(f"&{number % 10}  {name}")
+            action.setToolTip(path)
+            action.setStatusTip(path)
+            action.triggered.connect(lambda _=False, p=path: self._open_recent_meta(p))
+        if not entries:
+            menu.addAction("No recent meta projects").setEnabled(False)
+        else:
+            menu.addSeparator()
+            menu.addAction("Clear Recent Meta Projects", lambda: self._set_recent_meta([]))
+
+    def _open_recent_meta(self, path) -> None:
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "Not found", f"{path}\n\nno longer exists. It was removed "
+                                "from the recent meta projects.")
+            self._set_recent_meta([p for p in self._recent_meta() if p != path])
+            return
+        self._open_meta_project_file(path)
+
     # ---- recent files & drag-and-drop -------------------------------------
     def _recent(self) -> list:
         entries = (settings.get_section("recent") or {}).get("items", [])
@@ -1171,6 +1415,8 @@ class MainWindow(QMainWindow):
             self._open_directory_path(payload)
         elif kind == "pair_setup":
             self._open_pair_setup_file(payload)
+        elif kind == "meta_project":
+            self._open_meta_project_file(payload)
         elif kind == "files":
             self._run_load(self.session.open_files, payload, new_analysis=True)
         elif kind == "analyses":
@@ -1522,7 +1768,7 @@ class MainWindow(QMainWindow):
             self.scripting.request_stop()
             event.ignore()
             return
-        if not self._confirm_quit() or not self.scripting.confirm_quit():
+        if not self._confirm_quit() or not self._update_meta_project_on_quit()                 or not self.scripting.confirm_quit():
             event.ignore()
             return
         self._stop_playback()

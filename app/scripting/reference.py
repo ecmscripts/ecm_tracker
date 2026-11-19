@@ -25,6 +25,8 @@ SECTIONS = [
         "set_analysis_flag", "rename_analysis", "rename_analyses", "check_rename",
         "save_all_projects", "find_analysis", "default_project_path",
         "recover_analyses", "checkpoint"]),
+    ("Meta projects (saved lists of analyses)", [
+        "save_meta_project", "open_meta_project", "meta_project_closes"]),
     ("Export / save", ["export_npy", "export_csv", "export_strain", "save_trackers", "load_trackers"]),
     ("Plugins", ["plugin"]),
     ("Recording", ["start_recording", "stop_recording", "suspend_recording", "record_command"]),

@@ -60,7 +60,7 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from app.core import analysis_flags, project_io, renaming, tracker_io, trackers
+from app.core import analysis_flags, meta_project, project_io, renaming, tracker_io, trackers
 from app.core.cleanup import Metrics, build_mask, compute_metrics, thresholds_from_filters
 from app.core.export import export, export_csv, export_strain
 from app.core.feature_detection import regular_grid, shi_tomasi
@@ -205,6 +205,11 @@ def _same(a, b) -> bool:
         return False
 
 
+def _normal_path(path) -> str:
+    """``path`` absolute and normalized for comparison (case-folded on Windows)."""
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
 def _plain(value):
     """numpy scalar -> Python scalar (the parameter validators only accept Python numbers)."""
     return value.item() if isinstance(value, np.generic) else value
@@ -297,6 +302,12 @@ class Session:
         self.storage_dir: Optional[Callable[[], str]] = None
         self._temporary_storage = None
         self._transitioning = 0  # an analysis is being parked / installed (see _transition)
+        # The meta project the workspace was last opened from or saved to (see
+        # open_meta_project), the analyses it listed then (normalized references, see
+        # _meta_ref) and the entries of it that could not be found (kept when it is saved again).
+        self._meta_project_path: Optional[str] = None
+        self._meta_refs: Optional[List[str]] = None
+        self._meta_missing: List[str] = []
 
     def _command_host(self):
         """``(session, recorded target, origin)`` for the ``@command`` decorator."""
@@ -1818,6 +1829,7 @@ class Session:
             with self._change(WORKSPACE):
                 self._drop_scratch(entry)
                 self._analyses.remove(entry)
+                self._forget_meta_project_if_empty()
             return
         position = self._analyses.index(entry)
         candidates = sorted((e for e in self._analyses if e.opened),
@@ -1837,6 +1849,7 @@ class Session:
         with self._change(*_ANALYSIS_KINDS), self._transition():
             self._drop_scratch(entry)
             self._analyses.remove(entry)
+            self._forget_meta_project_if_empty()
             self._active = None
             if successor is None:
                 self._unload_live()
@@ -1846,6 +1859,162 @@ class Session:
                 except Exception as exc:  # the closing itself succeeded
                     self._unload_live()
                     successor.error = str(exc) or type(exc).__name__
+
+    # ---- meta projects: a saved list of analyses ----------------------------------------
+    @property
+    def meta_project_path(self) -> Optional[str]:
+        """The meta project (``.ecmmeta``) the open analyses were last opened from or saved to,
+        or None. Closing every analysis forgets it."""
+        return self._meta_project_path
+
+    @property
+    def meta_project_missing(self) -> Tuple[str, ...]:
+        """The folders / projects of :attr:`meta_project_path` that could not be found when it
+        was opened (they stay in it when it is saved again)."""
+        return tuple(self._meta_missing)
+
+    @property
+    def meta_project_changed(self) -> bool:
+        """Analyses were added or closed since :attr:`meta_project_path` was opened or saved, so
+        it no longer lists the open ones (which one is active does not count)."""
+        if self._meta_project_path is None:
+            return False
+        return [_normal_path(ref) for _, ref in self._meta_entries()] != self._meta_refs
+
+    @command
+    def save_meta_project(self, path) -> str:
+        """Save the list of open analyses as a meta project (``.ecmmeta``): their image folders
+        (or project files) and which one is active, so :meth:`open_meta_project` opens them all
+        together again and continues with that one.
+
+        It does not save the analyses' own work: save that first (:meth:`save_all_projects`),
+        each in its own project, which the folder then opens with. An image pair that was never
+        saved has no file to list and is left out. Entries that could not be found when the meta
+        project was opened stay in it. Returns the written path."""
+        path = meta_project.with_suffix(path)
+        entries = self._meta_entries()
+        refs = [ref for _, ref in entries]
+        active = next((i for i, (entry, _) in enumerate(entries) if entry is self._active), None)
+        same_file = (self._meta_project_path is not None
+                     and _normal_path(path) == _normal_path(self._meta_project_path))
+        missing = self._meta_missing if same_file else []
+        known = {_normal_path(ref) for ref in refs}
+        missing = [p for p in missing if _normal_path(p) not in known]
+        if not refs:
+            raise SessionError("There is no analysis to list in a meta project (an image pair "
+                               "has to be saved as a project first).")
+        written = meta_project.write_meta_project(path, refs + missing, active)
+        with self._change(WORKSPACE):
+            self._meta_project_path = written
+            self._meta_refs = [_normal_path(ref) for ref in refs]
+            self._meta_missing = missing
+        return written
+
+    def meta_project_closes(self, path) -> List[int]:
+        """Indices of the open analyses that :meth:`open_meta_project` closes (those that are
+        not part of the meta project at ``path``). ValueError if it cannot be read."""
+        entries, _, _ = self._meta_project_entries(os.path.abspath(os.fspath(path)))
+        return [index for index, entry in enumerate(self._analyses)
+                if not any(entry is e for e in entries)]
+
+    @command
+    def open_meta_project(self, path, *, keep_open: bool = False,
+                          progress: Optional[ProgressCb] = None) -> List[int]:
+        """Open a meta project (see :meth:`save_meta_project`): list its analyses (nothing is
+        decoded) and make the one that was active when it was saved active again.
+
+        Open analyses that are not part of it are closed, discarding their unsaved changes (save
+        them first), unless ``keep_open``. Its analyses that are open already stay as they are,
+        unsaved changes included. Folders and projects that cannot be found any more are
+        skipped (:attr:`meta_project_missing` lists them). If the active one cannot be opened it
+        stays listed with its ``error``, and the others are open all the same. Returns the
+        indices of its analyses in :attr:`analyses`."""
+        path = os.path.abspath(os.fspath(path))
+        entries, target, missing = self._meta_project_entries(path)
+        if not entries:
+            raise SessionError(f"None of the analyses of {os.path.basename(path)} were found:\n"
+                               + "\n".join(missing))
+        outsiders = [] if keep_open else [e for e in self._analyses
+                                          if not any(e is entry for entry in entries)]
+        closes_active = any(e is self._active for e in outsiders)
+        with self._change(*(_ANALYSIS_KINDS if closes_active else (WORKSPACE,))), self._transition():
+            for entry in outsiders:
+                self._drop_scratch(entry)
+            if closes_active:
+                self._unload_live()
+            kept = [] if not keep_open else self._analyses
+            self._analyses = kept + [e for e in entries if not any(e is k for k in kept)]
+            self._meta_project_path = path
+            self._meta_missing = missing
+            self._meta_refs = [_normal_path(ref) for entry, ref in self._meta_entries()
+                               if any(entry is e for e in entries)]
+        if target is None and self._active is None:
+            target = entries[0]
+        if target is not None and target is not self._active:
+            try:
+                self.switch_analysis(self._analyses.index(target), progress=progress)
+            except Exception:  # noqa: BLE001 - it stays listed with its error
+                pass
+        return [self._analyses.index(entry) for entry in entries]
+
+    def _meta_project_entries(self, path):
+        """``(entries, active, missing)`` for the meta project at ``path``: its analyses (the
+        open one where an analysis is open already, else a new listed one; each once), the one
+        that was active (or None) and the paths that are no image folder or project any more."""
+        meta = meta_project.read_meta_project(path)
+        self._active_entry()
+        entries, missing, active = [], [], None
+        for number, item in enumerate(meta.paths):
+            try:
+                candidate = self._new_analysis(item)
+            except (OSError, ValueError):
+                missing.append(item)
+                continue
+            entry = self._find_analysis(candidate, self._analyses + entries) or candidate
+            if not any(entry is e for e in entries):
+                entries.append(entry)
+            if number == meta.active:
+                active = entry
+        return entries, active, missing
+
+    def _meta_ref(self, entry: Analysis) -> Optional[str]:
+        """What a meta project lists for an analysis: its image folder (which opens with the
+        project kept in it), or its project file when that is not the folder's own (saved
+        elsewhere, an older project of the folder, an image pair). None for an image pair that
+        was never saved."""
+        project = self.state.project_path if entry is self._active else entry.project_path
+        if not self._is_pair(entry):
+            sequence, source_dir = self._sequence_of(entry)
+            folder = self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
+            if folder and (project is None or _normal_path(project) == _normal_path(
+                    project_io.find_project(folder) or "")):
+                return os.path.abspath(folder)
+        return os.path.abspath(project) if project else None
+
+    def _meta_entries(self) -> List[Tuple[Analysis, str]]:
+        """``[(analysis, what a meta project lists for it), ...]`` of the open analyses that a
+        meta project can list."""
+        self._active_entry()
+        pairs = [(entry, self._meta_ref(entry)) for entry in self._analyses]
+        return [(entry, ref) for entry, ref in pairs if ref]
+
+    def _forget_meta_project_if_empty(self) -> None:
+        if not self._analyses:
+            self._meta_project_path = self._meta_refs = None
+            self._meta_missing = []
+
+    def _relocate_meta_project(self, paths: "renaming.PathMap") -> None:
+        """After folders were renamed: the current meta project follows them."""
+        if self._meta_project_path is None:
+            return
+        self._meta_project_path = os.fspath(paths(self._meta_project_path))
+        self._meta_missing = [os.fspath(paths(p)) for p in self._meta_missing]
+        if self._meta_refs is not None:
+            self._meta_refs = [_normal_path(paths(p)) for p in self._meta_refs]
+        try:
+            meta_project.relocate_meta_project(self._meta_project_path, paths)
+        except (OSError, ValueError):
+            pass  # best effort: it keeps the old names, and saving it again fixes that
 
     @command
     def set_analysis_flag(self, analysis, flag) -> None:
@@ -2023,6 +2192,7 @@ class Session:
                 paths, signatures = self._move_on_disk(moves, rename_projects)
                 for entry in self._analyses:
                     self._move_entry(entry, paths, signatures)
+                self._relocate_meta_project(paths)
             finally:
                 if park:
                     try:
@@ -2383,12 +2553,13 @@ class Session:
                             origin=("project", path))
         raise SessionError(f"Not an image folder or an ECM Tracker project: {path}")
 
-    def _find_analysis(self, candidate: Analysis) -> Optional[Analysis]:
-        """The open analysis that ``candidate`` (a new folder or project) already is, if any."""
+    def _find_analysis(self, candidate: Analysis, among=None) -> Optional[Analysis]:
+        """The open analysis (or the one of ``among``) that ``candidate`` (a new folder or
+        project) already is, if any."""
         kind, path = candidate.origin
         path = os.path.normcase(path)
         project = candidate.project_path and os.path.normcase(candidate.project_path)
-        for entry in self._analyses:
+        for entry in (self._analyses if among is None else among):
             if entry.origin and entry.origin[0] == kind and os.path.normcase(entry.origin[1]) == path:
                 return entry
             other = self.state.project_path if entry is self._active else entry.project_path

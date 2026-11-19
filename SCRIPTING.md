@@ -131,6 +131,9 @@ session.rename_analysis(folder, "new name")  # rename its image folder on disk (
 session.rename_analyses({folder_a: "A", folder_b: "B"}, rename_projects=True)
 session.check_rename({folder_a: "A"})     # [problem or None, ...]: what a rename would refuse
 session.open_files(paths, new_analysis=True)  # every open_* command takes new_analysis=True
+session.save_meta_project("batch.ecmmeta")  # the list of open analyses + the active one
+session.open_meta_project("batch.ecmmeta")  # all of them again, continuing with the active one
+                                          # (closes others unless keep_open=True)
 
 # parameters
 session.corner_params / grid_params / lk_params           # read (copies)
@@ -210,6 +213,15 @@ session.save_all_projects()                    # exp_1/exp_1.ecmproj, exp_2/exp_
   or the folder / project path an analysis was opened as (`session.analyses[i].key`). The GUI
   records the path, so a macro finds the same experiment again (one that is not open yet is
   opened) and replays headless.
+* A *meta project* (`.ecmmeta`) is a saved list of analyses: `save_meta_project(path)` writes
+  the image folders (or project files, for a project kept elsewhere) of the open analyses and
+  which one is active, relative to the meta project and absolute. `open_meta_project(path)`
+  lists them all (nothing decoded), closes open analyses that are not in it (their unsaved
+  work is discarded, unless `keep_open=True`) and opens the one that was active. It holds no
+  analysis data: save the analyses' work with `save_all_projects()` first. Missing folders are
+  skipped (`session.meta_project_missing`) and kept in the file when it is saved again;
+  `session.meta_project_path` / `meta_project_changed` say which one is open and whether
+  analyses were added or closed since.
 * Plugin engines see a switch as a new image sequence (`SEQUENCE`). The list itself changing
   is the `WORKSPACE` change kind.
 * `rename_analyses` renames image folders on disk and everything follows them: project files
