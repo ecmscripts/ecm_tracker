@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication, QDockWidget, QFileDialog, QInputDial
 from app.core import settings
 from app.gui.icon_loader import load_icon
 from app.gui.scripting.console import PythonConsole
+from app.gui.scripting.quick_scripts import QuickScripts
 from app.scripting.executor import ScriptExecutor
 from app.scripting.recorder import Recorder
 from app.scripting.reference import api_reference
@@ -152,6 +153,8 @@ class ScriptingHost(QObject):
         self.console_action.setToolTip("Show the Python console (Ctrl+Shift+P)")
         self.console_action.toggled.connect(lambda checked: checked and self.console.setFocus())
 
+        self.quick_scripts = QuickScripts(self)  # Ctrl+1..3 and the timeline's script buttons
+
     # ---- settings ---------------------------------------------------------------
     def _settings(self) -> dict:
         return settings.get_section(SETTINGS_SECTION) or {}
@@ -235,17 +238,22 @@ class ScriptingHost(QObject):
             self.namespace["__file__"] = script_path
         return self._run(lambda: self.executor.run_source(source, filename, mode), channel)
 
-    def run_file(self, path, *, args=(), channel: str = "console"):
+    def run_file(self, path, *, args=(), channel: str = "console", source=None, reveal: bool = True):
         """Run a script file in the shared namespace (``sys.argv = [path, *args]``), reporting
-        to the console."""
+        to the console. ``source`` replaces the file's text (an unsaved editor buffer of it);
+        with ``reveal=False`` the console only opens when the script fails."""
         path = os.path.abspath(os.fspath(path))
-        self.show_console()
-        try:
-            with open(path, encoding="utf-8") as handle:
-                source = handle.read()
-        except (OSError, UnicodeDecodeError) as exc:
-            self.output.emit(channel, "err", f"Cannot run {path}: {exc}\n")
-            return None
+        if reveal:
+            self.show_console()
+        if source is None:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    source = handle.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                self.output.emit(channel, "err", f"Cannot run {path}: {exc}\n")
+                if not reveal:
+                    self.show_console()
+                return None
         self.output.emit(channel, "info", f"Running {path}\n")
         old_argv = sys.argv
         sys.argv = [path, *map(str, args)]
@@ -255,6 +263,8 @@ class ScriptingHost(QObject):
             sys.argv = old_argv
         self.output.emit(channel, "info" if outcome.ok else "err",
                          "Done.\n" if outcome.ok else "Script failed.\n")
+        if not outcome.ok and not reveal:
+            self.show_console()
         return outcome
 
     def run_file_dialog(self) -> None:

@@ -193,11 +193,11 @@ class Timeline(unittest.TestCase):
         w._toggle_playback()
         w.set_scripts_running(True)
         self.assertFalse(w._play_timer.isActive())
-        self.assertFalse(w.timeline.isEnabled())
+        self.assertFalse(w.timeline.frames_enabled())
         w.session.set_current_frame(1)  # a script's own changes keep the timeline locked
-        self.assertFalse(w.timeline.isEnabled())
+        self.assertFalse(w.timeline.frames_enabled())
         w.set_scripts_running(False)
-        self.assertTrue(w.timeline.isEnabled())
+        self.assertTrue(w.timeline.frames_enabled())
 
     def test_starting_a_canvas_tool_pauses_playback(self):
         w = self.w

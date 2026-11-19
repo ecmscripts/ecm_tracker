@@ -464,7 +464,7 @@ def test_console_drives_the_gui():
     seen = []
     w.signals.roi_changed.connect(lambda: seen.append("roi"))
     console.submit(f"session.open_directory({folder!r})")
-    assert w.state.has_sequence and w.timeline.isEnabled()
+    assert w.state.has_sequence and w.timeline.frames_enabled()
     assert not w.detect_corners_action.isEnabled()
     console.submit("session.set_roi_rectangle(60, 50, 240, 180)")
     assert seen == ["roi"] and w.detect_corners_action.isEnabled()
@@ -564,6 +564,110 @@ def test_plugin_launch_is_recorded_only_without_an_engine():
     # In the console `app.plugin(...)` reaches the running instance.
     assert w.scripting.app_api.plugin("affine_zones") is not None
     w.close()
+
+
+def test_quick_scripts_assign_run_and_shortcuts():
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from app.core import settings
+    from app.gui.scripting.quick_scripts import SETTINGS_KEY
+
+    w = _window()
+    quick = w.scripting.quick_scripts
+    bar = w.quick_scripts_bar
+    for slot in range(3):
+        quick.clear(slot)  # the config dir is shared by the tests of this module
+    folder = tempfile.mkdtemp(prefix="quick_")
+    path = os.path.join(folder, "probe.py")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("quick_value = 7\nprint('quick ran')\n"
+                     "bar = app.window.quick_scripts_bar\n"
+                     "quick_seen = [(b.state(), b.isEnabled()) for b in bar.buttons]\n"
+                     "quick_nested = app.window.scripting.quick_scripts.run(1)\n")
+
+    # Ctrl+1..3 (⌘ on macOS), application-wide, listed in Scripting -> Quick Scripts.
+    for slot, action in enumerate(quick.actions):
+        assert action.shortcut() == QKeySequence(f"Ctrl+{slot + 1}")
+        assert action.shortcutContext() == Qt.ShortcutContext.ApplicationShortcut
+    # Without a sequence the frame controls are off, the quick-script buttons are not.
+    assert not w.timeline.frames_enabled() and all(b.isEnabled() for b in bar.buttons)
+    assert bar.buttons[0].state() == "empty"
+
+    # Clicking an empty slot assigns a script (it does not run it yet); it persists.
+    with patch.object(QFileDialog, "getOpenFileName", return_value=(path, "")):
+        bar.buttons[0].click()
+    assert quick.path(0) == path and "quick_value" not in w.scripting.namespace
+    assert bar.buttons[0].state() == "set" and "probe.py" in quick.actions[0].text()
+    assert settings.get_section("scripting")[SETTINGS_KEY] == [path, None, None]
+    assert quick._load() == [path, None, None]  # what the next start reads
+
+    # The shortcut's action runs it in the shared namespace. Meanwhile the other slots are
+    # locked (another quick run is refused instead of raising) and the running one is its stop
+    # control.
+    quick.actions[0].trigger()
+    ns = w.scripting.namespace
+    assert ns["quick_value"] == 7 and ns["quick_nested"] is None
+    assert ns["quick_seen"] == [("running", True), ("empty", False), ("empty", False)]
+    assert "quick ran" in w.scripting.console.toPlainText()
+    assert all(b.isEnabled() for b in bar.buttons) and quick.actions[0].isEnabled()
+    assert quick.running is None and bar.buttons[0].state() == "set" and bar.buttons[0].icon().isNull()
+
+    # With the window locked and the console hidden, the slot (click or shortcut) still stops
+    # an endless loop.
+    from PySide6.QtWidgets import QApplication
+
+    w.scripting.console_dock.hide()
+    w.activateWindow()
+    QApplication.processEvents()
+    loop = os.path.join(folder, "loop.py")
+    for stop in ("app.window.quick_scripts_bar.buttons[1].click()",
+                 "QTest.keyClick(app.window.canvas, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)"):
+        with open(loop, "w", encoding="utf-8") as handle:
+            handle.write("from PySide6.QtCore import Qt\nfrom PySide6.QtTest import QTest\n"
+                         f"{stop}\nwhile True:\n    pass\n")
+        quick.assign(1, loop)
+        outcome = quick.run(1)
+        assert outcome is not None and outcome.interrupted, stop
+        assert not w.scripting.busy and quick.running is None
+
+    # An unsaved Script Editor tab of the file runs as shown.
+    editor = w.scripting.show_editor()
+    tab = editor.open_script(path)
+    tab.setPlainText("quick_value = 8\n")
+    tab.document().setModified(True)  # setPlainText resets it; typing sets it
+    bar.buttons[0].click()
+    assert ns["quick_value"] == 8
+    tab.setPlainText("quick_value = 9\n")
+    tab.document().setModified(False)
+    quick.run(0)
+    assert ns["quick_value"] == 7  # saved tab: the file on disk runs
+
+    # The editor assigns its current tab to a slot.
+    assert editor.assign_to_quick_slot(2) and quick.path(2) == path
+
+    # A failing script reveals the console.
+    broken = os.path.join(folder, "broken.py")
+    with open(broken, "w", encoding="utf-8") as handle:
+        handle.write("raise RuntimeError('quick boom')\n")
+    quick.assign(1, broken)
+    w.scripting.console_dock.hide()
+    outcome = quick.run(1)
+    assert not outcome.ok and w.scripting.console_dock.isVisible()
+    assert "quick boom" in w.scripting.console.toPlainText()
+
+    # A moved script shows as missing and offers to choose another one.
+    os.remove(broken)
+    bar.refresh()
+    assert bar.buttons[1].state() == "missing"
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask:
+        assert quick.run(1) is None
+    assert ask.called and quick.path(1) == broken
+    quick.clear(1)
+    assert bar.buttons[1].state() == "empty" and quick.path(1) is None
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
+        w.close()
 
 
 def test_api_reference_lists_every_command():

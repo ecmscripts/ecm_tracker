@@ -433,7 +433,11 @@ class TimelinePanel(QWidget):
         self.range_label = QLabel()
         self.range_label.setObjectName("timelineInfo")
 
-        controls = QHBoxLayout()
+        # Everything that acts on frames; set_frames_enabled switches them as one (tools added
+        # with add_tool stay usable without a sequence).
+        self._frame_widgets = [self.bar, self.play_button, self.rate, self.loop_button,
+                               self.range_label]
+        self._controls = controls = QHBoxLayout()
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(6)
         controls.addWidget(self.play_button)
@@ -448,6 +452,7 @@ class TimelinePanel(QWidget):
             controls.addWidget(label)
             controls.addWidget(box)
             controls.addSpacing(6)
+            self._frame_widgets += [label, box]
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
@@ -478,6 +483,21 @@ class TimelinePanel(QWidget):
 
     def set_quality(self, quality: Optional[FrameQuality]) -> None:
         self.bar.set_quality(quality)
+
+    def add_tool(self, widget: QWidget) -> None:
+        """Put ``widget`` right after the play controls (the quick-script buttons). Unlike the
+        frame controls it is not switched by :meth:`set_frames_enabled`."""
+        index = self._controls.indexOf(self.loop_button) + 1
+        self._controls.insertSpacing(index, 10)
+        self._controls.insertWidget(index + 1, widget)
+
+    def set_frames_enabled(self, enabled: bool) -> None:
+        """Enable the timeline and every control that acts on frames (not the added tools)."""
+        for widget in self._frame_widgets:
+            widget.setEnabled(enabled)
+
+    def frames_enabled(self) -> bool:
+        return self.bar.isEnabled()
 
     def set_playing(self, playing: bool) -> None:
         self.play_button.setIcon(load_icon("pause" if playing else "play"))

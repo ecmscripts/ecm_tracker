@@ -279,6 +279,21 @@ window), `app.plugin(id)` (the running plugin's window side), `app.plugins()`,
 `app.fit_view()`, `app.zoom_in()`, `app.save_view("view.png")` (the canvas with its overlays),
 `app.message(text)`, `app.process_events()`, plus `app.window` / `app.canvas` for advanced use.
 
+## Quick scripts (Ctrl+1 / Ctrl+2 / Ctrl+3)
+
+Scripts you use all the time go in one of three quick slots: the small **1 2 3** buttons next
+to the timeline's play button. Click an empty slot (or drop a `.py` file on it) to choose its
+script; afterwards a click, or **Ctrl+1 / Ctrl+2 / Ctrl+3** (**⌘1-3** on macOS) from any window
+of the app, runs it. Right-click a slot to open the script in the editor, assign another one or
+clear it; the Script Editor's **Run → Assign to Quick Slot** assigns the current tab, and
+**Scripting → Quick Scripts** lists the slots.
+
+A quick script runs exactly like **Scripting → Run Script File…** (same namespace, `__file__` set,
+output in the Python console), but the console only opens when the script fails. While it
+runs, its slot shows a red stop square: click it or press the same shortcut again to stop it. If the Script
+Editor has unsaved changes to the file, the editor's version runs. The slots are a setting of
+the computer (they are not stored in projects); a slot whose file has moved turns red.
+
 ## Running long scripts in the GUI
 
 Scripts run on the GUI thread, so the window repaints and the **Stop** button / `Ctrl+C`

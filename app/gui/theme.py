@@ -195,6 +195,26 @@ QWidget#analysisHeader { background: transparent; }
 QLabel#analysisSummary { background: transparent; color: #6b727a; font-size: 11px; }
 QToolButton#listToolButton { padding: 4px; border-radius: 6px; }
 QToolButton#listToolButton::menu-indicator { image: none; width: 0px; }
+
+/* Quick-script slots beside the timeline's play controls (property slot = empty/set/missing) */
+QToolButton#quickScript {
+    min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px;
+    padding: 0px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px dashed #c3c9d0;
+    color: #9aa1aa;
+}
+QToolButton#quickScript:hover { background: #eef1f6; color: #3a3f44; }
+QToolButton#quickScript[slot="set"] { border: 1px solid #b9d2ff; background: #eef4ff; color: #1d4ed8; }
+QToolButton#quickScript[slot="set"]:hover { background: #dce8ff; border-color: #2563eb; }
+QToolButton#quickScript[slot="set"]:pressed { background: #c9dbff; }
+QToolButton#quickScript[slot="missing"] { border: 1px solid #f3b4b4; background: #fdf2f2; color: #b91c1c; }
+QToolButton#quickScript[slot="running"] { border: 1px solid #dc2626; background: #fde8e8; }
+QToolButton#quickScript[slot="running"]:hover { background: #fbd5d5; }
+QToolButton#quickScript:disabled { border: 1px dashed #e0e3e7; background: transparent; color: #c9ced4; }
+QLabel#quickScriptIcon { background: transparent; }
 QFrame#analysisFilterPopup {
     background: #ffffff;
     border: 1px solid #c9ced4;

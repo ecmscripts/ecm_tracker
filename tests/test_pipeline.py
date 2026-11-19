@@ -1007,7 +1007,7 @@ def test_save_load_trackers_gui():
     assert w2.state.roi is not None and np.allclose(np.array(w2.state.roi.corners), exp_roi)
     # A loaded result enables export, just like a fresh track. The range stays editable, but
     # the timeline asks before a change discards the result.
-    assert w2.timeline.isEnabled()
+    assert w2.timeline.frames_enabled()
     assert w2.export_action.isEnabled() and not w2.define_roi_action.isChecked()
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask:
         w2._on_range_edited(exp_ref, exp_last - 1)

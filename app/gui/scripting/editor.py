@@ -27,6 +27,7 @@ from app.core.atomic_io import atomic_open
 from app.gui.icon_loader import ACCENT, load_icon
 from app.gui.scripting.console import FORMATS, monospace_font
 from app.gui.scripting.highlighter import PythonHighlighter
+from app.gui.scripting.quick_scripts import SLOTS, shortcut_text
 
 INDENT = "    "
 FILE_FILTER = "Python scripts (*.py);;All files (*)"
@@ -329,6 +330,9 @@ class ScriptEditorWindow(QMainWindow):
         for action in (self.run_action, self.run_selection_action, self.stop_action):
             run_menu.addAction(action)
         run_menu.addSeparator()
+        self._quick_menu = run_menu.addMenu("Assign to &Quick Slot")
+        self._quick_menu.aboutToShow.connect(self._fill_quick_menu)
+        run_menu.addSeparator()
         run_menu.addAction(self.host.record_action)
         run_menu.addAction(self.clear_output_action)
 
@@ -589,6 +593,30 @@ class ScriptEditorWindow(QMainWindow):
             if outcome.line and self.tabs.indexOf(editor) >= 0:
                 editor.mark_error(outcome.line)
         return outcome
+
+    # ---- quick slots ----------------------------------------------------------
+    def _fill_quick_menu(self) -> None:
+        quick = self.host.quick_scripts
+        self._quick_menu.clear()
+        editor = self.current_editor()
+        can_assign = editor is not None and editor is not self._recording_tab
+        for slot in range(SLOTS):
+            action = self._quick_menu.addAction(
+                f"Slot &{slot + 1}  ({quick.name(slot) or 'empty'})	{shortcut_text(slot)}",
+                lambda s=slot: self.assign_to_quick_slot(s))
+            action.setEnabled(can_assign)
+
+    def assign_to_quick_slot(self, slot: int) -> bool:
+        """Put the current tab's script in a quick slot (an unsaved one is saved first)."""
+        editor = self.current_editor()
+        if editor is None or editor is self._recording_tab:
+            return False
+        if editor.path is None and not self.save_editor_as(editor):
+            return False
+        self.host.quick_scripts.assign(slot, editor.path)
+        self.statusBar().showMessage(
+            f"{shortcut_text(slot)} (or quick slot {slot + 1} by the timeline) runs {editor.display_name}.", 6000)
+        return True
 
     # ---- recording ----------------------------------------------------------
     def _on_recording_changed(self, recording: bool) -> None:

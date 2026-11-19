@@ -50,6 +50,7 @@ from app.gui.roi_tools import CircleTool, NGonTool, RectangleTool
 from app.gui.cleanup_dialog import CleanupDialog
 from app.gui.dialogs import CornerDetectionDialog, DisplayDialog, GridDialog, TrackerDialog
 from app.gui.scripting.host import ScriptingHost
+from app.gui.scripting.quick_scripts import QuickScriptBar
 from app.gui.timeline import TimelinePanel
 from app.models.project_state import ProjectState
 from app.plugins.api import PluginSignals
@@ -221,6 +222,9 @@ class MainWindow(QMainWindow):
         self._recording_label.hide()
         self.statusBar().insertPermanentWidget(0, self._recording_label)  # stays visible over messages
         self.scripting.recording_changed.connect(self._recording_label.setVisible)
+        # Quick scripts (Ctrl+1..3): their buttons sit beside the play controls.
+        self.quick_scripts_bar = QuickScriptBar(self.scripting.quick_scripts)
+        self.timeline.add_tool(self.quick_scripts_bar)
 
         self._build_menus()
         self._build_toolbar()
@@ -369,6 +373,11 @@ class MainWindow(QMainWindow):
         script_menu.addSeparator()
         script_menu.addAction(scripting.run_file_action)
         script_menu.addAction(scripting.stop_action)
+        script_menu.addSeparator()
+        quick_menu = script_menu.addMenu("&Quick Scripts")
+        quick_menu.setToolTipsVisible(True)
+        for action in scripting.quick_scripts.actions:
+            quick_menu.addAction(action)
 
         help_menu = self.menuBar().addMenu("&Help")
         view_help = help_menu.addAction("View &Help")
@@ -1351,8 +1360,9 @@ class MainWindow(QMainWindow):
         if running:
             self._deactivate_point_tools()
             self._stop_playback()
-        for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas, self.timeline):
+        for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas):
             widget.setEnabled(not running)
+        self.timeline.set_frames_enabled(not running)  # its quick-script buttons follow the host
         for dialog in (self._cleanup_dialog, self._point_manager):
             if dialog is not None:
                 dialog.setEnabled(not running)
@@ -2303,7 +2313,7 @@ class MainWindow(QMainWindow):
 
         # The range stays editable with a result: the timeline asks before discarding it. While
         # a script runs the whole timeline stays locked (set_scripts_running).
-        self.timeline.setEnabled(has and not self._scripts_running)
+        self.timeline.set_frames_enabled(has and not self._scripts_running)
         self.save_project_action.setEnabled(has)
         self.save_project_as_action.setEnabled(has)
 
