@@ -27,6 +27,7 @@ from app.core.renaming import (
     renamed_project_name,
 )
 from app.scripting import Session
+from app.scripting.recorder import format_value
 from app.scripting.runner import run_script
 from app.scripting.session import SessionError
 from tests.synthetic import make_sequence
@@ -397,7 +398,7 @@ class SessionRename(_Experiments):
         session.rename_analysis(str(self.folders[0]), "first")
         session.rename_analyses({str(self.folders[1]): "second"}, rename_projects=False)
         script = recorder.script()
-        self.assertIn(f'session.rename_analysis(\n    r"{self.folders[0]}",\n    \'first\',\n)', script)
+        self.assertIn(f"session.rename_analysis(\n    {format_value(str(self.folders[0]))},\n    'first',\n)", script)
         self.assertIn("rename_projects=False", script)
         # Replayed on a fresh copy of the experiments.
         shutil.rmtree(self.parent)

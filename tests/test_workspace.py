@@ -20,6 +20,7 @@ from app.core import folder_scan, project_io
 from app.core.image_pair import AlignedImagePairSequence
 from app.core.image_sequence import ImageSequence
 from app.scripting import Session
+from app.scripting.recorder import format_value
 from app.scripting.runner import run_script
 from app.scripting.session import SEQUENCE, WORKSPACE, OperationCancelled, SessionError
 from tests.synthetic import make_sequence
@@ -646,7 +647,7 @@ class SessionWorkspace(_Experiments):
         session.switch_analysis(str(self.folders[0]))
         session.close_analysis(str(self.folders[2]))
         script = recorder.script()
-        self.assertIn(f'r"{self.folders[2]}"', script)  # by path, not by list position
+        self.assertIn(format_value(str(self.folders[2])), script)  # by path, not by list position
         os.remove(self.folders[2] / "exp_3.ecmproj")
         fresh = Session()  # nothing open: the paths open what the macro means
         macro = self.root / "by_path.py"
@@ -836,8 +837,8 @@ class WindowWorkspace(_Experiments):
         with patch.object(QMessageBox, "question", return_value=Discard):
             window._close_analysis(0)
         script = recorder.script()
-        self.assertIn(f'switch_analysis(\n    r"{self.folders[2]}"', script)
-        self.assertIn(f'close_analysis(\n    r"{self.folders[0]}"', script)
+        self.assertIn(f"switch_analysis(\n    {format_value(str(self.folders[2]))}", script)
+        self.assertIn(f"close_analysis(\n    {format_value(str(self.folders[0]))}", script)
 
     def test_flags_from_the_panel(self):
         from PySide6.QtCore import QEvent, QPointF

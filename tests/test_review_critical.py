@@ -370,8 +370,10 @@ class MtsWindowNeverDestroysByAccident(TemporaryCase):
             if not isinstance(box, QMessageBox):
                 QTimer.singleShot(20, answer)
                 return
-            seen.append(box.windowTitle())
-            if box.windowTitle() == "Resume project?":
+            # Recognized by its text: macOS drops message-box titles (windowTitle() is empty).
+            resume = "project already exists in this folder" in box.text()
+            seen.append("resume" if resume else box.text())
+            if resume:
                 QTest.keyClick(box, Qt.Key.Key_Escape)  # the user means "never mind"
             else:  # an unsaved-work question first: go on to the resume question
                 box.button(QMessageBox.StandardButton.Discard).click()
@@ -380,7 +382,7 @@ class MtsWindowNeverDestroysByAccident(TemporaryCase):
         plugin._set_root_candidate(exp["root"])
         QTimer.singleShot(50, answer)
         plugin._on_load()
-        self.assertIn("Resume project?", seen)
+        self.assertIn("resume", seen)
         self.assertEqual(self.saved_files(exp), {"trackers.npz": True, "reference.json": True})
         self.assertTrue(window.session.has_result)
         self.assertTrue(plugin.engine.state.done(Step.TRACK))
