@@ -185,6 +185,16 @@ class ImageSequence:
         validation (fingerprint and file signatures) is kept."""
         self._cache.clear()
 
+    def reader(self, cache_size: int = 1) -> "ImageSequence":
+        """An independent reader of the same files with its own frame cache, for decoding on
+        another thread (this object's cache is not thread-safe). It decodes exactly what this
+        sequence does and notices files that changed on disk; it carries no fingerprint."""
+        reader = ImageSequence(self.paths, cache_size=cache_size)
+        reader._float_scale = self._float_scale
+        reader._frame_shape = self._frame_shape
+        reader._file_signatures = self._file_signatures
+        return reader
+
     def validate_all(self, progress_cb=None) -> bool:
         """Decode every frame, enforce a common shape, and compute an ordered content fingerprint.
 

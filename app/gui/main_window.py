@@ -43,6 +43,7 @@ from app.gui import autosave
 from app.gui.analyses_panel import AnalysesPanel, folder_name
 from app.gui.canvas_view import EMPTY_HINT, CanvasView
 from app.gui.folders_dialog import OpenFoldersDialog
+from app.gui.normalization_dialog import METHOD_LABELS, NormalizationDialog
 from app.gui.point_tools import AddPointsTool, DeletePointsTool, snap
 from app.gui.pair_alignment import ImagePairDialog, PairAlignmentDialog
 from app.gui.point_manager import PointManagerDialog, PointSelectInteraction
@@ -59,6 +60,7 @@ from app.scripting.session import (
     DISPLAY,
     FRAME,
     MASK,
+    NORMALIZATION,
     PAIR,
     PARAMS,
     PROJECT,
@@ -154,6 +156,7 @@ class MainWindow(QMainWindow):
         self._cleanup_metrics = None
         self._preview_keep = None
         self._point_manager = None
+        self._normalization_dialog = None
         self._scripts_running = False  # console/editor code is running: controls are locked
 
         # ---- timeline under the canvas: scrub, range, playback, quality --------
@@ -375,6 +378,10 @@ class MainWindow(QMainWindow):
         params_menu.addAction("Grid...").triggered.connect(self._open_grid_dialog)
         params_menu.addAction("Tracker...").triggered.connect(self._open_tracker_dialog)
         params_menu.addSeparator()
+        self.normalize_menu_action = params_menu.addAction("Normalize &Intensity...")
+        self.normalize_menu_action.setStatusTip(
+            "Even out brightness changes between frames, without changing the images")
+        self.normalize_menu_action.triggered.connect(self._open_normalization)
         self.adjust_pair_action = params_menu.addAction("Adjust Pair Alignment...")
         self.adjust_pair_action.triggered.connect(self._adjust_pair_alignment)
 
@@ -419,6 +426,14 @@ class MainWindow(QMainWindow):
         self._roi_menu.addAction("Rectangle", lambda: self._begin_roi_definition("rectangle"))
         self._roi_menu.addAction("Circle", lambda: self._begin_roi_definition("circle"))
         self._roi_menu.addAction("N-Gon", lambda: self._begin_roi_definition("ngon"))
+
+        # Checked while a normalization is applied (a state highlight: a click opens the tool).
+        self.normalize_action = QAction(load_icon("contrast"), "Normalize", self)
+        self.normalize_action.setCheckable(True)
+        self.normalize_action.setToolTip(
+            "Even out brightness changes between frames.\n"
+            "The images are not changed: adjust or remove it at any time.")
+        self.normalize_action.triggered.connect(self._open_normalization)
 
         self.clear_roi_action = QAction(load_icon("square-x"), "Clear", self)
         self.clear_roi_action.setToolTip("Remove the current ROI")
@@ -536,6 +551,8 @@ class MainWindow(QMainWindow):
                 ],
             )
         )
+        toolbar.addSeparator()
+        toolbar.addWidget(self._toolbar_group("IMAGE", [self.normalize_action]))
         toolbar.addSeparator()
         toolbar.addWidget(
             self._toolbar_group(
@@ -1560,10 +1577,12 @@ class MainWindow(QMainWindow):
         """Before a session change: release UI bound to the state that is about to change."""
         if SEQUENCE in kinds:
             self._stop_playback()
+            if self._normalization_dialog is not None:
+                self._normalization_dialog.close()  # its region belongs to the old images
         if kinds & {SEQUENCE, RANGE}:
             self._teardown_session_ui()
             return
-        if kinds - {FRAME, PARAMS, DISPLAY, PAIR, PROJECT, WORKSPACE}:
+        if kinds - {FRAME, PARAMS, DISPLAY, PAIR, PROJECT, WORKSPACE, NORMALIZATION}:
             self._cancel_roi_definition(silent=True)
         if RESULT in kinds:
             if self._cleanup_dialog is not None:
@@ -1579,8 +1598,12 @@ class MainWindow(QMainWindow):
             self._sync_timeline()
         if kinds & {SEQUENCE, RANGE, RESULT, MASK}:
             self._update_timeline_quality()
-        if kinds & {SEQUENCE, FRAME}:
-            self.canvas.refresh()  # a different image is shown
+        if self._normalization_dialog is not None:
+            self._normalization_dialog.sync(kinds)  # its preview first: the canvas follows
+        # A different image is shown: another frame, or the same one normalized differently
+        # (the settings changed, or the reference frame they match to).
+        if kinds & {SEQUENCE, FRAME, NORMALIZATION, RANGE}:
+            self.canvas.refresh()
         else:
             self.canvas.update()  # overlays only
         self._update_window_title()  # project name and the unsaved-changes marker
@@ -1609,7 +1632,7 @@ class MainWindow(QMainWindow):
         for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas):
             widget.setEnabled(not running)
         self.timeline.set_frames_enabled(not running)  # its quick-script buttons follow the host
-        for dialog in (self._cleanup_dialog, self._point_manager):
+        for dialog in (self._cleanup_dialog, self._point_manager, self._normalization_dialog):
             if dialog is not None:
                 dialog.setEnabled(not running)
         for shortcut in (self._roi_escape, *self._roi_shape_shortcuts, self._play_shortcut):
@@ -1979,6 +2002,16 @@ class MainWindow(QMainWindow):
         dialog = self._point_manager
         if dialog is not None and self.canvas._interaction is None:
             self.canvas.set_interaction(PointSelectInteraction(dialog))
+        elif self._normalization_dialog is not None:
+            self._normalization_dialog.arm()  # its region tool, if the canvas is free now
+
+    def release_canvas_tools(self) -> None:
+        """Stand down the window's own canvas modes (Add / Delete points, Pan, an ROI being
+        defined), so another tool can have the mouse."""
+        self._deactivate_point_tools()
+        if self.pan_tool_action.isChecked():
+            self.pan_tool_action.setChecked(False)
+        self._cancel_roi_definition()
 
     def _deactivate_point_tool(self, action) -> None:
         """Uncheck one point tool (its toggled handler clears the interaction). Guarded so the
@@ -2222,6 +2255,69 @@ class MainWindow(QMainWindow):
     def _clear_tracking(self) -> None:
         self.session.clear_tracking()
 
+    # ---- intensity normalization ----------------------------------------
+    def _open_normalization(self) -> None:
+        """Open the Normalize Intensity tool window (or bring it to the front)."""
+        self._update_tool_states()  # the toolbar button shows the applied state, not the click
+        if not self.state.has_sequence:
+            return
+        if self._normalization_dialog is not None:
+            self._normalization_dialog.raise_()
+            self._normalization_dialog.activateWindow()
+            return
+        self._stop_playback()
+        try:
+            dialog = NormalizationDialog(self)
+        except (OSError, ValueError, IndexError, cv2.error) as exc:
+            QMessageBox.critical(self, "Normalize Intensity", str(exc))
+            return
+        dialog.applyRequested.connect(self._normalization_apply)
+        dialog.removeRequested.connect(self._normalization_remove)
+        dialog.frameRequested.connect(self._on_timeline_frame)
+        dialog.finished.connect(self._normalization_closed)
+        dialog.finished.connect(dialog.deleteLater)
+        self._normalization_dialog = dialog
+        dialog.setEnabled(not self._scripts_running)
+        dialog.show()
+        if self.state.normalization is None:
+            self.statusBar().showMessage(
+                "Drag a rectangle over the area whose brightness should stay constant.", 8000)
+
+    def _normalization_apply(self, normalization) -> None:
+        if self._scripts_running:
+            return
+        try:
+            # Recorded as session.set_normalization((x, y, w, h), 'linear', ...).
+            self.session.set_normalization(
+                normalization.region, normalization.method, strength=normalization.strength,
+                low=normalization.low, high=normalization.high)
+        except (OSError, TypeError, ValueError, cv2.error) as exc:
+            QMessageBox.warning(self, "Normalize Intensity", str(exc))
+            return
+        message = "Intensity normalization applied."
+        if self.state.normalization_stale:
+            message += " Run the tracking again to track with it."
+        self.statusBar().showMessage(message, 8000)
+
+    def _normalization_remove(self) -> None:
+        if self._scripts_running:
+            return
+        try:
+            self.session.clear_normalization()
+        except (OSError, ValueError, cv2.error) as exc:
+            QMessageBox.warning(self, "Normalize Intensity", str(exc))
+            return
+        if self._normalization_dialog is not None:
+            self._normalization_dialog.close()
+        self.statusBar().showMessage(
+            "Intensity normalization removed: the original images are used.", 8000)
+
+    def _normalization_closed(self, _result=None) -> None:
+        self._normalization_dialog = None
+        self._restore_point_manager_interaction()
+        self.canvas.update()
+        self._update_tool_states()
+
     # ---- cleanup --------------------------------------------------------
     def _open_cleanup(self) -> None:
         if self.state.result is None:
@@ -2299,10 +2395,9 @@ class MainWindow(QMainWindow):
             self._point_manager.activateWindow()
             return
         # Stand down conflicting canvas modes so our selection interaction owns the slot.
-        self._deactivate_point_tools()
-        if self.pan_tool_action.isChecked():
-            self.pan_tool_action.setChecked(False)
-        self._cancel_roi_definition()
+        self.release_canvas_tools()
+        if self._normalization_dialog is not None:
+            self._normalization_dialog.disarm()
         dialog = PointManagerDialog(self)
         dialog.deleteRequested.connect(self._point_manager_delete)
         dialog.finished.connect(self._point_manager_closed)
@@ -2531,6 +2626,9 @@ class MainWindow(QMainWindow):
         has_features = self.state.features is not None and len(self.state.features) > 0
         has_result = self.state.result is not None
 
+        for action in (self.normalize_action, self.normalize_menu_action):
+            action.setEnabled(has)
+        self.normalize_action.setChecked(self.state.normalization is not None)
         self.define_roi_action.setEnabled(has and on_ref)
         self.clear_roi_action.setEnabled(has and self.state.roi is not None)
         self.detect_corners_action.setEnabled(roi_ready)
@@ -2590,8 +2688,13 @@ class MainWindow(QMainWindow):
             rotation = f" · {alignment.angle_degrees:+.2f}°" if alignment.rotation_enabled else ""
             pair_status = (f"  |  Pair {mode} ({dx:+g}, {dy:+g}) px{rotation} · "
                            f"{w} × {h} px · aligned coordinates")
+        normalized = ""
+        if s.normalization is not None:
+            normalized = f"  |  normalized: {METHOD_LABELS[s.normalization.method].lower()}"
+            if s.normalization_stale:
+                normalized += " (tracked before it)"
         self._status_label.setText(
             f"Frame {s.current_index + 1}/{s.total_images} ({cut})  |  "
             f"reference {s.reference_index}  last {s.last_index}  "
-            f"({s.n_cut} frames in range){pair_status}"
+            f"({s.n_cut} frames in range){pair_status}{normalized}"
         )

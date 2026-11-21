@@ -92,7 +92,7 @@ Rules (the `--check-plugin` command verifies the mechanical ones):
    command, whoever called it (window, console, script).
 9. **Host changes.** Override `on_session_changed(kinds)` (kinds: `Change.SEQUENCE`,
    `RANGE`, `FRAME`, `ROI`, `SEEDS`, `RESULT`, `MASK`, `PARAMS`, `DISPLAY`, `PAIR`, `PROJECT`,
-   `WORKSPACE`). Switching to another open analysis (the app can hold several experiments) arrives
+   `WORKSPACE`, `NORMALIZATION`). Switching to another open analysis (the app can hold several experiments) arrives
    as `SEQUENCE`, like loading new images: reset what belonged to the old images. It
    receives only the changes made by **others** (the user, a script, another plugin); do the
    follow-up of your own session changes inside the command that made them. It runs before the
@@ -153,6 +153,11 @@ Never infer validity from finite coordinates or a zero displacement.
 None outside the tracking result. Snapshots are cached; repeated paint calls do not copy
 the whole trajectory. Frame indices must be integers. Image helpers accept global indices:
 `frame_bgr` is read-only uint8 H×W×3 BGR; `frame_rgb` and `frame_gray` are owned copies.
+They return what the tracker and the canvas show: the user may have set an intensity
+normalization (Normalize in the toolbar), which evens out lighting changes between frames
+without changing the images. Pass `raw=True` for the original image, e.g. when you measure
+absolute gray values. `Change.NORMALIZATION` reports that it was set, changed or removed
+(tracked coordinates are unaffected; redraw images you show).
 `image_size()` returns (height,width), or None. No sequence raises RuntimeError; an
 out-of-range image raises IndexError.
 
@@ -201,6 +206,7 @@ Engines change everything else through `ctx.session` (strict: out-of-range value
 | save_trackers(path) / load_trackers(path) | Atomic NPZ; load validates before installing | — / RANGE, SEEDS, ROI, RESULT, MASK, FRAME, PARAMS |
 | apply_keep_mask / cleanup / undo_cleanup | Active-set changes | MASK |
 | track / clear_tracking | Result installed or discarded (resets the mask) | RESULT |
+| set_normalization(region, method, ...) / clear_normalization | Intensity normalization of the frames (settings only); keeps the result | NORMALIZATION |
 
 The window's `PluginContext` keeps the API-1 adapters `load_sequence` (error box, returns
 bool), `set_frame_range`/`set_reference_frame`/`set_last_frame`/`set_current_frame` (clamped),

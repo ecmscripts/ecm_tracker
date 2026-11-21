@@ -155,6 +155,19 @@ session.track(method="lk", reference=0)   # LK against the pass's first frame (n
 session.set_tracking_workers(4)           # 0 = automatic (half the CPU cores, at most 8), 1 = none
 session.tracking_workers                  # the current preference
 
+# intensity normalization: evens out lighting that flickers or drifts. Only settings: the
+# images are never changed, and the tracker, corner detection and the display read through it.
+session.set_normalization((x, y, width, height), "linear")  # the region to keep constant
+                                          # methods: "gain" / "offset" (brightness), "linear"
+                                          # (brightness + contrast), "percentile" (low=, high=),
+                                          # "histogram"; strength=0..1 blends the correction in
+session.normalization                     # the settings as a dict, or None
+session.clear_normalization()             # back to the original images
+session.frame(i) / session.frame_gray(i)  # what the tracker sees (normalized if one is set);
+session.frame(i, raw=True)                # the original image
+session.normalization_lut(i)              # the 256-entry table applied to frame i
+session.normalization_stale               # True: the result was tracked with other settings
+
 # display (cosmetic, never recorded)
 session.set_display_params(color_by="fb_error", trail="full", show_vectors=True, vector_scale=5)
                                           # color_by: "uniform" / "fb_error" / "displacement"
@@ -173,6 +186,11 @@ Rules the kernel enforces (the same ones the GUI enforces):
 
 * Changing an input to tracking (range, ROI, seeds) **discards** the tracking result. The GUI
   asks first; a script doesn't.
+* The intensity normalization is a setting, like the tracker's parameters: setting, changing
+  or removing it **keeps** the tracking result (its coordinates are still valid positions).
+  `session.normalization_stale` tells you that the result predates the current settings; run
+  `track()` again to use them. Every frame is matched to the *reference frame*, which itself is
+  never changed.
 * Invalid values raise errors instead of being clamped. For example, an unknown parameter
   raises `TypeError`, an out-of-range value raises `ValueError`, and running a step too early
   raises `SessionError` (e.g. `track()` without seeds).

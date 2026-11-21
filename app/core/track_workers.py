@@ -121,15 +121,20 @@ def _stderr_tail(errors, limit: int = 2000) -> str:
 
 
 def track_chunks(sequence, reference_index: int, last_index: int, seed_chunks, algorithm,
-                 params: dict, progress=None, processes: int = 2):
+                 params: dict, progress=None, processes: int = 2, normalized=None):
     """:func:`app.core.tracking.track_chunks` on up to ``processes`` worker processes.
 
     Returns the per-chunk arrays in chunk order, or None if ``progress(done, total)`` asked to
     cancel. The caller checks :func:`supports` first. Raises :class:`WorkersUnavailable` when
     the workers fail as processes (the caller then tracks in-process); an exception the
     tracking itself raised in a worker is re-raised.
+
+    ``normalized`` (a :class:`~app.core.normalization.NormalizedFrames` of ``sequence``) makes
+    the workers track its intensity-normalized frames: each rebuilds the view from the settings
+    and the reference histogram, which gives the lookup tables of this process exactly.
     """
     spec = _sequence_spec(sequence)
+    normalization = None if normalized is None else normalized.spec()
     module = type(algorithm).__module__
     count = max(1, min(int(processes), len(seed_chunks)))
     # Deal the chunks out in turn: neighbouring chunks (which tend to fail together, making
@@ -142,7 +147,7 @@ def track_chunks(sequence, reference_index: int, last_index: int, seed_chunks, a
         for index, group in enumerate(groups):
             job = dict(sequence=spec, reference_index=reference_index, last_index=last_index,
                        method=algorithm.id, module=module, params=dict(params),
-                       chunks=[seed_chunks[c] for c in group])
+                       chunks=[seed_chunks[c] for c in group], normalization=normalization)
             workers.append(_start_worker(job))
             reader = threading.Thread(target=_read_messages, daemon=True,
                                       args=(index, workers[-1][0].stdout, messages))
@@ -238,12 +243,17 @@ def main() -> int:
                 f"tracking algorithm {job['method']!r} is not available in a worker "
                 f"process ({exc})") from exc
         sequence = _build_sequence(job["sequence"])
+        frames = sequence
+        if job.get("normalization") is not None:
+            from app.core.normalization import NormalizedFrames
+
+            frames = NormalizedFrames.from_spec(sequence, job["normalization"])
 
         def progress(done, total):
             send(("progress", done))  # raises once the parent is gone, which ends this worker
             return False
 
-        parts = tracking.track_chunks(sequence.load_gray, job["reference_index"],
+        parts = tracking.track_chunks(frames.load_gray, job["reference_index"],
                                       job["last_index"], job["chunks"], algorithm,
                                       job["params"], progress)
         send(("result", parts))

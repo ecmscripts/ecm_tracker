@@ -1,4 +1,5 @@
 import math
+from collections import OrderedDict
 from typing import Optional
 
 import numpy as np
@@ -6,6 +7,7 @@ import numpy as np
 from app.core import settings, trackers
 from app.core.feature_detection import DEFAULT_GRID, DEFAULT_SHI_TOMASI
 from app.core.image_sequence import ImageSequence
+from app.core.normalization import UNKNOWN, NormalizedFrames, Normalization, RegionHistograms
 from app.core.roi import ROI
 
 # Marker-rendering preferences (display-only, persisted under the "display" settings section).
@@ -160,6 +162,13 @@ class ProjectState:
         self.result = None  # TrackerResult, set after tracking
         self.active_mask: Optional[np.ndarray] = None  # (P,) bool, aligned to result points
         self.undo_stack: list = []  # previous active_mask snapshots for cleanup undo
+        # Intensity normalization (app.core.normalization): settings only, applied on the fly
+        # by `frames`; None = the tracker and the display read the original images.
+        self.normalization: Optional[Normalization] = None
+        # What `result` was tracked with: a Normalization, None (original images) or UNKNOWN.
+        self.tracked_normalization = UNKNOWN
+        self._frames: Optional[NormalizedFrames] = None
+        self._region_histograms: "OrderedDict[tuple, RegionHistograms]" = OrderedDict()
 
     def touch(self) -> None:
         """Advance scientific state; display-only navigation does not change this revision."""
@@ -247,6 +256,7 @@ class ProjectState:
         self.result = None
         self.active_mask = None
         self.undo_stack = []
+        self._reset_normalization()
 
     def unload(self) -> None:
         """Back to no sequence at all (the last open analysis was closed); parameters stay."""
@@ -260,6 +270,53 @@ class ProjectState:
         self.result = None
         self.active_mask = None
         self.undo_stack = []
+        self._reset_normalization()
+
+    # ---- intensity normalization ------------------------------------------
+    def _reset_normalization(self) -> None:
+        """A new sequence starts without a normalization (its region belongs to the images)."""
+        self.normalization = None
+        self.tracked_normalization = UNKNOWN
+        self._frames = None
+        self._region_histograms.clear()
+
+    def region_histograms(self, region) -> RegionHistograms:
+        """The per-frame histograms of ``region`` of the loaded sequence. The last few regions
+        are kept, so the applied normalization and one being tried out share what was computed."""
+        key = tuple(int(v) for v in region)
+        histograms = self._region_histograms.get(key)
+        if histograms is None or histograms.sequence is not self.sequence:
+            histograms = self._region_histograms[key] = RegionHistograms(self.sequence, key)
+        self._region_histograms.move_to_end(key)
+        while len(self._region_histograms) > 3:
+            self._region_histograms.popitem(last=False)
+        return histograms
+
+    def normalized_frames(self, normalization: Normalization) -> NormalizedFrames:
+        """The loaded sequence seen through ``normalization`` (matched to the reference frame)."""
+        return NormalizedFrames(self.sequence, normalization, self.reference_index,
+                                self.region_histograms(normalization.region))
+
+    @property
+    def frames(self):
+        """What the tracker and the display read frames from: the sequence itself, or its
+        intensity-normalized view while a normalization is set. Never changes the sequence."""
+        if self.sequence is None or self.normalization is None:
+            self._frames = None
+            return self.sequence
+        view = self._frames
+        if (view is None or view.sequence is not self.sequence
+                or view.normalization != self.normalization
+                or view.reference_index != self.reference_index):
+            view = self._frames = self.normalized_frames(self.normalization)
+        return view
+
+    @property
+    def normalization_stale(self) -> bool:
+        """True when the tracking result is known to come from other normalization settings
+        than the current ones (tracking again brings it up to date)."""
+        return (self.result is not None and self.tracked_normalization != UNKNOWN
+                and self.tracked_normalization != self.normalization)
 
     def image_size(self):
         """Return (height, width) of the sequence frames, or None if no sequence."""

@@ -34,6 +34,7 @@ from app.scripting.session import (
     DISPLAY,
     FRAME,
     MASK,
+    NORMALIZATION,
     PAIR,
     PARAMS,
     PROJECT,
@@ -80,7 +81,8 @@ class Change:
     changed; ``PARAMS`` detection/tracking parameters; ``DISPLAY`` marker display preferences;
     ``PAIR`` image-pair editor settings; ``PROJECT`` the project file or the saved/unsaved state
     (a save, or a project opened); ``WORKSPACE`` the list of open analyses changed (one added,
-    saved or closed). Switching to another analysis also reports ``SEQUENCE``: to an engine it is
+    saved or closed); ``NORMALIZATION`` the intensity normalization was set, changed or removed
+    (the frames ``ctx.frame_*`` return look different; tracked coordinates stay). Switching to another analysis also reports ``SEQUENCE``: to an engine it is
     a new image sequence.
     """
 
@@ -96,6 +98,7 @@ class Change:
     PAIR = PAIR
     PROJECT = PROJECT
     WORKSPACE = WORKSPACE
+    NORMALIZATION = NORMALIZATION
 
 
 def require_int(value, name: str) -> int:
@@ -426,20 +429,25 @@ class EngineContext:
         """``(height, width)`` of the frames, or ``None`` if no sequence is loaded."""
         return self._state.image_size()
 
-    def frame_bgr(self, global_index: int) -> np.ndarray:
+    def frame_bgr(self, global_index: int, *, raw: bool = False) -> np.ndarray:
         """Frame at ``global_index`` as an ``(H, W, 3)`` uint8 **BGR** array (OpenCV order).
 
         Aligned pairs return the shared crop, in the same coordinates as tracking results.
+        The frame is what the tracker and the canvas show: intensity-normalized while the user
+        has a normalization set. ``raw=True`` returns the original image.
         """
-        return self._require_sequence().load_bgr(global_index)
+        sequence = self._require_sequence()
+        return (sequence if raw else self._state.frames).load_bgr(global_index)
 
-    def frame_gray(self, global_index: int) -> np.ndarray:
-        """Frame at ``global_index`` as an ``(H, W)`` uint8 grayscale array."""
-        return self._require_sequence().load_gray(global_index)
+    def frame_gray(self, global_index: int, *, raw: bool = False) -> np.ndarray:
+        """Frame at ``global_index`` as an ``(H, W)`` uint8 grayscale array (normalized like
+        :meth:`frame_bgr` unless ``raw``)."""
+        sequence = self._require_sequence()
+        return (sequence if raw else self._state.frames).load_gray(global_index)
 
-    def frame_rgb(self, global_index: int) -> np.ndarray:
+    def frame_rgb(self, global_index: int, *, raw: bool = False) -> np.ndarray:
         """Frame at ``global_index`` as an ``(H, W, 3)`` uint8 **RGB** array (for Qt/matplotlib)."""
-        return cv2.cvtColor(self.frame_bgr(global_index), cv2.COLOR_BGR2RGB)
+        return cv2.cvtColor(self.frame_bgr(global_index, raw=raw), cv2.COLOR_BGR2RGB)
 
     def alignment_affine(self, global_index: int) -> np.ndarray:
         """Detached read-only 2x2 deformation-restoration matrix C for a global frame.

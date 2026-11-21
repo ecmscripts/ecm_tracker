@@ -29,7 +29,8 @@ tracking result was installed or discarded (resets the mask); ``MASK`` the activ
 changed; ``PARAMS`` detection/tracking parameters; ``DISPLAY`` marker display preferences;
 ``PAIR`` image-pair editor settings; ``PROJECT`` the project file or the saved/unsaved state
 (a save, or a project opened); ``WORKSPACE`` the list of open analyses changed (one added,
-saved or closed). Switching to another analysis also reports ``SEQUENCE``: to an engine it is
+saved or closed); ``NORMALIZATION`` the intensity normalization was set, changed or removed
+(the frames ``ctx.frame_*`` return look different; tracked coordinates stay). Switching to another analysis also reports ``SEQUENCE``: to an engine it is
 a new image sequence.
 
 require_int(value, name: str)
@@ -212,15 +213,18 @@ may differ from the cropped frames returned by the image helpers.
   image_size(self) -> Optional[Tuple[int, int]]
 ``(height, width)`` of the frames, or ``None`` if no sequence is loaded.
 
-  frame_bgr(self, global_index: int) -> np.ndarray
+  frame_bgr(self, global_index: int, *, raw: bool=False) -> np.ndarray
 Frame at ``global_index`` as an ``(H, W, 3)`` uint8 **BGR** array (OpenCV order).
 
 Aligned pairs return the shared crop, in the same coordinates as tracking results.
+The frame is what the tracker and the canvas show: intensity-normalized while the user
+has a normalization set. ``raw=True`` returns the original image.
 
-  frame_gray(self, global_index: int) -> np.ndarray
-Frame at ``global_index`` as an ``(H, W)`` uint8 grayscale array.
+  frame_gray(self, global_index: int, *, raw: bool=False) -> np.ndarray
+Frame at ``global_index`` as an ``(H, W)`` uint8 grayscale array (normalized like
+:meth:`frame_bgr` unless ``raw``).
 
-  frame_rgb(self, global_index: int) -> np.ndarray
+  frame_rgb(self, global_index: int, *, raw: bool=False) -> np.ndarray
 Frame at ``global_index`` as an ``(H, W, 3)`` uint8 **RGB** array (for Qt/matplotlib).
 
   alignment_affine(self, global_index: int) -> np.ndarray

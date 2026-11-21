@@ -197,6 +197,7 @@ def track(
     *,
     method: str = trackers.DEFAULT_METHOD,
     workers: int = 1,
+    normalized=None,
 ) -> Optional[TrackerResult]:
     """Track seed_pts forward (reference->last) then backward (last->reference, seeded from
     the forward result's last-frame positions) with the registered algorithm `method`, using
@@ -204,6 +205,9 @@ def track(
 
     ``workers`` is the largest number of worker processes a ``parallel`` algorithm may use
     (0 = automatic, see :func:`default_workers`); it changes the run time, never the result.
+
+    ``normalized`` is a :class:`~app.core.normalization.NormalizedFrames` view of ``sequence``:
+    the tracker then reads its intensity-normalized frames instead of the original ones.
 
     coords_bw is reindexed so coords_bw[t] aligns with coords_fw[t] (cut 0 = reference).
     """
@@ -213,7 +217,10 @@ def track(
         raise ValueError("Tracking range is outside the loaded image sequence")
     if seed_pts.shape[0] == 0 or not np.isfinite(seed_pts).all():
         raise ValueError("Tracking requires at least one finite seed point")
-    h, w = sequence.load_gray(reference_index).shape[:2]
+    if normalized is not None and normalized.sequence is not sequence:
+        raise ValueError("The normalized frames belong to another image sequence")
+    get_gray = sequence.load_gray if normalized is None else normalized.load_gray
+    h, w = get_gray(reference_index).shape[:2]
     if np.any(seed_pts < 0) or np.any(seed_pts[:, 0] >= w) or np.any(seed_pts[:, 1] >= h):
         raise ValueError("Tracking seeds must be inside the reference image")
     n = last_index - reference_index + 1
@@ -230,7 +237,7 @@ def track(
         try:
             parts = track_workers.track_chunks(
                 sequence, reference_index, last_index, chunks, algorithm, params,
-                progress_cb, processes)
+                progress_cb, processes, normalized=normalized)
         except track_workers.WorkersUnavailable as exc:
             # The chunks are the same either way, so tracking here gives the identical result.
             warnings.warn(f"Tracking without worker processes: {exc}",
@@ -239,7 +246,7 @@ def track(
             if parts is None:
                 return None
     if parts is None:
-        parts = track_chunks(sequence.load_gray, reference_index, last_index, chunks,
+        parts = track_chunks(get_gray, reference_index, last_index, chunks,
                              algorithm, params, progress_cb)
         if parts is None:
             return None

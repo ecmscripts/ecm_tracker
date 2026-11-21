@@ -34,7 +34,8 @@ works on one of them at a time: see :attr:`Session.analyses`, :meth:`Session.ope
 
 Observers learn about state changes through :meth:`Session.add_listener`; callbacks receive a
 ``frozenset`` of change kinds (``SEQUENCE``, ``RANGE``, ``FRAME``, ``ROI``, ``SEEDS``,
-``RESULT``, ``MASK``, ``PARAMS``, ``DISPLAY``, ``PAIR``, ``PROJECT``, ``WORKSPACE``). ``before`` callbacks run just before
+``RESULT``, ``MASK``, ``PARAMS``, ``DISPLAY``, ``PAIR``, ``PROJECT``, ``WORKSPACE``,
+``NORMALIZATION``). ``before`` callbacks run just before
 a change is applied (the GUI tears down editors bound to the old state there), ``after``
 callbacks once the outermost command has finished. Plugin engines are notified before these
 listeners, so the GUI and plugin windows always observe engines that already reacted.
@@ -71,6 +72,9 @@ from app.core.image_pair import (
     save_pair_setup,
 )
 from app.core.image_sequence import ImageSequence, discover
+from app.core.normalization import DEFAULT_METHOD as DEFAULT_NORMALIZATION_METHOD
+from app.core.normalization import UNKNOWN as UNKNOWN_NORMALIZATION
+from app.core.normalization import Normalization
 from app.core.pair_transform import PairAlignment
 from app.core.result import TrackerResult
 from app.core.roi import CIRCLE_SEGMENTS, ROI, circle_corners, rectangle_corners
@@ -99,10 +103,11 @@ DISPLAY = "display"  # marker display preferences changed
 PAIR = "pair"  # aligned-pair editor settings changed without touching geometry
 PROJECT = "project"  # the project file or the saved/unsaved state changed (save, open)
 WORKSPACE = "workspace"  # analyses were added, closed, saved or switched (see Session.analyses)
+NORMALIZATION = "normalization"  # the intensity normalization was set, changed or removed
 
 # Switching analyses replaces all of this at once.
 _ANALYSIS_KINDS = (SEQUENCE, RANGE, FRAME, ROI_KIND, SEEDS, RESULT, MASK, PARAMS, PAIR, PROJECT,
-                   WORKSPACE)
+                   WORKSPACE, NORMALIZATION)
 
 # ProgressCb: (done, total) -> True to cancel.
 ProgressCb = Callable[[int, int], bool]
@@ -120,6 +125,8 @@ class _Loaded:
     result: Optional[TrackerResult] = None
     roi: Optional[ROI] = None
     from_scratch: bool = False  # read from the analysis's own scratch copy
+    normalization: Optional[Normalization] = None
+    tracked_normalization: object = None  # of `result`, see ProjectState
 
 
 class SessionError(ValueError):
@@ -576,13 +583,45 @@ class Session:
         """``(height, width)`` of the frames, or ``None`` without a sequence."""
         return self.state.image_size()
 
-    def frame(self, index: int) -> np.ndarray:
-        """Frame at global ``index`` as a read-only ``(H, W, 3)`` uint8 **BGR** array."""
-        return self._require_sequence().load_bgr(_index(index, "index"))
+    def frame(self, index: int, *, raw: bool = False) -> np.ndarray:
+        """Frame at global ``index`` as a read-only ``(H, W, 3)`` uint8 **BGR** array: what the
+        tracker sees, i.e. intensity-normalized while a :attr:`normalization` is set.
+        ``raw=True`` returns the original image."""
+        return self._frames(raw).load_bgr(_index(index, "index"))
 
-    def frame_gray(self, index: int) -> np.ndarray:
-        """Frame at global ``index`` as an ``(H, W)`` uint8 grayscale array."""
-        return self._require_sequence().load_gray(_index(index, "index"))
+    def frame_gray(self, index: int, *, raw: bool = False) -> np.ndarray:
+        """Frame at global ``index`` as an ``(H, W)`` uint8 grayscale array (normalized like
+        :meth:`frame` unless ``raw``)."""
+        return self._frames(raw).load_gray(_index(index, "index"))
+
+    def _frames(self, raw: bool = False):
+        sequence = self._require_sequence()
+        return sequence if raw else self.state.frames
+
+    @property
+    def normalization(self) -> Optional[dict]:
+        """The intensity normalization as a detached dict (``region`` = ``[x, y, width,
+        height]``, ``method``, ``strength``, ``low``, ``high``), or ``None`` when the tracker
+        reads the original images. See :meth:`set_normalization`."""
+        current = self.state.normalization
+        return None if current is None else current.to_dict()
+
+    @property
+    def normalization_stale(self) -> bool:
+        """True when the tracking result was computed with other normalization settings than
+        the current ones (run :meth:`track` again to bring it up to date)."""
+        return self.state.normalization_stale
+
+    def normalization_lut(self, index: int) -> Optional[np.ndarray]:
+        """The ``(256,)`` uint8 lookup table the normalization applies to global frame
+        ``index`` (the identity for the reference frame); ``None`` without a normalization."""
+        self._require_sequence()
+        index = _index(index, "index")
+        if not 0 <= index < self.state.total_images:
+            raise IndexError(f"Frame index {index} is outside 0..{self.state.total_images - 1}")
+        if self.state.normalization is None:
+            return None
+        return self.state.frames.lut(index).copy()
 
     @property
     def roi(self) -> Optional[ROI]:
@@ -762,6 +801,12 @@ class Session:
         lines.append(f"  ROI      : {len(roi.corners)} corners" if roi is not None and roi.is_complete
                      else "  ROI      : none")
         lines.append(f"  seeds    : {self.n_seeds}")
+        if s.normalization is not None:
+            n = s.normalization
+            x, y, w, h = n.region
+            lines.append(f"  normalize: {n.method}, strength {n.strength:g}, region {w}x{h} px "
+                         f"at ({x}, {y})"
+                         + (" (the tracking result predates it)" if s.normalization_stale else ""))
         if s.result is not None:
             lines.append(
                 f"  tracking : {s.result.n_points} points x {s.result.n_frames} frames, "
@@ -821,6 +866,7 @@ class Session:
         self.state.result = None
         self.state.active_mask = None
         self.state.undo_stack = []
+        self.state.tracked_normalization = UNKNOWN_NORMALIZATION
 
     def _result_kinds(self):
         return (RESULT,) if self.state.result is not None else ()
@@ -1142,6 +1188,45 @@ class Session:
                 self.state.display_params = merged
         return dict(merged)
 
+    # ============================================================= normalization
+    @command(coalesce=True)
+    def set_normalization(self, region, method: str = DEFAULT_NORMALIZATION_METHOD, *,
+                          strength: float = 1.0, low: float = 1.0, high: float = 99.0) -> dict:
+        """Even out brightness changes between frames, without touching the images.
+
+        The gray values inside ``region`` = ``(x, y, width, height)`` (image pixels) are
+        compared, on every frame, with the same region on the reference frame, and each frame
+        gets the intensity mapping that makes them agree. ``method``: ``"gain"`` (scale the
+        brightness to the reference's mean), ``"offset"`` (shift it), ``"linear"`` (match mean
+        and standard deviation: brightness and contrast), ``"percentile"`` (map the ``low`` /
+        ``high`` percentiles onto the reference's) or ``"histogram"`` (match the whole
+        distribution). ``strength`` blends from the original (0) to the full correction (1).
+
+        The tracker, corner detection, the display and :meth:`frame` then read the normalized
+        frames; the image files and the loaded sequence are unchanged, so the settings can be
+        changed or removed (:meth:`clear_normalization`) at any time. The reference frame is
+        the target and is never changed. An existing tracking result is kept (see
+        :attr:`normalization_stale`); the settings are saved with the project. Returns them."""
+        self._require_sequence()
+        new = Normalization(region, method, strength=_plain(strength), low=_plain(low),
+                            high=_plain(high))
+        new.check_fits(*self.image_size())
+        if new != self.state.normalization:
+            with self._change(NORMALIZATION):
+                self.state.normalization = new
+                self.state.touch_settings()
+        return new.to_dict()
+
+    @command
+    def clear_normalization(self) -> None:
+        """Remove the intensity normalization: the tracker and the display read the original
+        images again. An existing tracking result is kept."""
+        if self.state.normalization is None:
+            return
+        with self._change(NORMALIZATION):
+            self.state.normalization = None
+            self.state.touch_settings()
+
     # ===================================================================== seeds
     def _install_seeds(self, features) -> None:
         with self._change(SEEDS, *self._result_kinds()):
@@ -1166,7 +1251,7 @@ class Session:
         roi = self._require_roi()
         if params:
             self.set_corner_params(**params)
-        gray = self.state.sequence.load_gray(self.state.reference_index)
+        gray = self.state.frames.load_gray(self.state.reference_index)
         h, w = gray.shape[:2]
         features = shi_tomasi(gray, roi.mask(h, w), self.state.shi_tomasi_params)
         self._install_seeds(features)
@@ -1239,7 +1324,8 @@ class Session:
 
         ``method`` selects the algorithm first and keyword arguments update its parameters
         (see :meth:`set_tracking_method`). Returns the new result and resets the active mask
-        to all points. Raises :class:`OperationCancelled` if cancelled.
+        to all points. Raises :class:`OperationCancelled` if cancelled. With a
+        :attr:`normalization` the intensity-normalized frames are tracked.
 
         ``"lk_affine"`` and ``"dic"`` share large jobs among worker processes
         (:meth:`set_tracking_workers`); the result does not depend on how many."""
@@ -1251,11 +1337,13 @@ class Session:
             self.set_tracking_method(self.state.tracking_method if method is None else method, **params)
         s = self.state
         revision = s.revision
+        normalization = s.normalization
+        normalized = s.frames if normalization is not None else None
         n = s.last_index - s.reference_index + 1
         with self._progress("Tracking...", max(1, 2 * (n - 1)), 0, progress) as cb:
             result = track(sequence, s.reference_index, s.last_index, features.copy(),
                            dict(s.tracking_params), cb, method=s.tracking_method,
-                           workers=s.tracking_workers)
+                           workers=s.tracking_workers, normalized=normalized)
         if result is None:
             raise OperationCancelled("Tracking cancelled.")
         if s.revision != revision:
@@ -1265,6 +1353,7 @@ class Session:
             s.touch()
             s.result = result
             s.active_mask = np.ones(result.n_points, dtype=bool)
+            s.tracked_normalization = normalization  # what these coordinates were tracked on
         return result
 
     @command
@@ -1488,6 +1577,7 @@ class Session:
             s.features = bundle["features"]
             s.result = candidate
             s.active_mask = bundle["active_mask"] if candidate is not None else None
+            s.tracked_normalization = UNKNOWN_NORMALIZATION  # a tracker file does not say
             self._restore_params(bundle["tracking_param_sets"], bundle["selected_tracking_method"],
                                  bundle["shi_tomasi_params"], bundle["grid_params"])
             s.lk_params = validate_lk(bundle["lk_params"])
@@ -1531,6 +1621,14 @@ class Session:
                 "grid": dict(s.grid_params),
             },
         }
+        if s.normalization is not None:
+            manifest["normalization"] = s.normalization.to_dict()
+        if s.result is not None:
+            # Always written with a result: a project without the entry was saved before
+            # normalization existed, so its result was tracked on the original images.
+            tracked = s.tracked_normalization
+            manifest["tracked_normalization"] = (
+                tracked if tracked is None or tracked == UNKNOWN_NORMALIZATION else tracked.to_dict())
         plugins = self._plugin_project_states()
         if plugins:
             manifest["plugins"] = plugins
@@ -1560,8 +1658,8 @@ class Session:
     @command
     def save_project(self, path) -> str:
         """Save the whole session as a project file (``.ecmproj``): the image sequence (paths and
-        content fingerprint), frame range, ROI, parameters, seeds and, once tracked, the result
-        and cleanup mask, plus the plugins' state of this analysis (e.g. affine zones, the MTS
+        content fingerprint), frame range, ROI, parameters, the intensity normalization, seeds
+        and, once tracked, the result and cleanup mask, plus the plugins' state of this analysis (e.g. affine zones, the MTS
         experiment). The session becomes that project; returns the written path. A project file
         another open analysis uses is refused."""
         s = self.state
@@ -1627,6 +1725,17 @@ class Session:
         else:
             sequence, source_dir = self._project_sequence(project, progress)
         loaded = _Loaded(sequence, source_dir, path=project.path, manifest=manifest)
+        try:
+            if manifest.get("normalization") is not None:
+                loaded.normalization = Normalization.from_dict(manifest["normalization"])
+                loaded.normalization.check_fits(*sequence.load_bgr(0).shape[:2])
+            tracked = manifest.get("tracked_normalization")  # absent: an older project
+            if tracked is None or tracked == UNKNOWN_NORMALIZATION:
+                loaded.tracked_normalization = tracked
+            else:
+                loaded.tracked_normalization = Normalization.from_dict(tracked)
+        except (TypeError, ValueError) as exc:
+            raise SessionError(f"The project's intensity normalization is invalid: {exc}") from exc
         if project.trackers is not None:
             loaded.bundle = tracker_io.load_trackers(io.BytesIO(project.trackers))
             self._check_bundle(loaded.bundle, sequence)
@@ -1663,6 +1772,12 @@ class Session:
                 s.roi = loaded.roi
                 self._restore_params(parameters["tracking_param_sets"], parameters["tracking_method"],
                                      parameters["shi_tomasi"], parameters["grid"])
+        if loaded.manifest is not None:
+            with self._change(NORMALIZATION):
+                s.normalization = loaded.normalization
+                if s.result is not None:
+                    s.tracked_normalization = loaded.tracked_normalization
+                s.touch_settings()
 
     @command
     def open_project(self, path, *, as_new: bool = False, new_analysis: bool = False,

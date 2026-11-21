@@ -89,6 +89,7 @@ class CanvasView(QWidget):
         self._img_h = 0
         self._transform = QTransform()
         self._preview_keep_mask = None  # set by cleanup preview: bool (P,) over active points
+        self._frame_source = None  # frames shown instead of the state's (a preview), see below
         self._scale_cache = (None, {})  # ((id(result), revision), {color mode: scale})
         self._strain_cache = None  # strain windows of the result + active set + radius
         self._empty_hint = EMPTY_HINT  # shown without an image
@@ -221,14 +222,31 @@ class CanvasView(QWidget):
             logger.exception("Canvas right-click interaction failed")
         return True
 
+    def set_frame_source(self, source) -> None:
+        """Show the frames of ``source`` (anything with ``load_bgr(index)``, e.g. the
+        :class:`~app.core.normalization.NormalizedFrames` a dialog is trying out) instead of the
+        state's; ``None`` returns to the state's frames. The state itself is not involved."""
+        if source is not self._frame_source:
+            previous, self._frame_source = self._frame_source, source
+            try:
+                self.refresh()
+            except Exception:
+                self._frame_source = previous
+                raise
+
     def refresh(self) -> None:
-        """Rebuild the cached frame image from the current state and repaint."""
+        """Rebuild the cached frame image from the current state and repaint. The image is the
+        state's ``frames``: the sequence, seen through the intensity normalization if one is
+        set (or the preview source of :meth:`set_frame_source`)."""
         seq = self._state.sequence
         if seq is None:
             self._qimage = QImage()
             self._img_w = self._img_h = 0
         else:
-            bgr = seq.load_bgr(self._state.current_index)
+            source = self._frame_source
+            if source is None or getattr(source, "sequence", source) is not seq:
+                source = self._state.frames  # no preview, or one of a sequence that is gone
+            bgr = source.load_bgr(self._state.current_index)
             self._img_h, self._img_w = bgr.shape[:2]
             self._qimage = bgr_to_qimage(bgr)
         self.update()

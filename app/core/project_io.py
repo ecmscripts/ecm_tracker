@@ -17,7 +17,11 @@ absolute paths, the fallback for a project moved away from its images. Whoever o
 re-verifies the images against the saved fingerprint, so a project is never applied to images
 that changed.
 
-Optional manifest entries: ``summary`` (counts shown before a project is opened), ``plugins``
+Optional manifest entries: ``normalization`` (the intensity normalization's settings, see
+:mod:`app.core.normalization`; never pixels) and ``tracked_normalization`` (the settings the
+stored result was tracked with: null = the original images, which is also what a project
+without the entry means; ``"unknown"`` for a result loaded from a tracker file), ``summary`` (counts shown before a
+project is opened), ``plugins``
 (``{plugin id: JSON object}``, the state each plugin engine keeps with the analysis; opaque here),
 and in crash-recovery copies ``copy_of`` (the project the copy was made from) and ``unsaved``.
 
@@ -382,6 +386,9 @@ def _check_manifest(manifest) -> None:
         isinstance(parameters.get(k), dict) for k in ("tracking_param_sets", "shi_tomasi", "grid")
     ) or not isinstance(parameters.get("tracking_method"), str):
         raise ValueError("The project's parameters are invalid.")
+    tracked = manifest.get("tracked_normalization")
+    if not (manifest.get("normalization") is None or isinstance(manifest["normalization"], dict))             or not (tracked is None or tracked == "unknown" or isinstance(tracked, dict)):
+        raise ValueError("The project's intensity normalization is invalid.")
     plugins = manifest.get("plugins", {})
     if not isinstance(plugins, dict) or not all(
         isinstance(k, str) and k and isinstance(v, dict) for k, v in plugins.items()

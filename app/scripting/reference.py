@@ -13,6 +13,7 @@ SECTIONS = [
     ("Parameters", ["set_corner_params", "set_grid_params", "set_tracking_method",
                     "set_tracking_params", "set_lk_params", "set_tracking_workers",
                     "set_display_params"]),
+    ("Intensity normalization", ["set_normalization", "clear_normalization", "normalization_lut"]),
     ("Seed points", ["detect_corners", "detect_grid", "set_seeds", "add_seed", "add_seeds",
                      "remove_seeds", "clear_seeds"]),
     ("Tracking", ["track", "clear_tracking"]),
