@@ -37,6 +37,23 @@ QToolBar::separator {
     width: 1px;
     margin: 6px 10px;
 }
+/* The ribbon (gui/ribbon.py) fills the toolbar; its rules match the separators above. */
+QWidget#ribbon { background: #ffffff; }
+QFrame#ribbonSeparator {
+    background: transparent;
+    border: none;
+    border-left: 1px solid #e3e7ec;
+    margin: 6px 10px;
+}
+/* Group headings in the ribbon's More menu */
+QLabel#ribbonMenuHeader {
+    background: transparent;
+    color: #9aa1aa;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    padding: 6px 10px 2px 10px;
+}
 
 QToolButton {
     background: transparent;

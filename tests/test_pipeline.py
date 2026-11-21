@@ -576,6 +576,89 @@ def test_navigation_buttons():
         assert sc.parent() is w.canvas
         assert sc.context() == Qt.ShortcutContext.WidgetWithChildrenShortcut
 
+    # The jumps live in the View menu (the timeline replaced the ribbon's NAVIGATE group).
+    view_menu = next(a.menu() for a in w.menuBar().actions() if a.text() == "&View")
+    for action in (w.go_reference_action, w.prev_frame_action, w.next_frame_action, w.go_last_action):
+        assert action in view_menu.actions()
+    assert "NAVIGATE" not in [group.title for group in w.ribbon.groups]
+
+
+def test_ribbon_adapts_to_width():
+    """Every ribbon tool stays reachable at any width: labels, then icons only, then the groups
+    that do not fit move into the More menu (QToolBar's own overflow never takes over)."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ["TRACKER_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cfg_")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QMenu, QToolButton
+
+    app = QApplication.instance() or QApplication(sys.argv)  # keep referenced (GC guard)
+    from app.gui.main_window import MainWindow
+    from tests.windows import close_discarding
+
+    w = MainWindow()
+    try:
+        ribbon = w.ribbon
+        # The ribbon never asks the toolbar for more than its More button, so the toolbar's
+        # own (glyph-less) overflow button can never hide a group.
+        assert ribbon.minimumSizeHint().width() == ribbon.sizeHint().width() < 120
+
+        widths = ribbon._measure()
+        separators = 21 * (len(ribbon.groups) - 1)
+        full, compact = sum(widths[False]) + separators, sum(widths[True]) + separators
+        assert compact < full
+
+        ribbon.resize(full + 10, 80)
+        ribbon._fit()
+        assert not ribbon.is_compact() and not ribbon.hidden_groups() and ribbon.more_group.isHidden()
+        assert all(b.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+                   for g in ribbon.groups for b in g.buttons)
+
+        ribbon.resize(compact + 10, 80)
+        ribbon._fit()
+        assert ribbon.is_compact() and not ribbon.hidden_groups() and ribbon.more_group.isHidden()
+        assert all(b.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+                   for g in ribbon.groups for b in g.buttons)
+
+        for width in (compact - 10, 400, 0):
+            ribbon.resize(width, 80)
+            ribbon._fit()
+            hidden = ribbon.hidden_groups()
+            assert hidden and not ribbon.more_group.isHidden()
+            shown = ribbon.groups[:len(ribbon.groups) - len(hidden)]
+            assert all(not g.isHidden() for g in shown) and all(g.isHidden() for g in hidden)
+            assert "VIEW" in [g.title for g in hidden] or width > 400
+            # Every hidden action is in the More menu: directly, as a proxy (the accent Run
+            # button's white glyph), or as a submenu for the dropdown buttons.
+            ribbon._fill_more_menu()
+            entries = ribbon.more_menu.actions()
+            texts = [a.text() for a in entries]
+            for group in hidden:
+                for action in group.tool_actions:
+                    if action in group.menus:
+                        submenu = next(a.menu() for a in entries if isinstance(a.menu(), QMenu)
+                                       and a.text() == action.iconText())
+                        assert submenu.actions() == group.menus[action].actions()
+                    else:
+                        assert action in entries or action.text() in texts
+            ribbon._fill_more_menu()  # rebuilding replaces the entries, nothing piles up
+            assert len(ribbon.more_menu.actions()) == len(entries)
+
+        # The menu's Run proxy follows the real action's enabled state and triggers it.
+        ribbon.resize(0, 80)
+        ribbon._fit()
+        ribbon._fill_more_menu()
+        run = next(a for a in ribbon.more_menu.actions() if a.text() == w.run_tracking_action.text())
+        assert run is not w.run_tracking_action and run.isEnabled() == w.run_tracking_action.isEnabled()
+
+        # Widening again restores everything.
+        ribbon.resize(full + 10, 80)
+        ribbon._fit()
+        assert not ribbon.is_compact() and not ribbon.hidden_groups() and ribbon.more_group.isHidden()
+        assert not [b for b in w._toolbar.findChildren(QToolButton)
+                    if b.objectName() == "qt_toolbar_ext_button" and b.isVisible()]
+    finally:
+        close_discarding(w)
+
 
 def test_point_tools():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

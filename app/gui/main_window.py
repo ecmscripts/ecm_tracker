@@ -51,6 +51,7 @@ from app.gui.roi_tools import CircleTool, NGonTool, RectangleTool
 from app.gui.cleanup_dialog import CleanupDialog
 from app.gui.dialogs import CornerDetectionDialog, DisplayDialog, GridDialog, TrackerDialog
 from app.gui.scripting.host import ScriptingHost
+from app.gui.ribbon import RibbonBar
 from app.gui.scripting.quick_scripts import QuickScriptBar
 from app.gui.timeline import TimelinePanel
 from app.models.project_state import ProjectState
@@ -508,19 +509,22 @@ class MainWindow(QMainWindow):
         self.zoom_out_action.setToolTip("Zoom out (Cmd+-)")
         self.zoom_out_action.triggered.connect(self.canvas.zoom_out)
 
-        self.reset_view_action = QAction(load_icon("maximize"), "Fit", self)
+        self.reset_view_action = QAction(load_icon("maximize"), "&Fit to Window", self)
+        self.reset_view_action.setIconText("Fit")
         self.reset_view_action.setShortcut("Ctrl+0")
         self.reset_view_action.setToolTip("Fit the image to the window (Cmd+0)")
         self.reset_view_action.triggered.connect(self.canvas.reset_view)
 
-        self.pan_tool_action = QAction(load_icon("hand"), "Pan", self)
+        self.pan_tool_action = QAction(load_icon("hand"), "&Pan Tool", self)
+        self.pan_tool_action.setIconText("Pan")
         self.pan_tool_action.setCheckable(True)
         self.pan_tool_action.setToolTip(
             "Hand tool: drag to pan. Or hold Spacebar and drag at any time."
         )
         self.pan_tool_action.toggled.connect(self._on_pan_tool_toggled)
 
-        self.display_action = QAction(load_icon("eye"), "Display", self)
+        self.display_action = QAction(load_icon("eye"), "&Display Options...", self)
+        self.display_action.setIconText("Display")
         self.display_action.setToolTip(
             "Marker size, opacity, visibility, and the window-size box"
         )
@@ -528,144 +532,67 @@ class MainWindow(QMainWindow):
 
         # Navigation: convenience jumps for the Current frame. Lambdas read live
         # state at click time so a later reference/last change is honored.
-        self.go_reference_action = QAction(load_icon("skip-back"), "Reference", self)
+        self.go_reference_action = QAction(load_icon("skip-back"), "Go to &Reference Frame", self)
+        self.go_reference_action.setIconText("Reference")
         self.go_reference_action.setToolTip("Jump to the reference frame")
         self.go_reference_action.triggered.connect(
             lambda: self._go_to_frame(self.state.reference_index)
         )
 
-        self.prev_frame_action = QAction(load_icon("chevron-left"), "Prev", self)
+        self.prev_frame_action = QAction(load_icon("chevron-left"), "Pre&vious Frame", self)
+        self.prev_frame_action.setIconText("Prev")
         self.prev_frame_action.setToolTip("Previous frame (←)")
         self.prev_frame_action.triggered.connect(
             lambda: self._go_to_frame(self.state.current_index - 1)
         )
 
-        self.next_frame_action = QAction(load_icon("chevron-right"), "Next", self)
+        self.next_frame_action = QAction(load_icon("chevron-right"), "&Next Frame", self)
+        self.next_frame_action.setIconText("Next")
         self.next_frame_action.setToolTip("Next frame (→)")
         self.next_frame_action.triggered.connect(
             lambda: self._go_to_frame(self.state.current_index + 1)
         )
 
-        self.go_last_action = QAction(load_icon("skip-forward"), "Last", self)
+        self.go_last_action = QAction(load_icon("skip-forward"), "Go to &Last Frame", self)
+        self.go_last_action.setIconText("Last")
         self.go_last_action.setToolTip("Jump to the last frame")
         self.go_last_action.triggered.connect(
             lambda: self._go_to_frame(self.state.last_index)
         )
 
-        toolbar.addWidget(
-            self._toolbar_group(
-                "NAVIGATE",
-                [
-                    self.go_reference_action,
-                    self.prev_frame_action,
-                    self.next_frame_action,
-                    self.go_last_action,
-                ],
-            )
+        # The View menu: the canvas view and frame jumps, reachable (with their shortcuts)
+        # however much of the ribbon fits. Frame stepping lives on the timeline and ←/→.
+        view_menu = QMenu("&View", self)
+        self.menuBar().insertMenu(self._plugins_menu.menuAction(), view_menu)
+        view_menu.addActions([self.zoom_in_action, self.zoom_out_action, self.reset_view_action,
+                              self.pan_tool_action, self.display_action])
+        view_menu.addSeparator()
+        view_menu.addActions([self.go_reference_action, self.prev_frame_action,
+                              self.next_frame_action, self.go_last_action])
+
+        # The ribbon fits itself to the width (labels, then icons only, then a More menu).
+        ribbon = RibbonBar()
+        ribbon.add_group("IMAGE", [self.normalize_action])
+        ribbon.add_group("ROI", [self.define_roi_action, self.clear_roi_action],
+                         menus={self.define_roi_action: self._roi_menu})
+        ribbon.add_group("DETECT", [self.detect_corners_action, self.detect_grid_action])
+        ribbon.add_group("POINTS", [self.add_points_action, self.delete_points_action,
+                                    self.point_manager_action])
+        ribbon.add_group(
+            "TRACK",
+            [self.run_tracking_action, self.clear_tracking_action, self.cleanup_action,
+             self.export_toolbar_action],
+            primary=self.run_tracking_action,
+            menus={self.export_toolbar_action: self._export_menu},
+            menu_icons={self.run_tracking_action: load_icon("play")},
         )
-        toolbar.addSeparator()
-        toolbar.addWidget(self._toolbar_group("IMAGE", [self.normalize_action]))
-        toolbar.addSeparator()
-        toolbar.addWidget(
-            self._toolbar_group(
-                "ROI",
-                [self.define_roi_action, self.clear_roi_action],
-                menus={self.define_roi_action: self._roi_menu},
-            )
-        )
-        toolbar.addSeparator()
-        toolbar.addWidget(
-            self._toolbar_group(
-                "DETECT", [self.detect_corners_action, self.detect_grid_action]
-            )
-        )
-        toolbar.addSeparator()
-        toolbar.addWidget(
-            self._toolbar_group(
-                "POINTS",
-                [
-                    self.add_points_action,
-                    self.delete_points_action,
-                    self.point_manager_action,
-                ],
-            )
-        )
-        toolbar.addSeparator()
-        toolbar.addWidget(
-            self._toolbar_group(
-                "TRACK",
-                [
-                    self.run_tracking_action,
-                    self.clear_tracking_action,
-                    self.cleanup_action,
-                    self.export_toolbar_action,
-                ],
-                primary=self.run_tracking_action,
-                menus={self.export_toolbar_action: self._export_menu},
-            )
-        )
-        toolbar.addSeparator()
-        toolbar.addWidget(
-            self._toolbar_group(
-                "VIEW",
-                [
-                    self.zoom_in_action,
-                    self.zoom_out_action,
-                    self.reset_view_action,
-                    self.pan_tool_action,
-                    self.display_action,
-                ],
-            )
-        )
-        toolbar.addSeparator()
-        toolbar.addWidget(
-            self._toolbar_group(
-                "SCRIPT",
-                [
-                    self.scripting.console_action,
-                    self.scripting.editor_action,
-                    self.scripting.record_action,
-                ],
-            )
-        )
+        ribbon.add_group("VIEW", [self.zoom_in_action, self.zoom_out_action, self.reset_view_action,
+                                  self.pan_tool_action, self.display_action])
+        ribbon.add_group("SCRIPT", [self.scripting.console_action, self.scripting.editor_action,
+                                    self.scripting.record_action])
+        toolbar.addWidget(ribbon)
+        self.ribbon = ribbon
         self._toolbar = toolbar
-
-    def _toolbar_group(self, title: str, actions, primary=None, menus=None) -> QWidget:
-        """A captioned cluster of QToolButtons hosting the given actions.
-
-        Each button proxies its QAction via setDefaultAction, so the action's
-        existing enabled/checked state drives the button automatically. ``primary``
-        marks one action's button as the accent button (objectName for QSS).
-        ``menus`` maps an action to a QMenu, turning that button into an
-        instant-popup dropdown (objectName for the chevron QSS).
-        """
-        box = QWidget()
-        outer = QVBoxLayout(box)
-        outer.setContentsMargins(4, 2, 4, 2)
-        outer.setSpacing(0)
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(2)
-        for action in actions:
-            button = QToolButton()
-            button.setDefaultAction(action)
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            button.setAutoRaise(True)
-            if action is primary:
-                button.setObjectName("primaryAction")
-            if menus and action in menus:
-                button.setMenu(menus[action])
-                button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-                button.setObjectName("menuButton")
-            row.addWidget(button)
-        outer.addLayout(row)
-
-        caption = QLabel(title)
-        caption.setObjectName("toolGroupCaption")
-        caption.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        outer.addWidget(caption)
-        return box
 
     # ---- projects & unsaved work ------------------------------------------
     def _confirm_unsaved(self, action: str) -> bool:
