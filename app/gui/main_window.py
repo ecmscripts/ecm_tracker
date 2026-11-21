@@ -78,6 +78,17 @@ from app.scripting.session import (
 MAX_RECENT = 10  # File -> Open Recent entries
 MAX_RECENT_META = 10  # File -> Recent Meta Projects entries
 MAX_LISTED = 12  # analyses named in an unsaved-work question
+
+
+def _listed(items, more: int = None) -> str:
+    """The first :data:`MAX_LISTED` of ``items`` as bulleted lines, followed by "and N more"
+    for the rest (``more``: how many there are when ``items`` holds only the listed ones)."""
+    lines = [f"•  {item}" for item in items[:MAX_LISTED]]
+    if more is None:
+        more = len(items) - MAX_LISTED
+    if more > 0:
+        lines.append(f"   and {more} more")
+    return "\n".join(lines)
 SELECT_HINT = "Select an analysis in the list on the left to open it."
 # What File -> Open Recent / drag-and-drop can open, by kind.
 RECENT_KINDS = ("project", "folder", "pair_setup")
@@ -158,6 +169,7 @@ class MainWindow(QMainWindow):
         self._point_manager = None
         self._normalization_dialog = None
         self._scripts_running = False  # console/editor code is running: controls are locked
+        self._progress_depth = 0  # open progress dialogs: plugin windows are locked
 
         # ---- timeline under the canvas: scrub, range, playback, quality --------
         self.timeline = TimelinePanel()
@@ -685,10 +697,8 @@ class MainWindow(QMainWindow):
             text = f"Save the changes to {unsaved[0].label} before quitting?"
             save = QMessageBox.StandardButton.Save
         else:
-            names = "\n".join(f"•  {info.label}" for info in unsaved[:MAX_LISTED])
-            more = len(unsaved) - MAX_LISTED
-            text = (f"{len(unsaved)} analyses have unsaved changes:\n\n{names}"
-                    + (f"\n   and {more} more" if more > 0 else "") + "\n\nSave them before quitting?")
+            names = _listed([info.label for info in unsaved])
+            text = f"{len(unsaved)} analyses have unsaved changes:\n\n{names}\n\nSave them before quitting?"
             save = QMessageBox.StandardButton.SaveAll
         answer = QMessageBox.question(
             self, "Unsaved changes",
@@ -769,13 +779,11 @@ class MainWindow(QMainWindow):
                 origin = manifest.get("copy_of")
             except ValueError:
                 continue
-            lines.append(f"•  {what}" + (f"\n    (changes to {os.path.basename(origin)})" if origin else ""))
-        if len(files) > MAX_LISTED:
-            lines.append(f"   and {len(files) - MAX_LISTED} more")
+            lines.append(what + (f"\n    (changes to {os.path.basename(origin)})" if origin else ""))
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(orphans[0].modified))
         answer = self._ask_recovery(
             f"ECM Tracker did not close normally. Unsaved work from {when} was kept:\n\n"
-            + "\n".join(lines) + "\n\nRestore it?")
+            + _listed(lines, len(files) - MAX_LISTED) + "\n\nRestore it?")
         if answer == "discard":
             for orphan in orphans:
                 autosave.discard_orphan(orphan)
@@ -1186,13 +1194,10 @@ class MainWindow(QMainWindow):
         name = os.path.basename(path)
         missing = self.session.meta_project_missing
         if missing:
-            listed = "\n".join(f"•  {p}" for p in missing[:MAX_LISTED])
-            more = len(missing) - MAX_LISTED
             QMessageBox.warning(
                 self, "Analyses not found",
-                f"{len(missing)} of the analyses listed in {name} were not found:\n\n{listed}"
-                + (f"\n   and {more} more" if more > 0 else "")
-                + "\n\nThey stay in the meta project in case they come back (a disconnected drive).")
+                f"{len(missing)} of the analyses listed in {name} were not found:\n\n"
+                + _listed(missing) + "\n\nThey stay in the meta project in case they come back (a disconnected drive).")
         if self.session.active_analysis is None:
             # The active one could not be opened: say why, offering its images without its project.
             failed = next((i for i in indices if self.session.analyses[i].error), None)
@@ -1207,13 +1212,11 @@ class MainWindow(QMainWindow):
         """Opening a meta project: the open analyses ``indices`` are not part of it. "close",
         "keep" (open next to its analyses) or None (cancel)."""
         infos = self.session.analyses
-        names = "\n".join(f"•  {infos[i].label}" for i in indices[:MAX_LISTED])
-        more = len(indices) - MAX_LISTED
         count = "1 open analysis is" if len(indices) == 1 else f"{len(indices)} open analyses are"
         box = QMessageBox(
             QMessageBox.Icon.Question, "Open meta project",
-            f"{count} not part of {os.path.basename(path)}:\n\n{names}"
-            + (f"\n   and {more} more" if more > 0 else "")
+            f"{count} not part of {os.path.basename(path)}:\n\n"
+            + _listed([infos[i].label for i in indices])
             + "\n\nClose them, or keep them open next to the meta project's analyses?", parent=self)
         close = box.addButton("Close Them", QMessageBox.ButtonRole.AcceptRole)
         keep = box.addButton("Keep Them Open", QMessageBox.ButtonRole.ActionRole)
@@ -1230,12 +1233,9 @@ class MainWindow(QMainWindow):
         unsaved = [i for i in indices if infos[i].unsaved]
         if not unsaved:
             return True
-        names = "\n".join(f"•  {infos[i].label}" for i in unsaved[:MAX_LISTED])
-        more = len(unsaved) - MAX_LISTED
         answer = QMessageBox.question(
             self, "Unsaved changes",
-            f"These analyses have unsaved changes:\n\n{names}"
-            + (f"\n   and {more} more" if more > 0 else "")
+            "These analyses have unsaved changes:\n\n" + _listed([infos[i].label for i in unsaved])
             + "\n\nSave them before they are closed? Seed points, tracking and cleanup that are "
             "not saved will be lost.",
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
@@ -1554,12 +1554,16 @@ class MainWindow(QMainWindow):
     @contextmanager
     def _progress_dialog(self, label: str, total: int, delay_ms: int):
         """Session progress handler: a cancellable, window-modal progress dialog. A script's
-        Stop request cancels the operation too."""
+        Stop request cancels the operation too. Plugin windows not owned by the main window
+        (e.g. the Affine Zone Tool) are outside the modality, so they are disabled for the run:
+        a click there would change the state under the running command."""
         dialog = QProgressDialog(label, "Cancel", 0, total, self)
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dialog.setMinimumDuration(delay_ms)
         if delay_ms == 0:
             dialog.setValue(0)
+        self._progress_depth += 1
+        self.plugin_manager.set_windows_enabled(False)
 
         def progress(done, _total):
             dialog.setValue(done)
@@ -1571,6 +1575,9 @@ class MainWindow(QMainWindow):
         finally:
             dialog.close()
             dialog.deleteLater()
+            self._progress_depth -= 1
+            if not self._progress_depth:
+                self.plugin_manager.set_windows_enabled(not self._scripts_running)
 
     # ---- session change notifications -----------------------------------
     def _on_session_changing(self, kinds) -> None:
@@ -1640,7 +1647,7 @@ class MainWindow(QMainWindow):
         if not running:
             self._update_tool_states()  # e.g. the timeline stays disabled without a sequence
             self._update_window_title()
-        self.plugin_manager.set_windows_enabled(not running)
+        self.plugin_manager.set_windows_enabled(not running and not self._progress_depth)
 
     def _plugin_warning(self, plugin_id: str, message: str) -> None:
         """A plugin engine reports a problem that did not stop its command."""
@@ -1791,7 +1798,14 @@ class MainWindow(QMainWindow):
             self.scripting.request_stop()
             event.ignore()
             return
-        if not self._confirm_quit() or not self._update_meta_project_on_quit()                 or not self.scripting.confirm_quit():
+        if self.session.busy:
+            # A command runs (its progress dialog pumps events, and an application-level quit,
+            # e.g. Cmd+Q on macOS, is not blocked by it): cancel it there first.
+            self.statusBar().showMessage("Cancel the running operation before closing.", 5000)
+            event.ignore()
+            return
+        if (not self._confirm_quit() or not self._update_meta_project_on_quit()
+                or not self.scripting.confirm_quit()):
             event.ignore()
             return
         self._stop_playback()

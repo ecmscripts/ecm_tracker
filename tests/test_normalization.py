@@ -78,6 +78,18 @@ class _Frames:
         return self.frames[index]
 
 
+def _without_normalization(trackers):
+    """A copy of tracker file ``trackers`` as written before tracker files held the normalization."""
+    with np.load(trackers) as data:
+        arrays = dict(data)
+    meta = json.loads(str(arrays["meta"]))
+    del meta["normalization"], meta["tracked_normalization"]
+    arrays["meta"] = np.array(json.dumps(meta))
+    path = trackers[:-len(".npz")] + "-old.npz"
+    np.savez(path, **arrays)
+    return path
+
+
 def _texture(seed=0, low=40, high=180, shape=(60, 80)):
     return np.random.default_rng(seed).integers(low, high, shape).astype(np.float64)
 
@@ -341,11 +353,15 @@ def test_projects_keep_the_normalization():
     assert reopened.normalization is None and reopened.normalization_stale
     reopened.track()
     assert not reopened.normalization_stale
-    # A tracker file does not say what it was tracked with: no claim either way, also after
-    # the project was saved and opened again.
+    # A tracker file keeps the normalization and what its result was tracked with.
     trackers = s.save_trackers(os.path.join(out, "trackers.npz"))
     s.set_normalization(REGION)
     s.load_trackers(trackers)
+    assert s.normalization is None and s.normalization_stale
+    # One written before tracker files stored it does not say: no claim either way, also after
+    # the project was saved and opened again.
+    s.set_normalization(REGION)
+    s.load_trackers(_without_normalization(trackers))
     assert s.normalization is not None and not s.normalization_stale
     unknown = s.save_project(os.path.join(out, "unknown"))
     reopened.open_project(unknown)

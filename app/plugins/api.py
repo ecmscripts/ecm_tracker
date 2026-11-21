@@ -310,12 +310,7 @@ class PluginContext(EngineContext):
         The ROI and Pan tools are switched off so they don't conflict. Always pair with
         :meth:`end_canvas_interaction` (e.g. when your window closes)."""
         win = self._window
-        if getattr(win, "define_roi_action", None) is not None and win.define_roi_action.isChecked():
-            win._cancel_roi_definition()
-        if hasattr(win, "_deactivate_point_tools"):
-            win._deactivate_point_tools()
-        if getattr(win, "pan_tool_action", None) is not None and win.pan_tool_action.isChecked():
-            win.pan_tool_action.setChecked(False)
+        win.release_canvas_tools()
         win.canvas.set_interaction(handler)
         self._interaction_handler = handler
 

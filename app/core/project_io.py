@@ -65,6 +65,12 @@ def find_project(folder) -> Optional[str]:
     it. One that cannot be read still counts, so opening the folder reports the problem rather
     than silently opening the bare images. Hidden files (an interrupted atomic write) are
     ignored."""
+    found = folder_projects(folder)
+    return found[-1] if found else None
+
+
+def folder_projects(folder) -> list:
+    """Every project of ``folder``'s images kept in it (see :func:`find_project`), oldest first."""
     folder = os.path.abspath(os.fspath(folder))
     try:
         names = os.listdir(folder)
@@ -87,7 +93,7 @@ def find_project(folder) -> Optional[str]:
         if (manifest["sequence"]["kind"] == "images" and os.path.normcase(
                 manifest_folder(manifest, folder)) == os.path.normcase(folder)):
             found.append((stamp, name, path))
-    return max(found)[2] if found else None
+    return [path for _, _, path in sorted(found)]
 
 
 def free_project_path(directory, stem: str, taken: Iterable[str] = ()) -> str:
@@ -387,7 +393,8 @@ def _check_manifest(manifest) -> None:
     ) or not isinstance(parameters.get("tracking_method"), str):
         raise ValueError("The project's parameters are invalid.")
     tracked = manifest.get("tracked_normalization")
-    if not (manifest.get("normalization") is None or isinstance(manifest["normalization"], dict))             or not (tracked is None or tracked == "unknown" or isinstance(tracked, dict)):
+    if (not (manifest.get("normalization") is None or isinstance(manifest["normalization"], dict))
+            or not (tracked is None or tracked == "unknown" or isinstance(tracked, dict))):
         raise ValueError("The project's intensity normalization is invalid.")
     plugins = manifest.get("plugins", {})
     if not isinstance(plugins, dict) or not all(

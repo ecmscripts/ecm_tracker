@@ -222,6 +222,11 @@ def _plain(value):
     return value.item() if isinstance(value, np.generic) else value
 
 
+def _normalization_record(tracked):
+    """A ``tracked_normalization`` as plain data: a settings dict, None or ``"unknown"``."""
+    return tracked if tracked is None or tracked == UNKNOWN_NORMALIZATION else tracked.to_dict()
+
+
 def _index(value, name: str) -> int:
     value = _plain(value)
     if isinstance(value, bool) or not isinstance(value, int):
@@ -310,10 +315,11 @@ class Session:
         self._temporary_storage = None
         self._transitioning = 0  # an analysis is being parked / installed (see _transition)
         # The meta project the workspace was last opened from or saved to (see
-        # open_meta_project), the analyses it listed then (normalized references, see
-        # _meta_ref) and the entries of it that could not be found (kept when it is saved again).
+        # open_meta_project), the analyses it listed then (their uids: a reference may change,
+        # see _meta_ref) and the entries of it that could not be found (kept when it is saved
+        # again).
         self._meta_project_path: Optional[str] = None
-        self._meta_refs: Optional[List[str]] = None
+        self._meta_uids: Optional[List[str]] = None
         self._meta_missing: List[str] = []
 
     def _command_host(self):
@@ -1490,6 +1496,9 @@ class Session:
             tracking_method=result.tracking_method if result is not None else None,
             selected_tracking_method=s.tracking_method,
             tracking_param_sets=s.tracking_param_sets,
+            normalization=None if s.normalization is None else s.normalization.to_dict(),
+            tracked_normalization=_normalization_record(
+                s.tracked_normalization if result is not None else UNKNOWN_NORMALIZATION),
         )
 
     @command
@@ -1524,14 +1533,38 @@ class Session:
     @command
     def load_trackers(self, path, *, expected_range=None) -> dict:
         """Overlay a tracker ``.npz`` onto the loaded sequence (it must be the same images);
-        restores seeds, ROI, range, parameters, result and mask. Returns the loaded bundle."""
+        restores seeds, ROI, range, parameters, the intensity normalization (a file written
+        before tracker files stored it keeps the current one), result and mask. Returns the
+        loaded bundle."""
         s = self.state
         self._require_sequence()
         bundle = tracker_io.load_trackers(path)
         self._check_bundle(bundle, s.sequence, expected_range)
-        saved = s.project_path is None and not self._plugin_state_outside_trackers()
-        self._apply_bundle(bundle, self._bundle_result(bundle), saved=saved)
+        normalization = self._bundle_normalization(bundle, s.sequence)
+        # A file written before tracker files held the normalization cannot hold a current one.
+        saved = (s.project_path is None and not self._plugin_state_outside_trackers()
+                 and (normalization is not None or s.normalization is None))
+        self._apply_bundle(bundle, self._bundle_result(bundle), saved=saved,
+                           normalization=normalization)
         return bundle
+
+    @staticmethod
+    def _bundle_normalization(bundle: dict, sequence) -> Optional[tuple]:
+        """``(normalization, tracked_normalization)`` stored in a tracker snapshot, checked
+        against ``sequence``; None for a file that predates them."""
+        if not bundle.get("has_normalization"):
+            return None
+        try:
+            current = bundle["normalization"]
+            if current is not None:
+                current = Normalization.from_dict(current)
+                current.check_fits(*sequence.load_bgr(0).shape[:2])
+            tracked = bundle["tracked_normalization"]
+            if tracked is not None and tracked != UNKNOWN_NORMALIZATION:
+                tracked = Normalization.from_dict(tracked)
+        except (TypeError, ValueError) as exc:
+            raise SessionError(f"The tracker file's intensity normalization is invalid: {exc}") from exc
+        return current, tracked
 
     @staticmethod
     def _check_bundle(bundle: dict, sequence, expected_range=None) -> None:
@@ -1562,11 +1595,15 @@ class Session:
                              tracking_method=bundle["tracking_method"],
                              **bundle["result_arrays"])
 
-    def _apply_bundle(self, bundle: dict, candidate: Optional[TrackerResult], *, saved: bool) -> None:
+    def _apply_bundle(self, bundle: dict, candidate: Optional[TrackerResult], *, saved: bool,
+                      normalization: Optional[tuple] = None) -> None:
         """Install a checked tracker snapshot and its result (:meth:`_bundle_result`);
-        ``saved`` marks it as the saved state."""
+        ``saved`` marks it as the saved state. ``normalization`` is the snapshot's
+        ``(normalization, tracked_normalization)`` (:meth:`_bundle_normalization`) to restore;
+        None leaves the normalization alone (a project restores its own from the manifest)."""
         s = self.state
-        with self._change(RANGE, SEEDS, ROI_KIND, RESULT, MASK, FRAME, PARAMS, PROJECT):
+        kinds = (RANGE, SEEDS, ROI_KIND, RESULT, MASK, FRAME, PARAMS, PROJECT)
+        with self._change(*kinds, *((NORMALIZATION,) if normalization is not None else ())):
             s.touch()
             s.undo_stack = []
             # tracker_io has already validated the complete frame-range invariant.
@@ -1577,7 +1614,11 @@ class Session:
             s.features = bundle["features"]
             s.result = candidate
             s.active_mask = bundle["active_mask"] if candidate is not None else None
-            s.tracked_normalization = UNKNOWN_NORMALIZATION  # a tracker file does not say
+            s.tracked_normalization = UNKNOWN_NORMALIZATION  # unless the file says
+            if normalization is not None:
+                s.normalization = normalization[0]
+                if candidate is not None:
+                    s.tracked_normalization = normalization[1]
             self._restore_params(bundle["tracking_param_sets"], bundle["selected_tracking_method"],
                                  bundle["shi_tomasi_params"], bundle["grid_params"])
             s.lk_params = validate_lk(bundle["lk_params"])
@@ -1626,9 +1667,7 @@ class Session:
         if s.result is not None:
             # Always written with a result: a project without the entry was saved before
             # normalization existed, so its result was tracked on the original images.
-            tracked = s.tracked_normalization
-            manifest["tracked_normalization"] = (
-                tracked if tracked is None or tracked == UNKNOWN_NORMALIZATION else tracked.to_dict())
+            manifest["tracked_normalization"] = _normalization_record(s.tracked_normalization)
         plugins = self._plugin_project_states()
         if plugins:
             manifest["plugins"] = plugins
@@ -1994,7 +2033,7 @@ class Session:
         it no longer lists the open ones (which one is active does not count)."""
         if self._meta_project_path is None:
             return False
-        return [_normal_path(ref) for _, ref in self._meta_entries()] != self._meta_refs
+        return [entry.uid for entry, _ in self._meta_entries()] != self._meta_uids
 
     @command
     def save_meta_project(self, path) -> str:
@@ -2021,7 +2060,7 @@ class Session:
         written = meta_project.write_meta_project(path, refs + missing, active)
         with self._change(WORKSPACE):
             self._meta_project_path = written
-            self._meta_refs = [_normal_path(ref) for ref in refs]
+            self._meta_uids = [entry.uid for entry, _ in entries]
             self._meta_missing = missing
         return written
 
@@ -2061,7 +2100,7 @@ class Session:
             self._analyses = kept + [e for e in entries if not any(e is k for k in kept)]
             self._meta_project_path = path
             self._meta_missing = missing
-            self._meta_refs = [_normal_path(ref) for entry, ref in self._meta_entries()
+            self._meta_uids = [entry.uid for entry, _ in self._meta_entries()
                                if any(entry is e for e in entries)]
         if target is None and self._active is None:
             target = entries[0]
@@ -2094,15 +2133,15 @@ class Session:
 
     def _meta_ref(self, entry: Analysis) -> Optional[str]:
         """What a meta project lists for an analysis: its image folder (which opens with the
-        project kept in it), or its project file when that is not the folder's own (saved
-        elsewhere, an older project of the folder, an image pair). None for an image pair that
-        was never saved."""
+        project kept in it) when that is unambiguous, i.e. the analysis is unsaved or its project
+        is the only one of the folder; else its project file (saved elsewhere, one of several
+        projects of the folder, an image pair). A folder with several projects opens the newest,
+        which another save there changes. None for an image pair that was never saved."""
         project = self.state.project_path if entry is self._active else entry.project_path
         if not self._is_pair(entry):
-            sequence, source_dir = self._sequence_of(entry)
-            folder = self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
-            if folder and (project is None or _normal_path(project) == _normal_path(
-                    project_io.find_project(folder) or "")):
+            folder = self._entry_folder(entry)
+            if folder and (project is None or [_normal_path(p) for p in project_io.folder_projects(
+                    folder)] == [_normal_path(project)]):
                 return os.path.abspath(folder)
         return os.path.abspath(project) if project else None
 
@@ -2115,7 +2154,7 @@ class Session:
 
     def _forget_meta_project_if_empty(self) -> None:
         if not self._analyses:
-            self._meta_project_path = self._meta_refs = None
+            self._meta_project_path = self._meta_uids = None
             self._meta_missing = []
 
     def _relocate_meta_project(self, paths: "renaming.PathMap") -> None:
@@ -2124,8 +2163,6 @@ class Session:
             return
         self._meta_project_path = os.fspath(paths(self._meta_project_path))
         self._meta_missing = [os.fspath(paths(p)) for p in self._meta_missing]
-        if self._meta_refs is not None:
-            self._meta_refs = [_normal_path(paths(p)) for p in self._meta_refs]
         try:
             meta_project.relocate_meta_project(self._meta_project_path, paths)
         except (OSError, ValueError):
@@ -2276,8 +2313,7 @@ class Session:
         """The image folder a rename of ``entry`` renames (None: an image pair)."""
         if self._is_pair(entry):
             return None
-        sequence, source_dir = self._sequence_of(entry)
-        folder = self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
+        folder = self._entry_folder(entry)
         return os.path.normpath(folder) if folder else None
 
     def _rename_title(self, entry, folder, analysis) -> str:
@@ -2614,6 +2650,12 @@ class Session:
             return self.state.sequence, self.state.source_dir
         return entry.sequence, entry.source_dir
 
+    def _entry_folder(self, entry: Analysis) -> Optional[str]:
+        """The image folder of an analysis: of its live or parked sequence (an image pair: its
+        reference image's folder), else what its listing says (None if nothing does)."""
+        sequence, source_dir = self._sequence_of(entry)
+        return self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
+
     def _is_pair(self, entry: Analysis) -> bool:
         sequence, _ = self._sequence_of(entry)
         if sequence is not None:
@@ -2625,11 +2667,9 @@ class Session:
         :mod:`app.core.analysis_flags`), or None when it has no folder."""
         sequence, source_dir = self._sequence_of(entry)
         pair = self._is_pair(entry)
-        if sequence is not None:
-            folder = self._folder_of(sequence, source_dir)
-            label = sequence_label(sequence, source_dir)
-        else:  # listed: what its folder or project says
-            folder, label = entry.folder, entry.label
+        folder = self._entry_folder(entry)
+        # listed: what its folder or project says
+        label = sequence_label(sequence, source_dir) if sequence is not None else entry.label
         if not folder:
             return None
         return os.path.abspath(folder), (label if pair else analysis_flags.FOLDER_KEY)
@@ -2687,15 +2727,11 @@ class Session:
             directory = os.path.dirname(entry.copy_of)
             stem = os.path.splitext(os.path.basename(entry.copy_of))[0]
         else:
-            if entry is self._active:
-                sequence, source_dir = self.state.sequence, self.state.source_dir
-            else:
-                sequence, source_dir = entry.sequence, entry.source_dir
+            sequence, _ = self._sequence_of(entry)
+            directory = self._entry_folder(entry)
             if isinstance(sequence, AlignedImagePairSequence):
-                directory = os.path.dirname(os.path.abspath(sequence.paths[0]))
                 stem = "-".join(os.path.splitext(os.path.basename(p))[0] for p in sequence.paths)
             else:
-                directory = self._folder_of(sequence, source_dir) if sequence is not None else entry.folder
                 stem = entry.stem or os.path.basename(os.path.normpath(directory)) or "project"
         taken = [self.state.project_path if e is self._active else e.project_path
                  for e in self._analyses if e is not entry]

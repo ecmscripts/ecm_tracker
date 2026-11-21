@@ -105,8 +105,8 @@ class HistogramScan(QObject):
     A plain :class:`ImageSequence` is decoded on a worker thread through its own
     :meth:`~ImageSequence.reader` (decoding releases the interpreter lock); results arrive as
     queued signals on the GUI thread. Other sequences (an aligned pair: two frames) are read
-    directly. Every :meth:`start` gets a new token; results of an earlier one are dropped by the
-    receiver."""
+    directly. Every :meth:`start` and :meth:`stop` takes a new token; results of an earlier
+    scan, still queued, are dropped by the receiver."""
 
     frameDone = Signal(int, int, object)  # token, global frame index, histogram
     failed = Signal(int, str)
@@ -120,8 +120,7 @@ class HistogramScan(QObject):
         self._thread: Optional[threading.Thread] = None
 
     def start(self, sequence, region, indices) -> int:
-        self.stop()
-        self.token += 1
+        self.stop()  # takes the new token
         indices = list(indices)
         if not indices:
             self.finished.emit(self.token)
@@ -137,7 +136,10 @@ class HistogramScan(QObject):
         return self.token
 
     def stop(self) -> None:
-        """Abandon the running scan (its thread ends after the frame it is decoding)."""
+        """Abandon the running scan (its thread ends after the frame it is decoding). Its
+        results already queued carry the old token, so they are dropped even when no new scan
+        follows."""
+        self.token += 1
         if self._cancel is not None:
             self._cancel.set()
         self._cancel = self._thread = None

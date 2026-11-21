@@ -18,6 +18,8 @@ from zipfile import BadZipFile
 import numpy as np
 
 from app.core.atomic_io import atomic_open
+from app.core.normalization import UNKNOWN as UNKNOWN_NORMALIZATION
+from app.core.normalization import Normalization
 from app.core.trackers.base import DEFAULT_METHOD
 
 FORMAT = "ecmtracker-trackers"
@@ -75,6 +77,8 @@ def tracker_arrays(
     tracking_method=None,
     selected_tracking_method=None,
     tracking_param_sets=None,
+    normalization=None,
+    tracked_normalization=UNKNOWN_NORMALIZATION,
 ):
     """The validated ``.npz`` entries of a tracker session (see :func:`save_trackers`).
 
@@ -87,6 +91,10 @@ def tracker_arrays(
     session's current tracker settings.
     ``sequence_fingerprint`` is the validated ordered image-content identity and is required for
     v2 files, preventing same-length sessions from being applied to a different experiment.
+    ``normalization`` is the intensity normalization's settings dict (``None``: off) and
+    ``tracked_normalization`` what the result was tracked with (a settings dict, ``None`` for
+    the original images, or ``"unknown"``); files without them read as ``has_normalization``
+    False.
     """
     for name, value in (("total_images", total_images), ("reference_index", reference_index),
                         ("last_index", last_index), ("current_index", current_index), ("win_size", win_size)):
@@ -129,6 +137,10 @@ def tracker_arrays(
         "tracking_param_sets": {
             str(method): dict(params) for method, params in (tracking_param_sets or {}).items()
         },
+        "normalization": None if normalization is None else dict(normalization),
+        "tracked_normalization": (
+            tracked_normalization if tracked_normalization in (None, UNKNOWN_NORMALIZATION)
+            else dict(tracked_normalization)),
     }
 
     arrays = {"features": features, "meta": np.array(json.dumps(meta, allow_nan=False))}
@@ -152,7 +164,9 @@ def load_trackers(path):
     ``current_index``, ``has_result``, ``features``, ``roi_corners`` (or None),
     ``active_mask`` (or None), ``result_arrays`` (dict or None), ``win_size``,
     ``lk_params``, ``shi_tomasi_params``, ``grid_params``, ``tracking_method``,
-    ``selected_tracking_method``, ``tracking_param_sets`` (files that predate them say LK).
+    ``selected_tracking_method``, ``tracking_param_sets`` (files that predate them say LK),
+    ``has_normalization``, ``normalization`` and ``tracked_normalization`` (see
+    :func:`tracker_arrays`; files that predate them: False, None, ``"unknown"``).
 
     Raises :class:`ValueError` (with a human-readable message) if the file cannot be read,
     is not a tracker file, has an unknown version, or is internally inconsistent.
@@ -325,6 +339,18 @@ def _parse(meta, data):
     if win_size < 0:
         raise ValueError("Tracker win_size metadata cannot be negative.")
 
+    has_normalization = "normalization" in meta
+    normalization = meta.get("normalization")
+    tracked_normalization = meta.get("tracked_normalization", UNKNOWN_NORMALIZATION)
+    try:
+        for value in (normalization, tracked_normalization):
+            if value is not None and value != UNKNOWN_NORMALIZATION:
+                Normalization.from_dict(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Tracker intensity normalization metadata is invalid: {exc}") from exc
+    if normalization == UNKNOWN_NORMALIZATION:
+        raise ValueError("Tracker intensity normalization metadata is invalid.")
+
     return {
         "total_images": total_images,
         "reference_index": reference_index,
@@ -345,6 +371,9 @@ def _parse(meta, data):
         "tracking_params": parameter_dict("tracking_params"),
         **methods,
         "tracking_param_sets": {method: dict(params) for method, params in param_sets.items()},
+        "has_normalization": has_normalization,
+        "normalization": normalization,
+        "tracked_normalization": tracked_normalization,
     }
 
 

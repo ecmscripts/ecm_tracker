@@ -117,7 +117,9 @@ def _member_path(info: zipfile.ZipInfo) -> str | None:
     if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         raise PluginPackageError(f"Unsafe absolute path in archive: {info.filename!r}")
     parts = [p for p in raw.split("/") if p not in ("", ".")]
-    if ".." in parts:
+    # A ":" anywhere is a drive ("x/D:evil.py" joins to D:'s current directory on Windows) or an
+    # NTFS alternate data stream ("x.py:stream"): either escapes or hides from the destination.
+    if ".." in parts or any(":" in p for p in parts):
         raise PluginPackageError(f"Unsafe path in archive: {info.filename!r}")
     if stat.S_ISLNK(info.external_attr >> 16):
         raise PluginPackageError(f"Symbolic links are not allowed in plugin archives: {info.filename!r}")

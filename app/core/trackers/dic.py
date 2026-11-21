@@ -33,11 +33,16 @@ _BATCH_SAMPLES = 1 << 14
 _EPS = icgn.EPS
 # A reference subset whose Hessian is this ill-conditioned has too little texture to track.
 _MIN_CONDITION = 1e-10
+# ``ref_frame`` of a point whose reference subset is kept in the pass itself (see _keep_subsets).
+_OWN = -1
 
 
 class _DicPass:
     """One pass of DIC: per-point reference subsets, current subset shapes, and the frames the
-    reference subsets were cut from (one for a fixed reference)."""
+    reference subsets were cut from. Whole frames are kept only for the pass's first frame and
+    the newest one subsets were cut from (shared by the chunks of a process); points that still
+    refer to an older frame get their subsets copied out before it is dropped, so updating
+    references when the ZNCC drops never holds a frame per update."""
 
     def __init__(self, params: dict):
         self.radius = params["subset_radius"]
@@ -59,6 +64,7 @@ class _DicPass:
         self.center = None  # set from the pass's first frame on the first call
         self._frames = {}  # frame id -> (image, d/dx, d/dy), each flattened float32
         self._next_frame = 0
+        self._own = None  # (f, d/dx, d/dy) float32 (points, subset pixels): ref_frame == _OWN
 
     # ---- state ------------------------------------------------------------------
     def _start(self, gray, pts, alive) -> None:
@@ -105,8 +111,22 @@ class _DicPass:
             self.f_norm[rows] = norm
             self.usable[rows] = ok
         live = set(np.unique(self.ref_frame[self.usable]).tolist())
+        for older in [key for key in self._frames if key in live and key not in (0, frame)]:
+            self._keep_subsets(np.flatnonzero(self.usable & (self.ref_frame == older)))
+            live.discard(older)
         for stale in [key for key in self._frames if key not in live]:
             del self._frames[stale]
+
+    def _keep_subsets(self, rows) -> None:
+        """Copy the reference subsets of points ``rows`` out of their frame (it is dropped)."""
+        if self._own is None:
+            size = (len(self.center), self.dx_int.size)
+            self._own = tuple(np.empty(size, dtype=np.float32) for _ in range(3))
+        for start in range(0, rows.size, self.batch):
+            batch = rows[start:start + self.batch]
+            for own, values in zip(self._own, self._gather(batch)):
+                own[batch] = values
+        self.ref_frame[rows] = _OWN
 
     def _gather(self, rows):
         """Reference intensities and gradients (float32, (k, n)) of points ``rows``."""
@@ -118,6 +138,10 @@ class _DicPass:
         frames = self.ref_frame[rows]
         for frame in np.unique(frames):
             sel = frames == frame
+            if frame == _OWN:
+                own = rows[sel]
+                f[sel], fx[sel], fy[sel] = (a[own] for a in self._own)
+                continue
             image, gx, gy = self._frames[frame]
             f[sel] = image.take(flat[sel])
             fx[sel] = gx.take(flat[sel])
