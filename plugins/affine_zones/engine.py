@@ -31,6 +31,9 @@ from app.plugins.analysis import (
 
 MIN_ZONE_POINTS = 3  # an affine fit needs at least 3 correspondences (and a polygon 3 vertices)
 
+#: The ``quality_flag`` column of the CSV export: the analysis's quality flag as a number.
+QUALITY_FLAG_CODES = {None: 0, "green": 1, "yellow": 2, "red": 3}
+
 # Distinct, non-red palette — red is reserved for RANSAC-preview outliers.
 PALETTE = [
     "#2563eb",  # blue
@@ -560,7 +563,9 @@ class AffineZonesEngine(PluginEngine):
         """Write every zone's stretches for every tracked frame as CSV; returns the path.
 
         Columns: ``zone`` (1-based), ``frame_global``, ``n_points``, ``lambda1``, ``lambda2``,
-        ``v1x``, ``v1y``, ``v2x``, ``v2y``. Frames where a zone has no valid fit are omitted."""
+        ``v1x``, ``v1y``, ``v2x``, ``v2y``, ``quality_flag`` (the analysis's quality flag as it is
+        at export time, the same on every row: 0 none, 1 green, 2 yellow, 3 red). Frames where a
+        zone has no valid fit are omitted."""
         ctx = self.ctx
         coords = ctx.coords(active_only=True)
         if coords is None:
@@ -571,10 +576,11 @@ class AffineZonesEngine(PluginEngine):
         ref_pts = coords[0]
         ref_global = ctx.reference_index
         status = ctx.track_status(active_only=True)
+        quality = QUALITY_FLAG_CODES[self._quality_flag()]
         with atomic_open(path, newline="") as f:
             w = csv.writer(f)
             w.writerow(["zone", "frame_global", "n_points",
-                        "lambda1", "lambda2", "v1x", "v1y", "v2x", "v2y"])
+                        "lambda1", "lambda2", "v1x", "v1y", "v2x", "v2y", "quality_flag"])
             members = self.memberships()
             for cut in range(ctx.frame_count):
                 cur_pts = coords[cut]
@@ -589,7 +595,7 @@ class AffineZonesEngine(PluginEngine):
                     w.writerow([z + 1, ref_global + cut, local_idx.size,
                                 f"{lam1:.6f}", f"{lam2:.6f}",
                                 f"{v1[0]:.6f}", f"{v1[1]:.6f}",
-                                f"{v2[0]:.6f}", f"{v2[1]:.6f}"])
+                                f"{v2[0]:.6f}", f"{v2[1]:.6f}", quality])
         ctx.status(f"Exported zone stretches to {path}")
         return path
 
@@ -634,6 +640,13 @@ class AffineZonesEngine(PluginEngine):
                 self._reference_owner = None
 
     # ---- helpers ----------------------------------------------------------------------------------
+    def _quality_flag(self) -> Optional[str]:
+        """The quality flag of the active analysis (``"green"``, ``"yellow"``, ``"red"``), or
+        None when it has none."""
+        session = self.ctx.session
+        index = session.active_analysis
+        return None if index is None else session.analyses[index].flag
+
     def _zone_index(self, index) -> int:
         index = require_int(index, "zone index")
         if not 0 <= index < len(self._zones):

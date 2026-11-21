@@ -342,7 +342,7 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <tr><td>Confidence</td><td>0.99</td><td>Target probability used to determine how many RANSAC trials to attempt.</td></tr>
 </tbody></table></div>
 <p>Reported deformation is a least-squares fit over the surviving valid points, not a continuously applied RANSAC fit. Zone membership is determined by reference positions. From the fitted linear map <code>F</code>, principal stretches and current-configuration directions come from <code>B = F Fᵀ</code>. Directions are axes: reversing an eigenvector’s sign does not change its physical direction; equal stretches have no unique principal orientation.</p>
-<p>CSV columns are <code>zone, frame_global, n_points, lambda1, lambda2, v1x, v1y, v2x, v2y</code>. Zones start at 1, frames at 0. Rows without a valid fit are omitted. Default filenames distinguish residual analysis (<code>zone_stretches.csv</code>) from nontrivial restored alignment (<code>zone_stretches_with_alignment.csv</code>).</p>
+<p>CSV columns are <code>zone, frame_global, n_points, lambda1, lambda2, v1x, v1y, v2x, v2y, quality_flag</code>. Zones start at 1, frames at 0. <code>quality_flag</code> is the analysis’s <a href="#analyses">quality flag</a> when you export (the same on every row): 0 none, 1 green, 2 yellow, 3 red. Rows without a valid fit are omitted. Default filenames distinguish residual analysis (<code>zone_stretches.csv</code>) from nontrivial restored alignment (<code>zone_stretches_with_alignment.csv</code>).</p>
 </div></details>
 </section>
 

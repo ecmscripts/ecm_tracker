@@ -131,8 +131,17 @@ def test_engine_workflow_headless():
     assert zones.export_csv(out) == out
     with open(out, newline="", encoding="utf-8") as handle:
         rows = list(csv.reader(handle))
-    assert rows[0] == ["zone", "frame_global", "n_points", "lambda1", "lambda2", "v1x", "v1y", "v2x", "v2y"]
+    assert rows[0] == ["zone", "frame_global", "n_points", "lambda1", "lambda2", "v1x", "v1y", "v2x", "v2y",
+                       "quality_flag"]
     assert {row[0] for row in rows[1:]} == {"1", "2"}
+    assert {row[-1] for row in rows[1:]} == {"0"}  # no flag
+    for flag, code in (("green", "1"), ("yellow", "2"), ("red", "3"), (None, "0")):
+        session.set_analysis_flag(None, flag)
+        zones.export_csv(out)
+        with open(out, newline="", encoding="utf-8") as handle:
+            flagged = list(csv.reader(handle))
+        assert {row[-1] for row in flagged[1:]} == {code}, flag
+        assert [row[:-1] for row in flagged] == [row[:-1] for row in rows]  # only the flag changed
 
     body = recorder.body()
     assert "session.plugin('affine_zones').add_zone([(60, 50), (240, 50), (240, 180), (60, 180)])" in body
