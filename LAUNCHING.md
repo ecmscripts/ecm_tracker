@@ -2,7 +2,20 @@
 
 Double-click **Start ECM Tracker.bat** in the application folder. It finds the
 application relative to its own location, so no paths need editing. A command
-window may appear briefly and will close after launching the application.
+window appears briefly and closes once the application has started.
+
+On every start the launcher:
+
+1. finds `uv`, and installs it with the
+   [official uv installer](https://docs.astral.sh/uv/getting-started/installation/)
+   if it is missing (winget is tried if that installer is blocked);
+2. runs `uv sync`, which creates or updates this folder's own `.venv` (a few
+   milliseconds when nothing changed), and marks `.venv` as ignored by Dropbox;
+3. starts ECM Tracker without a console window.
+
+If something fails, the window stays open and shows the error. If `uv sync`
+fails while an older environment exists (for example offline), you can still
+start the application with that environment.
 
 ## Desktop shortcut with the application icon
 
@@ -20,18 +33,16 @@ want it. Recreate the shortcut if you move the application folder later.
 
 ## First-time setup on another computer
 
-1. If `uv` is not installed, double-click **Install uv.bat**. It downloads and
-   runs the [official uv installer](https://docs.astral.sh/uv/getting-started/installation/),
-   so an internet connection is required. If `uv` is already available, it skips
-   installation. The window stays open so you can read the result or any errors.
-2. Open a new terminal in the application folder after installation (close and
-   reopen any existing terminals to pick up the updated PATH), then run `uv sync`
-   once to create that computer's Python environment and install the dependencies.
-3. Double-click **Start ECM Tracker.bat**.
+Double-click **Start ECM Tracker.bat**; the first start needs an internet
+connection and takes a minute (uv, Python 3.12 and the packages are downloaded).
+No terminal is needed.
+
+Optionally double-click **1_install_uv.bat** first: it does steps 1 and 2 above
+without starting the application and keeps the window open, so you can read
+the result.
 
 Share the source application folder without your `.venv`; each computer needs
-its own environment. The launcher uses the local `.venv` and does not install
-dependencies automatically.
+its own environment, which the launcher creates.
 
 ## Running Python scripts and macros
 

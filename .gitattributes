@@ -6,3 +6,7 @@
 *.zip binary
 *.npy binary
 *.npz binary
+
+# cmd.exe misreads LF-only batch files (goto/call labels are not found).
+*.bat text eol=crlf
+*.cmd text eol=crlf
