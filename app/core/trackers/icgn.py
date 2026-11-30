@@ -210,6 +210,13 @@ def step_size(dp, radius):
     return np.hypot(dp[:, 0], dp[:, 1])
 
 
+def near_border(points, width: int, height: int, reach: float):
+    """Which of ``points`` (k, 2) lie within ``reach`` px of the image border (or outside)."""
+    points = np.asarray(points, dtype=np.float64)
+    return ((points[:, 0] < reach) | (points[:, 0] > width - 1 - reach)
+            | (points[:, 1] < reach) | (points[:, 1] > height - 1 - reach))
+
+
 def window_points(centre, warp, dx, dy):
     """Current-frame (xs, ys), each (k, n), of windows around ``centre`` under ``warp``."""
     xs = centre[:, :1] + warp[:, 0, :1] * dx + warp[:, 0, 1:2] * dy + warp[:, 0, 2:]

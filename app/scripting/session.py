@@ -740,6 +740,14 @@ class Session:
         """``(frames, points)`` bool: True where the forward track was valid."""
         return self._require_result().status_fw[:, self.point_ids(active_only)].astype(bool)
 
+    def recovered(self, active_only: bool = True) -> np.ndarray:
+        """``(frames, points)`` bool: True where a valid forward position was found again after
+        the point had been lost (tracking with ``recover=True``; all False otherwise). Such a
+        position is matched against the point's own reference window like any other. With
+        recovered entries :meth:`valid` is not cumulative: a point can be invalid on some
+        frames and valid again later."""
+        return np.array(self._require_result().recovered_fw[:, self.point_ids(active_only)])
+
     def metrics(self) -> Metrics:
         """Per-point quality metrics of the current result (cached; see ``app.core.cleanup``)."""
         result = self._require_result()
@@ -817,6 +825,8 @@ class Session:
             lines.append(
                 f"  tracking : {s.result.n_points} points x {s.result.n_frames} frames, "
                 f"{self.n_active} active, {int(self.exportable_mask().sum())} exportable"
+                + (f", {int(s.result.recovered_fw.sum())} positions recovered"
+                   if s.result.recovered_fw.any() else "")
             )
         else:
             lines.append("  tracking : none")
@@ -1334,7 +1344,12 @@ class Session:
         :attr:`normalization` the intensity-normalized frames are tracked.
 
         ``"lk_affine"`` and ``"dic"`` share large jobs among worker processes
-        (:meth:`set_tracking_workers`); the result does not depend on how many."""
+        (:meth:`set_tracking_workers`); the result does not depend on how many. With their
+        ``recover=True`` the points a pass loses are looked for again on every later frame,
+        from where their tracked neighbours are, and accepted only if they match their own
+        reference window (it needs the fixed ``reference``): a point hidden for a few frames
+        comes back. :meth:`recovered` marks what was found that way, and :meth:`valid` is then
+        not cumulative."""
         sequence = self._require_sequence()
         features = self.state.features
         if features is None or len(features) == 0:
@@ -1362,6 +1377,64 @@ class Session:
             s.tracked_normalization = normalization  # what these coordinates were tracked on
         return result
 
+    def probe_points(self, count: int = 24) -> np.ndarray:
+        """Indices of ``count`` seed points that represent the rest (for :meth:`preview_track`):
+        spread evenly over the seeds and, when a tracking result exists, up to a third of them
+        its most troubled points (lost before the last frame, or the largest forward-backward
+        errors among the active points). Deterministic."""
+        from app.core.probe import pick_probes
+
+        self._require_sequence()
+        features = self.state.features
+        if features is None or len(features) == 0:
+            raise SessionError("No seed points to probe. Detect or add seeds first.")
+        result = self.state.result
+        if result is not None and result.n_points != len(features):
+            result = None
+        return pick_probes(features, count, result=result,
+                           active=self.state.active_mask if result is not None else None)
+
+    def preview_track(self, points=None, *, method: Optional[str] = None,
+                      progress: Optional[ProgressCb] = None, **params) -> TrackerResult:
+        """Track only a few seed points, to try a method or parameters without a full run.
+
+        ``points`` are seed indices (default: :meth:`probe_points`); ``method`` and the keyword
+        parameters are as for :meth:`track`, but nothing is changed: not the session's tracker
+        settings, not its result. Returns the :class:`TrackerResult` of those points (its
+        columns follow ``points``), tracked by the same pipeline on the same frames as a full
+        run, so a point's own track is the one a full run gives it. With ``recover=True`` a
+        full run usually finds more: recovery starts from a point's tracked neighbours, and
+        here only ``points`` are tracked. ``result.shape_fw`` additionally holds each point's
+        local deformation gradient per frame where the algorithm estimates one.
+        Raises :class:`OperationCancelled` if cancelled."""
+        sequence = self._require_sequence()
+        s = self.state
+        features = s.features
+        if features is None or len(features) == 0:
+            raise SessionError("No seed points to track. Detect or add seeds first.")
+        algorithm = trackers.get(s.tracking_method if method is None else method)
+        merged = _strict_params(algorithm.label or algorithm.id, algorithm.validate,
+                                s.tracking_params_for(algorithm.id), params)
+        if points is None:
+            indices = [int(i) for i in self.probe_points()]
+        else:
+            indices = [_index(i, "seed index") for i in points]
+            if not indices:
+                raise ValueError("No seed points were given to preview")
+            if any(not 0 <= i < len(features) for i in indices):
+                raise IndexError(f"Seed indices must be in 0..{len(features) - 1}")
+            if len(set(indices)) != len(indices):
+                raise ValueError("Seed indices to preview must not repeat")
+        normalized = s.frames if s.normalization is not None else None
+        n = s.last_index - s.reference_index + 1
+        with self._progress("Tracking a preview...", max(1, 2 * (n - 1)), 500, progress) as cb:
+            result = track(sequence, s.reference_index, s.last_index, features[indices].copy(),
+                           dict(merged), cb, method=algorithm.id, workers=1,
+                           normalized=normalized, record_shapes=True)
+        if result is None:
+            raise OperationCancelled("The preview was cancelled.")
+        return result
+
     @command
     def clear_tracking(self) -> None:
         """Discard the tracking result (seeds and ROI are kept)."""
@@ -1379,7 +1452,9 @@ class Session:
         Each keyword enables one filter: band limits keep a point iff its metric is <= the
         limit — ``fw_failures``, ``bw_failures`` (frames the point is lost for in the forward /
         backward pass), ``opencv_error``, ``mean_error``, ``fb_mean``, ``fb_max``, ``distance``
-        (max per-frame step, px) — except ``min_eigenvalue`` (keep iff >= limit);
+        (max per-frame step, px), ``recovered`` (forward frames on which the point was found
+        again after being lost, see :meth:`recovered`) — except ``min_eigenvalue`` (keep iff
+        >= limit);
         ``drop_left_image=True`` / ``drop_left_roi=True`` drop points that ever left the image /
         ROI. Unlisted filters are off. ``cleanup(fw_failures=0, bw_failures=0)`` keeps only
         complete tracks (valid on every frame in both passes)."""
@@ -1436,15 +1511,33 @@ class Session:
             raise SessionError("No fully valid tracked points remain to export.")
         return mask
 
+    def _export_selection(self, complete_only):
+        """``(keep mask, valid)`` of a coordinate export: the complete tracks (``valid`` None),
+        or every active point with its ``(frames, points)`` validity."""
+        if not isinstance(complete_only, bool):
+            raise ValueError("complete_only must be True or False")
+        if complete_only:
+            return self._require_exportable(), None
+        result = self._require_result()
+        mask = self.state.active_mask.copy()
+        if not mask.any():
+            raise SessionError("No active tracked points remain to export.")
+        return mask, result.status_fw.astype(bool)
+
     @command
-    def export_npy(self, path):
+    def export_npy(self, path, complete_only: bool = True):
         """Write surviving coordinates as ``.npy`` (+ ``.bundle.npz`` and a sequence range file).
-        Returns ``(coords_path, sequence_path, (frames, points, 2))``."""
-        mask = self._require_exportable()
+        Returns ``(coords_path, sequence_path, (frames, points, 2))``.
+
+        By default only the points valid on every frame are written. ``complete_only=False``
+        writes every active point, with NaN where it has no valid position (a point lost
+        partway, or hidden on some frames and recovered later); the bundle then also holds
+        ``valid`` (frames, points)."""
+        mask, valid = self._export_selection(complete_only)
         result = self.state.result
         path = os.fspath(path)
         return export(result.coords_fw, mask, result.reference_index, result.last_index,
-                      os.path.dirname(path), os.path.basename(path))
+                      os.path.dirname(path), os.path.basename(path), valid=valid)
 
     @command
     def export_strain(self, path, radius: Optional[float] = None) -> str:
@@ -1461,22 +1554,26 @@ class Session:
                              self.point_ids(), self.frame_indices())
 
     @command
-    def export_csv(self, path):
+    def export_csv(self, path, complete_only: bool = True):
         """Write surviving coordinates as CSV (one row per frame, ``x, y`` per point).
-        Returns ``(csv_path, (frames, points, 2))``."""
-        mask = self._require_exportable()
+        Returns ``(csv_path, (frames, points, 2))``. ``complete_only=False`` writes every
+        active point, with empty cells where it has no valid position (see :meth:`export_npy`)."""
+        mask, valid = self._export_selection(complete_only)
         result = self.state.result
         names = [os.path.basename(self.state.sequence.paths[g])
                  for g in range(result.reference_index, result.last_index + 1)]
         path = os.fspath(path)
-        return export_csv(result.coords_fw, mask, names, os.path.dirname(path), os.path.basename(path))
+        return export_csv(result.coords_fw, mask, names, os.path.dirname(path),
+                          os.path.basename(path), valid=valid)
 
     # ============================================================ save / load
     def _tracker_snapshot(self) -> dict:
         """Keyword arguments of :func:`app.core.tracker_io.tracker_arrays` for the current state."""
         s = self.state
         result = s.result
-        arrays = None if result is None else {name: getattr(result, name) for name in tracker_io.RESULT_ARRAY_DTYPES}
+        arrays = None if result is None else {
+            name: getattr(result, name)
+            for name in (*tracker_io.RESULT_ARRAY_DTYPES, *tracker_io.OPTIONAL_RESULT_ARRAYS)}
         return dict(
             total_images=s.total_images,
             reference_index=s.reference_index,

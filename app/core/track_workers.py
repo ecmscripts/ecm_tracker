@@ -1,8 +1,9 @@
 """Worker processes for the tracking pipeline (Qt-free).
 
-:func:`track_chunks` spreads the point chunks of a parallel algorithm over worker processes and
-returns exactly what :func:`app.core.tracking.track_chunks` returns in one process. Processes,
-not threads: the per-point work is numpy on small arrays, which holds the interpreter lock.
+:func:`track_chunks` and :func:`track_pass` spread the point chunks of a parallel algorithm
+over worker processes and return exactly what the functions of the same name in
+:mod:`app.core.tracking` return in one process. Processes, not threads: the per-point work is
+numpy on small arrays, which holds the interpreter lock.
 
 Every worker is a fresh ``python -m app.core.track_workers``: it reads one pickled job from its
 standard input, decodes the frames itself, and writes pickled messages (progress, then the
@@ -124,15 +125,37 @@ def track_chunks(sequence, reference_index: int, last_index: int, seed_chunks, a
                  params: dict, progress=None, processes: int = 2, normalized=None):
     """:func:`app.core.tracking.track_chunks` on up to ``processes`` worker processes.
 
-    Returns the per-chunk arrays in chunk order, or None if ``progress(done, total)`` asked to
-    cancel. The caller checks :func:`supports` first. Raises :class:`WorkersUnavailable` when
-    the workers fail as processes (the caller then tracks in-process); an exception the
-    tracking itself raised in a worker is re-raised.
+    Returns the per-chunk ``(forward, backward)`` in chunk order, or None if
+    ``progress(done, total)`` asked to cancel. The caller checks :func:`supports` first. Raises
+    :class:`WorkersUnavailable` when the workers fail as processes (the caller then tracks
+    in-process); an exception the tracking itself raised in a worker is re-raised.
 
     ``normalized`` (a :class:`~app.core.normalization.NormalizedFrames` of ``sequence``) makes
     the workers track its intensity-normalized frames: each rebuilds the view from the settings
     and the reference histogram, which gives the lookup tables of this process exactly.
     """
+    steps = 2 * (last_index - reference_index)
+    return _run(sequence, seed_chunks, None, algorithm, params, progress, processes, normalized,
+                dict(reference_index=reference_index, last_index=last_index),
+                steps=steps, total=steps, done0=0)
+
+
+def track_pass(sequence, frame_order, seed_chunks, valid_chunks, algorithm, params: dict,
+               progress=None, processes: int = 2, normalized=None, *, total=None, done0: int = 0):
+    """:func:`app.core.tracking.track_pass` (one pass along ``frame_order``) on up to
+    ``processes`` worker processes; see :func:`track_chunks`. Returns one
+    :class:`~app.core.tracking.PassArrays` per chunk, in chunk order."""
+    steps = len(frame_order) - 1
+    return _run(sequence, seed_chunks, valid_chunks, algorithm, params, progress, processes,
+                normalized, dict(frame_order=[int(index) for index in frame_order]),
+                steps=steps, total=steps if total is None else total, done0=done0)
+
+
+def _run(sequence, seed_chunks, valid_chunks, algorithm, params, progress, processes,
+         normalized, task: dict, *, steps: int, total: int, done0: int):
+    """Deal the chunks out to worker processes that each run ``task`` on theirs, and collect
+    the per-chunk results in chunk order (None if cancelled). A worker reports ``steps``
+    progress steps; the caller's ``progress`` gets ``(done0 + steps done, total)``."""
     spec = _sequence_spec(sequence)
     normalization = None if normalized is None else normalized.spec()
     module = type(algorithm).__module__
@@ -140,14 +163,14 @@ def track_chunks(sequence, reference_index: int, last_index: int, seed_chunks, a
     # Deal the chunks out in turn: neighbouring chunks (which tend to fail together, making
     # them cheap) land on different workers.
     groups = [list(range(g, len(seed_chunks), count)) for g in range(count)]
-    total = 2 * (last_index - reference_index)
     workers, readers = [], []
     messages: "queue.Queue" = queue.Queue()
     try:
         for index, group in enumerate(groups):
-            job = dict(sequence=spec, reference_index=reference_index, last_index=last_index,
-                       method=algorithm.id, module=module, params=dict(params),
-                       chunks=[seed_chunks[c] for c in group], normalization=normalization)
+            job = dict(task, sequence=spec, method=algorithm.id, module=module,
+                       params=dict(params), chunks=[seed_chunks[c] for c in group],
+                       valid=None if valid_chunks is None else [valid_chunks[c] for c in group],
+                       normalization=normalization)
             workers.append(_start_worker(job))
             reader = threading.Thread(target=_read_messages, daemon=True,
                                       args=(index, workers[-1][0].stdout, messages))
@@ -168,7 +191,7 @@ def track_chunks(sequence, reference_index: int, last_index: int, seed_chunks, a
                     done[index] = message[1]
                 elif kind == "result":
                     results[index] = message[1]
-                    done[index] = total
+                    done[index] = steps
                     pending.discard(index)
                 elif kind == "error":
                     _, exc, text = message
@@ -182,7 +205,7 @@ def track_chunks(sequence, reference_index: int, last_index: int, seed_chunks, a
                     raise WorkersUnavailable(
                         f"a worker process ended unexpectedly (exit code {process.returncode})"
                         + (f": {detail}" if detail else ""))
-            if progress is not None and progress(sum(done) // count, total):
+            if progress is not None and progress(done0 + sum(done) // count, total):
                 return None
     finally:
         for process, errors in workers:
@@ -253,9 +276,13 @@ def main() -> int:
             send(("progress", done))  # raises once the parent is gone, which ends this worker
             return False
 
-        parts = tracking.track_chunks(frames.load_gray, job["reference_index"],
-                                      job["last_index"], job["chunks"], algorithm,
-                                      job["params"], progress)
+        if "frame_order" in job:
+            parts = tracking.track_pass(frames.load_gray, job["frame_order"], job["chunks"],
+                                        job["valid"], algorithm, job["params"], progress)
+        else:
+            parts = tracking.track_chunks(frames.load_gray, job["reference_index"],
+                                          job["last_index"], job["chunks"], algorithm,
+                                          job["params"], progress)
         send(("result", parts))
     except BrokenPipeError:
         return 1

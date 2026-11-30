@@ -6,7 +6,10 @@ import numpy as np
 from app.core.atomic_io import atomic_open, atomic_save_npy
 
 
-def _clean_coords(coords_fw, active_mask):
+def _clean_coords(coords_fw, active_mask, valid=None):
+    """The kept points' coordinates, float32 (frames, kept, 2). With ``valid`` ((frames, points)
+    bool over all points) the entries that are not valid become NaN: a frozen position is not
+    a measurement."""
     coords_fw = np.asarray(coords_fw)
     active_mask = np.asarray(active_mask, dtype=bool)
     if coords_fw.ndim != 3 or coords_fw.shape[2] != 2:
@@ -15,7 +18,13 @@ def _clean_coords(coords_fw, active_mask):
         raise ValueError("Active mask length does not match the coordinate point axis")
     if not np.isfinite(coords_fw[:, active_mask, :]).all():
         raise ValueError("Selected export coordinates contain NaN or infinity")
-    return coords_fw[:, active_mask, :].astype(np.float32)
+    coords = coords_fw[:, active_mask, :].astype(np.float32)
+    if valid is not None:
+        valid = np.asarray(valid, dtype=bool)
+        if valid.shape != coords_fw.shape[:2]:
+            raise ValueError("Validity does not match the coordinate frame and point axes")
+        coords[~valid[:, active_mask]] = np.nan
+    return coords
 
 
 def export(
@@ -25,25 +34,32 @@ def export(
     last_index: int,
     out_dir: str,
     filename: str = "coords.npy",
+    valid=None,
 ):
     """Write cleaned forward coordinates and the sequence range.
 
     - coords.npy : forward coords for kept points, shape (N_frames, N_points_kept, 2)
     - sequence.txt : "<reference_index> <last_index>" (global indices)
 
+    ``valid`` ((frames, points) bool over all points) is for kept points that are not valid on
+    every frame: their invalid entries are written as NaN, and the bundle also holds ``valid``
+    for the kept points.
+
     Returns (coords_path, sequence_path, coords_shape).
     """
     if not filename.endswith(".npy"):
         filename += ".npy"
 
-    coords = _clean_coords(coords_fw, active_mask)
+    coords = _clean_coords(coords_fw, active_mask, valid)
     coords_path = os.path.join(out_dir, filename)
     if reference_index < 0 or last_index - reference_index + 1 != coords.shape[0]:
         raise ValueError("Export frame range does not match coordinates")
+    extra = {} if valid is None else {
+        "valid": np.asarray(valid, dtype=bool)[:, np.asarray(active_mask, dtype=bool)]}
     # One atomic file is authoritative; loose arrays/text below are legacy convenience views.
     with atomic_open(os.path.splitext(coords_path)[0] + ".bundle.npz", "wb") as handle:
         np.savez(handle, coords=coords, point_ids=np.flatnonzero(active_mask),
-                 frame_indices=np.arange(reference_index, last_index + 1))
+                 frame_indices=np.arange(reference_index, last_index + 1), **extra)
     atomic_save_npy(coords_path, coords)
 
     sequence_path = os.path.join(out_dir, "sequence.txt" if filename == "coords.npy" else os.path.splitext(filename)[0] + ".sequence.txt")
@@ -96,18 +112,22 @@ def export_csv(
     frame_names,
     out_dir: str,
     filename: str = "coords.csv",
+    valid=None,
 ):
     """Write cleaned forward coords as CSV: one row per frame, columns interleaved x/y.
 
     Header:  filename,p1x,p1y,p2x,p2y,...
     Row i :  <frame_names[i]>, x0, y0, x1, y1, ...   for the kept points only.
 
+    With ``valid`` ((frames, points) bool over all points) the cells of a kept point on a frame
+    where it is not valid stay empty.
+
     Returns (csv_path, coords_shape).
     """
     if not filename.endswith(".csv"):
         filename += ".csv"
 
-    coords = _clean_coords(coords_fw, active_mask)  # (N, P_kept, 2)
+    coords = _clean_coords(coords_fw, active_mask, valid)  # (N, P_kept, 2)
     n_frames, n_pts, _ = coords.shape
     if len(frame_names) != n_frames:
         raise ValueError("Frame-name count does not match the coordinate frame axis")
@@ -124,6 +144,6 @@ def export_csv(
         for i in range(n_frames):
             # Fixed 6-decimal format (matches the affine_zones exporter); repr() would emit
             # noisy full-precision float64 expansions of the float32 values.
-            writer.writerow([frame_names[i], *(f"{v:.6f}" for v in flat[i])])
+            writer.writerow([frame_names[i], *("" if np.isnan(v) else f"{v:.6f}" for v in flat[i])])
 
     return csv_path, coords.shape

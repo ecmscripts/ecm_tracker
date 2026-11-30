@@ -1,9 +1,10 @@
 """Capture real Qt widgets for the offline manual using disposable demonstration data.
 
-Run from the repository: uv run python scripts/capture_help_screenshots.py [--only mts]
+Run from the repository: uv run python scripts/capture_help_screenshots.py [--only mts|lab]
 All experiment files and settings stay in a temporary directory. Only the manual's
 PNG assets are written into the repository. No personal plugins are loaded.
-``--only mts`` captures just the MTS Uniaxial figures (``mts-*.png``).
+``--only mts`` captures just the MTS Uniaxial figures (``mts-*.png``), ``--only lab`` just the
+Tracker Lab (``tracker-lab.png``).
 """
 from datetime import datetime
 from pathlib import Path
@@ -18,8 +19,8 @@ ASSETS = ROOT / "app" / "gui" / "help-assets"
 
 def main():
     only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
-    if only not in (None, "mts"):
-        raise SystemExit("--only takes: mts")
+    if only not in (None, "mts", "lab"):
+        raise SystemExit("--only takes: mts or lab")
     with tempfile.TemporaryDirectory(prefix="ecm-manual-") as temporary:
         scratch = Path(temporary)
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -33,6 +34,9 @@ def main():
         if only == "mts":
             _app, shot, settle = _qt()
             capture_mts(scratch, shot, settle)
+        elif only == "lab":
+            _app, shot, settle = _qt()
+            capture_lab(scratch, shot, settle)
         else:
             capture(scratch)
 
@@ -161,6 +165,61 @@ def capture_mts(scratch, shot, settle):
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
         host.close()
     print("MTS checks passed: load, crop, reference, tracking, RANSAC, both exports.")
+
+
+def capture_lab(scratch, shot, settle):
+    """The Tracker Lab on a sequence with a reflection passing over part of the specimen: the
+    applied settings lose the points under it, the draft (recover lost points) finds them again."""
+    import cv2
+    import numpy as np
+    from PySide6.QtWidgets import QMessageBox
+    from unittest.mock import patch
+    from app.gui import main_window
+    from app.gui.main_window import MainWindow
+    from app.gui.tracker_lab import TrackerLabDialog
+
+    folder = scratch / "reflection"
+    folder.mkdir()
+    names = [f"frame_{t:02d}.png" for t in range(12)]
+    write_speckle_frames(folder, names)
+    yy, xx = np.mgrid[0:420, 0:640]
+    for t in (5, 6, 7):  # a soft highlight drifting over the left half
+        path = str(folder / names[t])
+        frame = cv2.imread(path).astype(np.float32)
+        glow = 260.0 * np.exp(-((xx - (190 + 22 * (t - 5))) ** 2 + (yy - 200) ** 2) / (2 * 62.0 ** 2))
+        assert cv2.imwrite(path, np.clip(frame + glow[..., None], 0, 255).astype(np.uint8))
+
+    host = MainWindow()
+    host.menuBar().setNativeMenuBar(False)
+    host.resize(1400, 850)
+    host.show()
+    host.session.open_directory(str(folder))
+    host.session.set_roi_rectangle(65, 55, 575, 365)
+    host.session.detect_grid(spacing_x=22, spacing_y=22)
+    host.session.set_tracking_method("lk_affine")
+    with patch.object(main_window, "TrackerLabDialog",
+                      lambda window: TrackerLabDialog(window, background=False)):
+        host._open_tracker_lab()
+    lab = host._tracker_lab
+    settle()
+    applied = lab.result("applied")
+    lost = np.flatnonzero(applied.status_fw[-1] == 0)
+    assert lost.size, "the demonstration needs points the applied settings lose"
+    lab.form.field("recover").setChecked(True)
+    lab._schedule(now=True)
+    settle()
+    draft = lab.result("draft")
+    assert draft is not None and draft.has_recovered
+    found = [int(k) for k in lost if draft.status_fw[-1, k]]
+    assert found, "the demonstration needs a point that recovery finds again"
+    lab.select_probe(found[0])
+    host.session.set_current_frame(9)
+    settle()
+    shot(lab, "tracker-lab.png")
+    lab.close()
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
+        host.close()
+    print("Tracker Lab checks passed: probes lost by the applied settings, recovered by the draft.")
 
 
 def capture_normalization(host, scratch, base, shot, settle):
@@ -336,6 +395,7 @@ def capture(scratch):
     alignment.close()
 
     capture_mts(scratch, shot, settle)
+    capture_lab(scratch, shot, settle)
     # The demonstration session is never saved: discard it when the window asks.
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
         host.close()

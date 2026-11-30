@@ -54,6 +54,7 @@ from app.gui.scripting.host import ScriptingHost
 from app.gui.ribbon import RibbonBar
 from app.gui.scripting.quick_scripts import QuickScriptBar
 from app.gui.timeline import TimelinePanel
+from app.gui.tracker_lab import TrackerLabDialog
 from app.models.project_state import ProjectState
 from app.plugins.api import PluginSignals
 from app.plugins.manager import PluginManager
@@ -169,6 +170,7 @@ class MainWindow(QMainWindow):
         self._preview_keep = None
         self._point_manager = None
         self._normalization_dialog = None
+        self._tracker_lab = None
         self._scripts_running = False  # console/editor code is running: controls are locked
         self._progress_depth = 0  # open progress dialogs: plugin windows are locked
 
@@ -390,6 +392,10 @@ class MainWindow(QMainWindow):
         )
         params_menu.addAction("Grid...").triggered.connect(self._open_grid_dialog)
         params_menu.addAction("Tracker...").triggered.connect(self._open_tracker_dialog)
+        self.tracker_lab_menu_action = params_menu.addAction("Tracker &Lab...")
+        self.tracker_lab_menu_action.setStatusTip(
+            "Try tracker settings on a few points and see why points get lost")
+        self.tracker_lab_menu_action.triggered.connect(self._open_tracker_lab)
         params_menu.addSeparator()
         self.normalize_menu_action = params_menu.addAction("Normalize &Intensity...")
         self.normalize_menu_action.setStatusTip(
@@ -478,6 +484,11 @@ class MainWindow(QMainWindow):
         )
         self.point_manager_action.triggered.connect(self._open_point_manager)
 
+        self.tracker_lab_action = QAction(load_icon("flask"), "Lab", self)
+        self.tracker_lab_action.setToolTip(
+            "Tracker Lab: try tracker settings on a few points before a full run")
+        self.tracker_lab_action.triggered.connect(self._open_tracker_lab)
+
         self.run_tracking_action = QAction(load_icon("play", ACCENT), "Run", self)
         self.run_tracking_action.setToolTip("Track features forward and backward")
         self.run_tracking_action.triggered.connect(self._run_tracking)
@@ -494,8 +505,17 @@ class MainWindow(QMainWindow):
         self.export_toolbar_action.setToolTip("Export surviving coordinates")
 
         self._export_menu = QMenu(self)
+        self._export_menu.setToolTipsVisible(True)
         self._export_menu.addAction("Save as NumPy array (.npy)", self._export)
         self._export_menu.addAction("Save as CSV (.csv)", self._export_csv)
+        self.export_incomplete_action = QAction("Include incomplete tracks", self)
+        self.export_incomplete_action.setCheckable(True)
+        self.export_incomplete_action.setToolTip(
+            "Also write the points that have no valid position on some frames (lost partway, "
+            "or hidden for a while and recovered).\nTheir missing positions are NaN in the "
+            "NumPy array and empty cells in the CSV.")
+        self.export_incomplete_action.toggled.connect(lambda _on: self._update_tool_states())
+        self._export_menu.addAction(self.export_incomplete_action)
         self._export_menu.addSeparator()
         self._export_menu.addAction("Save strain field (.npz)", self._export_strain)
 
@@ -580,8 +600,8 @@ class MainWindow(QMainWindow):
                                     self.point_manager_action])
         ribbon.add_group(
             "TRACK",
-            [self.run_tracking_action, self.clear_tracking_action, self.cleanup_action,
-             self.export_toolbar_action],
+            [self.tracker_lab_action, self.run_tracking_action, self.clear_tracking_action,
+             self.cleanup_action, self.export_toolbar_action],
             primary=self.run_tracking_action,
             menus={self.export_toolbar_action: self._export_menu},
             menu_icons={self.run_tracking_action: load_icon("play")},
@@ -1491,6 +1511,7 @@ class MainWindow(QMainWindow):
             dialog.setValue(0)
         self._progress_depth += 1
         self.plugin_manager.set_windows_enabled(False)
+        self._pause_tracker_lab()
 
         def progress(done, _total):
             dialog.setValue(done)
@@ -1505,6 +1526,7 @@ class MainWindow(QMainWindow):
             self._progress_depth -= 1
             if not self._progress_depth:
                 self.plugin_manager.set_windows_enabled(not self._scripts_running)
+                self._resume_tracker_lab()
 
     # ---- session change notifications -----------------------------------
     def _on_session_changing(self, kinds) -> None:
@@ -1513,6 +1535,10 @@ class MainWindow(QMainWindow):
             self._stop_playback()
             if self._normalization_dialog is not None:
                 self._normalization_dialog.close()  # its region belongs to the old images
+            if self._tracker_lab is not None:
+                self._tracker_lab.close()  # its probes belong to the old images
+        if self._tracker_lab is not None:
+            self._tracker_lab.note_changing(kinds)
         if kinds & {SEQUENCE, RANGE}:
             self._teardown_session_ui()
             return
@@ -1543,6 +1569,8 @@ class MainWindow(QMainWindow):
         self._update_window_title()  # project name and the unsaved-changes marker
         self._update_status()
         self._update_tool_states()
+        if self._tracker_lab is not None:
+            self._tracker_lab.sync(kinds)
         if kinds - {FRAME, DISPLAY}:
             self._refresh_analyses()  # the list, and the active row's counts and unsaved marker
         if SEQUENCE in kinds:
@@ -1566,9 +1594,14 @@ class MainWindow(QMainWindow):
         for widget in (self.menuBar(), self._toolbar, self.side_pane, self.canvas):
             widget.setEnabled(not running)
         self.timeline.set_frames_enabled(not running)  # its quick-script buttons follow the host
-        for dialog in (self._cleanup_dialog, self._point_manager, self._normalization_dialog):
+        for dialog in (self._cleanup_dialog, self._point_manager, self._normalization_dialog,
+                       self._tracker_lab):
             if dialog is not None:
                 dialog.setEnabled(not running)
+        if running:
+            self._pause_tracker_lab()
+        else:
+            self._resume_tracker_lab()
         for shortcut in (self._roi_escape, *self._roi_shape_shortcuts, self._play_shortcut):
             shortcut.setEnabled(not running)
         if not running:
@@ -1736,6 +1769,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._stop_playback()
+        if self._tracker_lab is not None:
+            self._tracker_lab.close()  # ends its background run
         self.autosave.stop()  # a normal close: no recovery copy needed
         self.scripting.shutdown()
         sizes = self.splitter.sizes()
@@ -2094,6 +2129,53 @@ class MainWindow(QMainWindow):
             self.session.set_tracking_workers(dialog.workers.value())
         dialog.deleteLater()
 
+    # ---- tracker lab ------------------------------------------------------
+    def _open_tracker_lab(self) -> None:
+        """Open the Tracker Lab tool window (or bring it to the front)."""
+        if not self.state.has_sequence:
+            return
+        if self._tracker_lab is not None:
+            self._tracker_lab.raise_()
+            self._tracker_lab.activateWindow()
+            return
+        self._stop_playback()
+        try:
+            dialog = TrackerLabDialog(self)
+        except (OSError, ValueError, IndexError, cv2.error) as exc:
+            QMessageBox.critical(self, "Tracker Lab", str(exc))
+            return
+        dialog.applyRequested.connect(self._tracker_lab_apply)
+        dialog.runRequested.connect(self._run_tracking)
+        dialog.frameRequested.connect(self._on_timeline_frame)
+        dialog.finished.connect(self._tracker_lab_closed)
+        dialog.finished.connect(dialog.deleteLater)
+        self._tracker_lab = dialog
+        dialog.setEnabled(not self._scripts_running)
+        if self._scripts_running or self._progress_depth:
+            dialog.pause()
+        dialog.show()
+
+    def _tracker_lab_apply(self, method: str, params: dict) -> None:
+        if self._scripts_running:
+            return
+        # Recorded as session.set_tracking_method('dic', subset_radius=15, ...).
+        self._apply_params(functools.partial(self.session.set_tracking_method, method), params)
+
+    def _tracker_lab_closed(self, _result=None) -> None:
+        self._tracker_lab = None
+        self._restore_point_manager_interaction()
+        self.canvas.update()
+
+    def _pause_tracker_lab(self) -> None:
+        """No probes are tracked while the session itself works (a run, a script)."""
+        if self._tracker_lab is not None:
+            self._tracker_lab.pause()
+
+    def _resume_tracker_lab(self) -> None:
+        if (self._tracker_lab is not None and not self._scripts_running
+                and not self._progress_depth):
+            self._tracker_lab.resume()
+
     def _open_display_dialog(self) -> None:
         snapshot = dict(self.state.display_params)
 
@@ -2170,9 +2252,13 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, IndexError, cv2.error) as exc:
             QMessageBox.critical(self, "Tracking failed", str(exc))
             return
-        self.statusBar().showMessage(
-            f"Tracked {result.n_points} points over {result.n_frames} frames.", 4000
-        )
+        message = f"Tracked {result.n_points} points over {result.n_frames} frames."
+        found = int(result.recovered_fw.sum())
+        if found:
+            points = int(result.recovered_fw.any(axis=0).sum())
+            message += (f" Recovered {found} position{'s' if found != 1 else ''} of "
+                        f"{points} lost point{'s' if points != 1 else ''}.")
+        self.statusBar().showMessage(message, 6000 if found else 4000)
 
     def _on_clear_tracking_clicked(self) -> None:
         self._confirm_discard_tracking()
@@ -2339,6 +2425,8 @@ class MainWindow(QMainWindow):
         self.release_canvas_tools()
         if self._normalization_dialog is not None:
             self._normalization_dialog.disarm()
+        if self._tracker_lab is not None:
+            self._tracker_lab.disarm(restore=False)  # the Point Manager takes the canvas now
         dialog = PointManagerDialog(self)
         dialog.deleteRequested.connect(self._point_manager_delete)
         dialog.finished.connect(self._point_manager_closed)
@@ -2393,12 +2481,12 @@ class MainWindow(QMainWindow):
         there is nothing to export or the user cancelled."""
         if self.state.result is None or self.state.active_mask is None:
             return None
-        export_mask = self._exportable_mask()
-        if export_mask is None or not export_mask.any():
+        if not self._can_export():
             QMessageBox.warning(
                 self,
                 "Nothing to export",
-                "No fully valid tracked points remain to export.",
+                "No active tracked points remain to export." if self._export_incomplete()
+                else "No fully valid tracked points remain to export.",
             )
             return None
         default_path = os.path.join(self.state.source_dir or "", default_name)
@@ -2409,12 +2497,28 @@ class MainWindow(QMainWindow):
         """Active points that remained valid for every frame in the tracked range."""
         return self.session.exportable_mask()
 
+    def _export_incomplete(self) -> bool:
+        """Whether the coordinate exports also write points with invalid frames (as gaps)."""
+        return self.export_incomplete_action.isChecked()
+
+    def _can_export(self) -> bool:
+        if self.state.result is None or self.state.active_mask is None:
+            return False
+        if self._export_incomplete():
+            return bool(self.state.active_mask.any())
+        mask = self._exportable_mask()
+        return mask is not None and bool(mask.any())
+
+    def _export_options(self) -> dict:
+        """Keyword arguments of the coordinate exports (the default stays out of a macro)."""
+        return {"complete_only": False} if self._export_incomplete() else {}
+
     def _export(self) -> None:
         path = self._export_target("coords.npy", "Export coordinates", "NumPy array (*.npy)")
         if path is None:
             return
         try:
-            coords_path, seq_path, shape = self.session.export_npy(path)
+            coords_path, seq_path, shape = self.session.export_npy(path, **self._export_options())
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Export failed", str(exc))
             return
@@ -2429,7 +2533,7 @@ class MainWindow(QMainWindow):
         if path is None:
             return
         try:
-            csv_path, shape = self.session.export_csv(path)
+            csv_path, shape = self.session.export_csv(path, **self._export_options())
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Export failed", str(exc))
             return
@@ -2587,8 +2691,9 @@ class MainWindow(QMainWindow):
         self.run_tracking_action.setEnabled(has_features)
         self.clear_tracking_action.setEnabled(has_result)
         self.cleanup_action.setEnabled(has_result)
-        export_mask = self._exportable_mask() if has_result else None
-        can_export = export_mask is not None and bool(export_mask.any())
+        can_export = self._can_export()
+        for action in (self.tracker_lab_action, self.tracker_lab_menu_action):
+            action.setEnabled(has)
         self.export_action.setEnabled(can_export)
         self.export_toolbar_action.setEnabled(can_export)
         self.export_strain_action.setEnabled(has_result and self.session.n_active >= 2)

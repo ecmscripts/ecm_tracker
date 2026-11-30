@@ -20,11 +20,15 @@ import numpy as np
 from app.core.atomic_io import atomic_open
 from app.core.normalization import UNKNOWN as UNKNOWN_NORMALIZATION
 from app.core.normalization import Normalization
-from app.core.trackers.base import DEFAULT_METHOD
+from app.core.trackers.base import DEFAULT_METHOD, LOSS_REASONS, LOST
 
 FORMAT = "ecmtracker-trackers"
 VERSION = 3
-SUPPORTED_VERSIONS = {1, 2, VERSION}
+# Written instead of VERSION for a result with recovered entries (see app.core.recovery): its
+# statuses are not cumulative, which a reader that only knows version 3 must not accept as if
+# they were. Every other file stays version 3, readable by builds that predate recovery.
+RECOVERY_VERSION = 4
+SUPPORTED_VERSIONS = {1, 2, VERSION, RECOVERY_VERSION}
 
 # The eight TrackerResult arrays, with their on-disk dtypes (mirrors tracker_result.py).
 RESULT_ARRAY_DTYPES = {
@@ -36,6 +40,16 @@ RESULT_ARRAY_DTYPES = {
     "err_bw": np.float32,
     "fb_mean_error": np.float32,
     "fb_max_error": np.float32,
+}
+# Optional TrackerResult arrays, absent in files that predate them: the entries found again
+# after a point was lost, and why each point's own track ended (reason code, failing score).
+OPTIONAL_RESULT_ARRAYS = {
+    "recovered_fw": np.bool_,
+    "recovered_bw": np.bool_,
+    "loss_reason_fw": np.uint8,
+    "loss_reason_bw": np.uint8,
+    "loss_score_fw": np.float32,
+    "loss_score_bw": np.float32,
 }
 
 
@@ -83,8 +97,9 @@ def tracker_arrays(
     """The validated ``.npz`` entries of a tracker session (see :func:`save_trackers`).
 
     ``features`` is the ``(P, 2)`` reference-frame seed array (required). ``result_arrays``
-    is a dict of the eight :class:`TrackerResult` arrays, or ``None`` when tracking hasn't
-    been run; ``active_mask`` is the ``(P,)`` keep mask, or ``None`` in that case.
+    is a dict of the eight :class:`TrackerResult` arrays (and any of its optional ones, see
+    :data:`OPTIONAL_RESULT_ARRAYS`), or ``None`` when tracking hasn't been run;
+    ``active_mask`` is the ``(P,)`` keep mask, or ``None`` in that case.
     ``roi_corners`` is a list of ``(x, y)`` tuples or ``None``.
     ``tracking_method``/``tracking_params`` describe the algorithm that produced the result;
     ``selected_tracking_method``/``tracking_param_sets`` (``{method: params}``) are the
@@ -143,11 +158,22 @@ def tracker_arrays(
             else dict(tracked_normalization)),
     }
 
-    arrays = {"features": features, "meta": np.array(json.dumps(meta, allow_nan=False))}
+    arrays = {"features": features}
     if has_result:
         arrays["active_mask"] = np.asarray(active_mask, dtype=bool).reshape(-1)
         for name, dtype in RESULT_ARRAY_DTYPES.items():
             arrays[name] = np.asarray(result_arrays[name], dtype=dtype)
+        for name, dtype in OPTIONAL_RESULT_ARRAYS.items():
+            value = result_arrays.get(name)
+            if value is None:
+                continue
+            value = np.asarray(value, dtype=dtype)
+            if name.startswith("recovered_") and not value.any():
+                continue  # nothing recovered: the file stays what older builds read
+            arrays[name] = value
+        if "recovered_fw" in arrays or "recovered_bw" in arrays:
+            meta["version"] = RECOVERY_VERSION
+    arrays["meta"] = np.array(json.dumps(meta, allow_nan=False))
 
     class Bundle(dict):
         @property
@@ -274,6 +300,30 @@ def _parse(meta, data):
                 raise ValueError(f"Tracked error array {name!r} contains NaN.")
             result_arrays[name] = array
 
+        optional_shapes = {"recovered_fw": (n, p), "recovered_bw": (n, p),
+                           "loss_reason_fw": (p,), "loss_reason_bw": (p,),
+                           "loss_score_fw": (p,), "loss_score_bw": (p,)}
+        for name, dtype in OPTIONAL_RESULT_ARRAYS.items():
+            if name not in data.files:
+                continue
+            raw_array = np.asarray(data[name])
+            if raw_array.shape != optional_shapes[name]:
+                raise ValueError(
+                    f"Tracked array {name!r} has shape {tuple(raw_array.shape)}; "
+                    f"expected {optional_shapes[name]}."
+                )
+            if name.startswith("recovered_"):
+                if raw_array.dtype != np.bool_ and not np.isin(raw_array, (0, 1)).all():
+                    raise ValueError(f"Tracked array {name!r} contains values other than boolean/0/1.")
+            elif name.startswith("loss_reason_"):
+                if raw_array.dtype.kind not in "iub":
+                    raise ValueError(f"Tracked array {name!r} must hold integer reason codes.")
+                # A code this build does not know (a newer one) reads as "lost, no reason".
+                raw_array = np.where(np.isin(raw_array, list(LOSS_REASONS)), raw_array, LOST)
+            elif raw_array.dtype.kind not in "fiu":
+                raise ValueError(f"Tracked array {name!r} must be numeric.")
+            result_arrays[name] = np.asarray(raw_array, dtype=dtype)
+
         raw_mask = np.asarray(data["active_mask"])
         if raw_mask.shape != (p,):
             raise ValueError("Active mask length doesn't match the number of points.")
@@ -399,6 +449,13 @@ def _migrate_v1_result(arrays):
         cb[t, dead] = cb[t + 1, dead]
         eb[t, dead] = np.inf
 
+    migrated["fb_mean_error"], migrated["fb_max_error"] = _fb_summaries(cf, cb, sf, sb)
+    return migrated
+
+
+def _fb_summaries(cf, cb, sf, sb):
+    """``(fb_mean_error, fb_max_error)`` from the tracked arrays: the distance between the two
+    passes over the frames valid in both (the last frame, the backward seed, excluded)."""
     diff = np.linalg.norm(cf - cb, axis=2)
     valid = (sf == 1) & (sb == 1)
     if valid.shape[0] > 1:
@@ -414,21 +471,33 @@ def _migrate_v1_result(arrays):
             if values.size:
                 mean[point] = float(values.mean())
                 maximum[point] = float(values.max())
-    migrated["fb_mean_error"] = mean
-    migrated["fb_max_error"] = maximum
-    return migrated
+    return mean, maximum
+
 
 def _validate_result_semantics(arrays, features):
-    """Reject revived tracks and inconsistent seeds; derive FB summaries from raw evidence."""
+    """Reject revived tracks and inconsistent seeds; derive FB summaries from raw evidence.
+
+    A point's *own* track (its valid entries that were not recovered) must be cumulative:
+    only entries marked as recovered may be valid after it ended."""
     cf, sf = arrays["coords_fw"], arrays["status_fw"]
     cb, sb = arrays["coords_bw"], arrays["status_bw"]
     if not np.array_equal(features, cf[0]):
         raise ValueError("Reference points do not match tracked reference coordinates.")
     if not np.array_equal(cb[-1], cf[-1]):
         raise ValueError("Backward seeds must match forward endpoints.")
-    if not sf[0].all() or np.any(np.diff(sf.astype(int), axis=0) > 0):
+    recovered = {}
+    for suffix, status in (("fw", sf), ("bw", sb)):
+        marks = arrays.get(f"recovered_{suffix}")
+        marks = np.zeros(status.shape, dtype=bool) if marks is None else marks.astype(bool)
+        if (marks & (status == 0)).any():
+            raise ValueError("Recovered entries must be valid.")
+        recovered[suffix] = marks
+    own_fw = (sf == 1) & ~recovered["fw"]
+    own_bw = (sb == 1) & ~recovered["bw"]
+    if not own_fw[0].all() or np.any(np.diff(own_fw.astype(int), axis=0) > 0):
         raise ValueError("Forward statuses must be cumulative from valid reference seeds.")
-    if np.any(np.diff(sb.astype(int), axis=0) < 0) or np.any(sb[-1] > sf[-1]):
+    if (np.any(np.diff(own_bw.astype(int), axis=0) < 0) or recovered["bw"][-1].any()
+            or np.any(sb[-1] > sf[-1])):
         raise ValueError("Backward statuses must be cumulative from valid forward endpoints.")
     for name in ("err_fw", "err_bw", "fb_mean_error", "fb_max_error"):
         if (arrays[name] < 0).any():
@@ -437,6 +506,4 @@ def _validate_result_semantics(arrays, features):
         if not np.array_equal(xy[1:][status[1:] == 0], xy[:-1][status[1:] == 0]):
             raise ValueError("Failed tracks must retain their last valid coordinates.")
     # Summaries are derived, not authoritative serialized inputs.
-    derived = _migrate_v1_result(arrays)
-    arrays["fb_mean_error"] = derived["fb_mean_error"]
-    arrays["fb_max_error"] = derived["fb_max_error"]
+    arrays["fb_mean_error"], arrays["fb_max_error"] = _fb_summaries(cf, cb, sf, sb)

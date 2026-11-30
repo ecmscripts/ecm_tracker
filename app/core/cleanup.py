@@ -19,8 +19,9 @@ BAND_METRICS = {
     "fb_max": "fb_max",
     "distance": "max_step",
     "min_eigenvalue": "min_eigenvalue",
+    "recovered": "recovered_count",
 }
-COUNT_BANDS = ("fw_failures", "bw_failures")
+COUNT_BANDS = ("fw_failures", "bw_failures", "recovered")
 # The filters that keep only complete tracks: valid on every frame of the range in both passes.
 COMPLETE_TRACK_FILTERS = {"fw_failures": 0, "bw_failures": 0}
 
@@ -32,9 +33,10 @@ class Metrics:
 
     n_frames: int
     n_points: int
-    # Frames a point is invalid in each pass. A lost point stays lost, so this counts the frames
-    # from where it was lost to the end of the pass; the backward pass only starts points that
-    # survived the forward one (the others count every frame).
+    # Frames a point is invalid in each pass. Without recovery a lost point stays lost, so this
+    # counts the frames from where it was lost to the end of the pass; with it, the frames the
+    # point could not be found on. The backward pass only starts points that are valid on the
+    # last frame (the others count every frame).
     fail_count_fw: np.ndarray  # (P,) int
     fail_count_bw: np.ndarray  # (P,) int
     max_err_fw: np.ndarray  # (P,) float
@@ -46,6 +48,9 @@ class Metrics:
     left_roi: np.ndarray  # (P,) bool
     error_kind: str = "photometric"
     min_eigenvalue: Optional[np.ndarray] = None
+    # (P,) int: forward frames on which the point was found again after it had been lost
+    # (TrackerResult.recovered_fw); all zero for a result tracked without recovery.
+    recovered_count: Optional[np.ndarray] = None
 
     def __post_init__(self):
         for name, value in vars(self).items():
@@ -79,6 +84,7 @@ class Thresholds:
     fb_max: BandFilter = field(default_factory=BandFilter)
     distance: BandFilter = field(default_factory=BandFilter)
     min_eigenvalue: BandFilter = field(default_factory=lambda: BandFilter(hi=0.0, cap=BAND_CAP))
+    recovered: BandFilter = field(default_factory=BandFilter)
     drop_left_image: bool = False
     drop_left_roi: bool = False
 
@@ -154,6 +160,7 @@ def compute_metrics(
         left_roi=left_roi,
         error_kind=result.error_kind,
         min_eigenvalue=eigen,
+        recovered_count=result.recovered_fw.sum(axis=0).astype(int),
     )
 
 
@@ -177,6 +184,8 @@ def build_mask(metrics: Metrics, thr: Thresholds) -> np.ndarray:
                 keep &= metrics.min_eigenvalue >= band.hi
             continue
         values = getattr(metrics, metric_attr)
+        if values is None:
+            continue  # metrics built without it (nothing was recovered)
         keep &= values <= band.hi
     if thr.drop_left_image:
         keep &= ~metrics.left_image

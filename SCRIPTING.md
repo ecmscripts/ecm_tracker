@@ -83,6 +83,13 @@ session.set_seeds(points) / add_seed(x, y) / add_seeds(points) / remove_seeds(in
 # tracking
 session.track(win_size=31, max_level=3)   # forward + backward pyramidal LK
 session.clear_tracking()
+# try settings on a few points first: the same tracker on the same frames, nothing is changed
+# (with recover=True a full run finds more than a preview: there every point has its neighbours)
+probes = session.probe_points(24)         # seed indices: spread out, plus the result's worst points
+preview = session.preview_track(probes, method="dic", subset_radius=12)  # a TrackerResult of them
+preview.status_fw[-1].mean()              # share still valid on the last frame
+preview.loss_reason_fw, preview.lost_at() # why (a trackers.LOSS_REASONS code) and on which cut
+                                          # frame each point's own track ended (-1: it did not)
 
 # cleanup (each keyword enables one filter; undo with undo_cleanup())
 session.cleanup(fb_mean=0.5, fb_max=2.0, fw_failures=0, distance=15, drop_left_image=True, drop_left_roi=True)
@@ -95,8 +102,11 @@ session.coords()          # (frames, points, 2), row 0 = reference frame
 session.valid()           # (frames, points) bool
 session.point_ids()       # column of each point in the full result
 session.metrics()         # per-point FB error, failure counts, max step, ...
+session.recovered()       # (frames, points) bool: valid positions found again after a loss
 session.exportable_mask() # active points valid on every frame (what exports write)
 session.export_npy(path) / session.export_csv(path)
+session.export_npy(path, complete_only=False)  # every active point; NaN (CSV: empty cells) where
+                                               # it has no valid position, plus `valid` in the bundle
 
 # full-field strain: a local deformation gradient F fitted at every point and frame to the
 # points within `radius` px of it in the reference frame (None = 2.5 x the point spacing)
@@ -150,6 +160,12 @@ session.set_tracking_params(win_size=31)  # update the selected algorithm's para
 session.track(method="lk", win_size=31)   # select, update and track in one call
 session.track(method="lk", reference=0)   # LK against the pass's first frame (no drift);
                                           # 2 = previous frame (incremental, the default)
+# "lk_affine" and "dic" can look for lost points again (off by default): on every later frame,
+# from where a point's tracked neighbours say it is, accepted only if it matches its own
+# reference window. A point hidden for a few frames then comes back; valid() is no longer
+# cumulative, and recovered() marks what was found that way. Needs the fixed reference.
+session.track(method="lk_affine", recover=True)
+session.cleanup(recovered=0)              # drop the points that needed it (or allow up to N frames)
 # "lk_affine" and "dic" share large jobs among worker processes. The result is the same with
 # any number, so this is a preference of the machine (not recorded, not saved in projects).
 session.set_tracking_workers(4)           # 0 = automatic (half the CPU cores, at most 8), 1 = none
@@ -196,6 +212,11 @@ Rules the kernel enforces (the same ones the GUI enforces):
   raises `SessionError` (e.g. `track()` without seeds).
 * `cleanup()` and `remove_points()` only ever *remove* points from the active set. Each one can
   be undone with `undo_cleanup()`.
+* A lost point stays lost: `valid()` is cumulative along a track. The one exception is tracking
+  with `recover=True`, where a point can be invalid on some frames and valid again later
+  (`recovered()` marks those positions). Positions where `valid()` is False are frozen at the
+  last valid one and are never measurements.
+* `preview_track()` and `probe_points()` are reads: they change nothing and are not recorded.
 * Long commands report progress (a cancellable dialog in the GUI, a one-line counter
   headless). Cancelling raises `OperationCancelled`.
 

@@ -22,7 +22,20 @@ import cv2
 import numpy as np
 
 from app.core.trackers import icgn
-from app.core.trackers.base import FIXED, INCREMENTAL, Param, TrackingAlgorithm, register
+from app.core.trackers.base import (
+    FIXED,
+    INCREMENTAL,
+    LEFT_IMAGE,
+    LOST,
+    LOW_SCORE,
+    NOT_CONVERGED,
+    WEAK_TEXTURE,
+    Matcher,
+    Param,
+    TrackingAlgorithm,
+    recover_param,
+    register,
+)
 
 BILINEAR, SPLINE = 0, 1
 
@@ -43,7 +56,10 @@ def predict(prev_gray, cur_gray, points, predictor: dict):
 
 class _AffineLkPass:
     """One pass: per point the reference window (centre pixel, intensity statistics, inverse
-    Hessian) and the shape (2x2 linear part) of its current warp."""
+    Hessian) and the shape (2x2 linear part) of its current warp.
+
+    After every call ``loss_reasons`` / ``loss_scores`` say why the points that call failed
+    were lost (see :data:`app.core.trackers.base.Step`)."""
 
     def __init__(self, params: dict):
         self.radius = params["win_size"] // 2
@@ -75,6 +91,8 @@ class _AffineLkPass:
         # (previous frame, current frame, predicted, found) of the points _trackable returns,
         # left by AffineLucasKanade.prepare_steps for the next call.
         self.shared_prediction = None
+        self.loss_reasons = None
+        self.loss_scores = None
 
     # ---- state ------------------------------------------------------------------
     def _start(self, gray, pts, alive) -> None:
@@ -86,7 +104,11 @@ class _AffineLkPass:
         self.f_norm = np.zeros(p)
         self.h_inv = np.zeros((p, 6, 6))
         self.shape = np.tile(np.eye(2), (p, 1, 1))  # linear part of the current warp
+        # Deformation from the pass's first frame to the frame a point's window was cut from
+        # (the identity unless the reference is updated): shape @ base is the total.
+        self.base = np.tile(np.eye(2), (p, 1, 1))
         self.usable = np.zeros(p, dtype=bool)
+        self.reason = np.full(p, LOST, dtype=np.uint8)  # why a point is not usable
         self._set_references(gray, pts, np.flatnonzero(alive))
 
     def _set_references(self, gray, pts, idx) -> None:
@@ -97,9 +119,11 @@ class _AffineLkPass:
         fits = ((centres[:, 0] >= low) & (centres[:, 0] < self.width - low)
                 & (centres[:, 1] >= low) & (centres[:, 1] < self.height - low))
         self.usable[idx] = False
+        self.reason[idx[~fits]] = LEFT_IMAGE
         idx, centres = idx[fits], centres[fits]
         self.center[idx] = centres
         self.offset[idx] = pts[idx] - centres
+        self.base[idx] = np.einsum("pij,pjk->pik", self.shape[idx], self.base[idx])
         self.shape[idx] = np.eye(2)
         for start in range(0, idx.size, self.batch):
             rows = idx[start:start + self.batch]
@@ -116,6 +140,14 @@ class _AffineLkPass:
             self.f_mean[rows] = mean
             self.f_norm[rows] = norm
             self.usable[rows] = ok
+            self.reason[rows[~ok]] = WEAK_TEXTURE
+
+    def shapes(self):
+        """(P, 2, 2) deformation gradient of every point from the pass's first frame to the
+        current one (None before the first call)."""
+        if self.center is None:
+            return None
+        return np.einsum("pij,pjk->pik", self.shape, self.base)
 
     def _min_eigenvalue(self, hessian):
         """OpenCV's texture measure from the translation block of the Hessians: the smaller
@@ -155,6 +187,9 @@ class _AffineLkPass:
         next_pts = prev_pts.copy()
         status = np.zeros(p, dtype=np.uint8)
         err = np.full(p, np.inf)
+        # A point that was not usable any more fails for the reason that made it so.
+        reasons = np.where(np.asarray(alive, dtype=bool) & ~self.usable, self.reason, 0).astype(np.uint8)
+        scores = np.full(p, np.nan)
         if idx.size:
             predicted, found = self._predict(prev_gray, cur_gray, prev_pts, idx)
             predicted = predicted.astype(np.float64)
@@ -164,23 +199,38 @@ class _AffineLkPass:
             image = icgn.spline_coefficients(cur_gray) if self.spline else icgn.pixels(cur_gray)
         for start in range(0, idx.size, self.batch):
             rows = idx[start:start + self.batch]
-            warp, lost, zncc = self._refine(image, rows, self._initial_warp(rows, guess[start:start + self.batch]))
+            warp, why, zncc = self._refine(
+                image, rows, self._initial_warp(rows, guess[start:start + self.batch]))
+            # A window can also leave the image because the refinement ran away with it: the
+            # point itself left only if it was at the border before.
+            ran_away = (why == LEFT_IMAGE) & ~icgn.near_border(
+                prev_pts[rows], self.width, self.height, 2.0 * self.radius + 2.0)
+            why[ran_away] = NOT_CONVERGED
+            lost = why != 0
             ok = ~lost & (zncc >= self.min_correlation)
             next_pts[rows] = self._positions(rows, warp)
             status[rows[ok]] = 1
             err[rows[ok]] = np.maximum(0.0, 1.0 - zncc[ok])
             self.shape[rows] = warp[:, :, :2]
             self.usable[rows[~ok]] = False
+            reasons[rows] = np.where(ok, 0, np.where(lost, why, LOW_SCORE))
+            scores[rows[~ok & ~lost]] = zncc[~ok & ~lost]
+            self.reason[rows[~ok]] = reasons[rows[~ok]]
 
         tracked = np.flatnonzero(status)
         if self.reference == INCREMENTAL and tracked.size:
             self._set_references(cur_gray, next_pts, tracked)
+        self.loss_reasons, self.loss_scores = reasons, scores
         return next_pts, status, err
 
     # ---- IC-GN ----------------------------------------------------------------------
     def _initial_warp(self, rows, guess):
         """(k, 2, 3) window warps with the current shape, translated so each point is at ``guess``."""
-        shape = self.shape[rows]
+        return self._warp(rows, guess, self.shape[rows])
+
+    def _warp(self, rows, guess, shape):
+        """(k, 2, 3) window warps with linear part ``shape``, translated so each point is at
+        ``guess``."""
         t = guess - self.center[rows] - np.einsum("pij,pj->pi", shape, self.offset[rows])
         return np.concatenate([shape, t[:, :, None]], axis=2)
 
@@ -199,26 +249,35 @@ class _AffineLkPass:
         sample = icgn.sample_spline if self.spline else icgn.sample_bilinear
         return sample(image, self.width, xs, ys), inside
 
-    def _refine(self, image, rows, warp):
+    def _refine(self, image, rows, warp, min_start_score: float = -1.0):
         """IC-GN on the SSD, or with ``normalize`` the ZNSSD, criterion.
 
-        Returns the warps, which points were lost (the window left the image or the update
-        degenerated) and the ZNCC evaluated at the returned, fully updated warp.
+        Returns the warps, why each point was lost (0: it was not; else its window left the
+        image, the current window is flat, or the update degenerated) and the ZNCC evaluated
+        at the returned, fully updated warp. With ``min_start_score`` above -1 a point whose
+        ZNCC at the given warp is lower is given up at once (a matcher's cheap test of a guess).
         """
         f, fx, fy = self._gather(rows)
         f0 = f - self.f_mean[rows, None].astype(np.float32)
         f_norm = self.f_norm[rows]
-        lost = np.zeros(len(rows), dtype=bool)
+        why = np.zeros(len(rows), dtype=np.uint8)
         zncc = np.full(len(rows), -1.0)
         active = np.arange(len(rows))
-        for _ in range(self.max_iter):
+        for iteration in range(self.max_iter):
             if not active.size:
                 break
-            g, usable = self._sample(image, rows[active], warp[active])
+            g, inside = self._sample(image, rows[active], warp[active])
             g0 = g - g.mean(axis=1, keepdims=True)
             g_norm = np.sqrt(np.einsum("pn,pn->p", g0, g0, dtype=np.float64))
-            usable &= g_norm > icgn.EPS
+            textured = g_norm > icgn.EPS
+            usable = inside & textured
             g_norm = np.where(usable, g_norm, 1.0)
+            poor = np.zeros(active.size, dtype=bool)
+            if iteration == 0 and min_start_score > -1.0:
+                start = np.einsum("pn,pn->p", f0[active], g0, dtype=np.float64) / (
+                    f_norm[active] * g_norm)
+                poor = usable & ~(start >= min_start_score)
+                usable &= ~poor
             if self.normalize:
                 residual = f0[active] - (f_norm[active] / g_norm).astype(np.float32)[:, None] * g0
             else:
@@ -228,26 +287,67 @@ class _AffineLkPass:
             dp = -np.einsum("pij,pj->pi", self.h_inv[rows[active]], gradient.astype(np.float64))
             inverse, invertible = icgn.inverse_delta(dp)
             usable &= invertible
-            lost[active[~usable]] = True
+            why[active[~usable]] = NOT_CONVERGED
+            why[active[poor | (inside & ~textured)]] = LOW_SCORE
+            why[active[~inside]] = LEFT_IMAGE
             moved = active[usable]
             warp[moved] = icgn.compose(warp[moved], inverse[usable])
             done = usable & (icgn.step_size(dp, self.radius) < self.epsilon)
             active = active[usable & ~done]
         # Even the final permitted update can leave the image or spoil a good match.
         # Acceptance and reported error must describe the coordinates we actually return.
-        lost |= ~np.isfinite(warp).all(axis=(1, 2))
-        active = np.flatnonzero(~lost)
+        why[(why == 0) & ~np.isfinite(warp).all(axis=(1, 2))] = NOT_CONVERGED
+        active = np.flatnonzero(why == 0)
         if active.size:
-            g, usable = self._sample(image, rows[active], warp[active])
+            g, inside = self._sample(image, rows[active], warp[active])
             g0 = g - g.mean(axis=1, keepdims=True)
             g_norm = np.sqrt(np.einsum("pn,pn->p", g0, g0, dtype=np.float64))
-            usable &= g_norm > icgn.EPS
+            usable = inside & (g_norm > icgn.EPS)
             score = np.einsum("pn,pn->p", f0[active], g0, dtype=np.float64) / (
                 f_norm[active] * np.where(usable, g_norm, 1.0))
             usable &= np.isfinite(score)
-            lost[active[~usable]] = True
+            why[active[~usable]] = LOW_SCORE
+            why[active[~inside]] = LEFT_IMAGE
             zncc[active[usable]] = np.clip(score[usable], -1.0, 1.0)
-        return warp, lost, zncc
+        return warp, why, zncc
+
+
+class _AffineLkMatcher(Matcher):
+    """Matches points against their windows on one fixed frame, each from a given guess: the
+    refinement and the acceptance of :class:`_AffineLkPass`, without its frame-to-frame state."""
+
+    def __init__(self, params: dict, gray, points):
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        self._pass = _AffineLkPass(params)
+        self._pass._start(gray, points, np.ones(len(points), dtype=bool))
+        self.usable = self._pass.usable.copy()
+        self.usable.setflags(write=False)
+
+    def match(self, gray, rows, positions, shapes, min_start_score: float = -1.0):
+        state = self._pass
+        rows = np.asarray(rows, dtype=np.intp).reshape(-1)
+        found = np.array(positions, dtype=np.float64).reshape(-1, 2)
+        out_shapes = np.array(shapes, dtype=np.float64).reshape(-1, 2, 2)
+        ok = np.zeros(len(rows), dtype=bool)
+        err = np.full(len(rows), np.inf)
+        if not rows.size:
+            return found, ok, err, out_shapes
+        image = icgn.spline_coefficients(gray) if state.spline else icgn.pixels(gray)
+        for start in range(0, rows.size, state.batch):
+            part = np.arange(start, min(rows.size, start + state.batch))
+            # A window that cannot be matched has no Hessian: it would "converge" where it is.
+            part = part[self.usable[rows[part]]]
+            if not part.size:
+                continue
+            batch = rows[part]
+            warp, why, zncc = state._refine(
+                image, batch, state._warp(batch, found[part], out_shapes[part]), min_start_score)
+            good = (why == 0) & (zncc >= state.min_correlation)
+            found[part[good]] = state._positions(batch, warp)[good]
+            out_shapes[part[good]] = warp[good][:, :, :2]
+            err[part[good]] = np.maximum(0.0, 1.0 - zncc[good])
+            ok[part[good]] = True
+        return found, ok, err, out_shapes
 
 
 class AffineLucasKanade(TrackingAlgorithm):
@@ -284,6 +384,7 @@ class AffineLucasKanade(TrackingAlgorithm):
               help="Refinement stops when an update moves the window by less than this."),
         Param("min_eig_threshold", 1e-4, "minEigThreshold", 0.0, 1.0, step=0.0001, decimals=6,
               help="Windows with less texture are not tracked (OpenCV's minimum-eigenvalue scale)."),
+        recover_param(),
     )
 
     def error_kind(self, params: dict) -> str:
@@ -294,6 +395,12 @@ class AffineLucasKanade(TrackingAlgorithm):
 
     def start_pass(self, params: dict):
         return _AffineLkPass(self.checked(params))
+
+    def start_recovery(self, params: dict, gray, points):
+        params = self.checked(params)
+        if not params["recover"] or params["reference"] != FIXED:
+            return None
+        return _AffineLkMatcher(params, gray, points)
 
     def prepare_steps(self, steps, prev_gray, cur_gray, points, alive) -> None:
         """Predict the points of all chunks with one pyramidal-LK call. OpenCV builds the

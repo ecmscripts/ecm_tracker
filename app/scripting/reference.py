@@ -16,10 +16,11 @@ SECTIONS = [
     ("Intensity normalization", ["set_normalization", "clear_normalization", "normalization_lut"]),
     ("Seed points", ["detect_corners", "detect_grid", "set_seeds", "add_seed", "add_seeds",
                      "remove_seeds", "clear_seeds"]),
-    ("Tracking", ["track", "clear_tracking"]),
+    ("Tracking", ["track", "clear_tracking", "probe_points", "preview_track"]),
     ("Cleanup", ["cleanup", "cleanup_mask", "remove_points", "apply_keep_mask", "undo_cleanup",
                  "metrics"]),
-    ("Results", ["coords", "valid", "point_ids", "frame_indices", "exportable_mask", "strain"]),
+    ("Results", ["coords", "valid", "recovered", "point_ids", "frame_indices", "exportable_mask",
+                 "strain"]),
     ("Projects", ["save_project", "open_project", "save_project_copy"]),
     ("Several analyses (the workspace)", [
         "add_analyses", "open_analysis", "switch_analysis", "close_analysis", "save_analysis",

@@ -19,11 +19,13 @@ _MAD_TO_SIGMA = 1.4826
 
 @dataclass(frozen=True)
 class FrameQuality:
-    """Per cut frame: how many active points are still valid, and their median FB error."""
+    """Per cut frame: how many active points are valid, and their median FB error."""
 
     n_active: int
     n_valid: np.ndarray  # (N,) int, active points forward-valid at each frame
     fb_median: np.ndarray  # (N,) float, median forward-backward distance (NaN: no information)
+    # (N,) int, how many of n_valid were found again after being lost (None: not counted)
+    n_recovered: Optional[np.ndarray] = None
 
     @property
     def valid_fraction(self) -> np.ndarray:
@@ -53,7 +55,9 @@ def frame_quality(result: TrackerResult, active: Optional[np.ndarray]) -> FrameQ
     rows = both.any(axis=1)
     if rows.any():
         fb_median[rows] = np.nanmedian(distance[rows], axis=1)
-    return FrameQuality(n_active=int(active.sum()), n_valid=n_valid, fb_median=fb_median)
+    n_recovered = (result.recovered_fw & active).sum(axis=1)
+    return FrameQuality(n_active=int(active.sum()), n_valid=n_valid, fb_median=fb_median,
+                        n_recovered=n_recovered)
 
 
 def displacement(result: TrackerResult, cut: int) -> np.ndarray:

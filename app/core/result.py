@@ -4,6 +4,8 @@ from copy import deepcopy
 
 import numpy as np
 
+from app.core.trackers.base import LOSS_REASONS, LOST, NO_SEED, TRACKED
+
 
 @dataclass(frozen=True)
 class TrackerResult:
@@ -35,6 +37,24 @@ class TrackerResult:
     tracking_params: dict = field(default_factory=dict)
     # Id of the producing app.core.trackers algorithm; results predating the registry are LK.
     tracking_method: str = "lk"
+
+    # (N, P) bool: entries that were found again after the point's own track had ended (see
+    # app.core.recovery). They are valid (status 1) like any tracked entry; with them a point's
+    # validity is not cumulative: it can be invalid on some frames and valid again later.
+    # None (a result tracked without recovery, or an older file) reads as "none".
+    recovered_fw: np.ndarray = None
+    recovered_bw: np.ndarray = None
+    # (P,) uint8: why each point's own track ended in that pass, a trackers.LOSS_REASONS code
+    # (0 = it never did). None (an older file) is derived from the statuses, without a reason.
+    loss_reason_fw: np.ndarray = None
+    loss_reason_bw: np.ndarray = None
+    # (P,) float32: the match score (e.g. the ZNCC) that was not good enough; NaN = none.
+    loss_score_fw: np.ndarray = None
+    loss_score_bw: np.ndarray = None
+    # (N, P, 2, 2) float32 or None: each point's local deformation gradient from the reference
+    # frame, where the run recorded it (tracking.track(record_shapes=True)); NaN = unknown.
+    # Only kept in memory: it is not written to tracker or project files.
+    shape_fw: np.ndarray = None
 
     def __post_init__(self) -> None:
         """Validate all aligned-array invariants and enforce the immutability contract."""
@@ -95,6 +115,7 @@ class TrackerResult:
         for name in ("err_fw", "err_bw", "fb_mean_error", "fb_max_error"):
             if np.isnan(raw_arrays[name].astype(np.float64, copy=False)).any() or (raw_arrays[name] < 0).any():
                 raise ValueError(f"{name} cannot contain NaN or negative values")
+        self._own_diagnostics(n, p, raw_arrays)
 
         arrays = {
             name: np.array(raw_arrays[name], dtype=dtype, copy=True)
@@ -115,9 +136,84 @@ class TrackerResult:
             value.setflags(write=False)
             object.__setattr__(self, name, value)
 
+    def _own_diagnostics(self, n: int, p: int, raw_arrays: dict) -> None:
+        """Validate, complete and own the optional arrays (recovered entries, loss reasons)."""
+        def owned(name, array, dtype):
+            array = np.array(array, dtype=dtype, copy=True)
+            array.setflags(write=False)
+            object.__setattr__(self, name, array)
+            return array
+
+        chains = {}
+        for suffix in ("fw", "bw"):
+            status = raw_arrays[f"status_{suffix}"].astype(bool)
+            recovered = getattr(self, f"recovered_{suffix}")
+            if recovered is None:
+                recovered = np.zeros((n, p), dtype=bool)
+            else:
+                recovered = np.asarray(recovered)
+                if recovered.shape != (n, p):
+                    raise ValueError(f"recovered_{suffix} has shape {recovered.shape}; expected {(n, p)}")
+                if recovered.dtype != np.bool_ and not np.isin(recovered, (0, 1)).all():
+                    raise ValueError(f"recovered_{suffix} must be boolean")
+                recovered = recovered.astype(bool)
+                if (recovered & ~status).any():
+                    raise ValueError(f"recovered_{suffix} marks entries that are not valid")
+            owned(f"recovered_{suffix}", recovered, bool)
+            chains[suffix] = status & ~recovered  # what the point's own track covers
+
+        # A point's own track runs from the pass's first frame: the reference frame forward,
+        # the last frame backward.
+        seeds = {"fw": chains["fw"][0], "bw": chains["bw"][-1]}
+        for suffix in ("fw", "bw"):
+            reason = getattr(self, f"loss_reason_{suffix}")
+            if reason is None:
+                reason = np.where(chains[suffix].all(axis=0), TRACKED,
+                                  np.where(seeds[suffix], LOST, NO_SEED))
+            else:
+                reason = np.asarray(reason)
+                if reason.shape != (p,):
+                    raise ValueError(f"loss_reason_{suffix} has shape {reason.shape}; expected {(p,)}")
+                if not np.isin(reason, list(LOSS_REASONS)).all():
+                    raise ValueError(f"loss_reason_{suffix} contains unknown reason codes")
+            owned(f"loss_reason_{suffix}", reason, np.uint8)
+            score = getattr(self, f"loss_score_{suffix}")
+            if score is None:
+                score = np.full(p, np.nan, dtype=np.float32)
+            else:
+                score = np.asarray(score)
+                if score.shape != (p,):
+                    raise ValueError(f"loss_score_{suffix} has shape {score.shape}; expected {(p,)}")
+            owned(f"loss_score_{suffix}", score, np.float32)
+
+        if self.shape_fw is not None:
+            shapes = np.asarray(self.shape_fw)
+            if shapes.shape != (n, p, 2, 2):
+                raise ValueError(f"shape_fw has shape {shapes.shape}; expected {(n, p, 2, 2)}")
+            owned("shape_fw", shapes, np.float32)
+
     @property
     def n_frames(self) -> int:
         return self.coords_fw.shape[0]
+
+    @property
+    def has_recovered(self) -> bool:
+        """Whether any entry of either pass was found again after its point was lost."""
+        return bool(self.recovered_fw.any() or self.recovered_bw.any())
+
+    def lost_at(self, backward: bool = False) -> np.ndarray:
+        """``(P,)`` cut index of the first frame each point's own track does not cover in the
+        forward pass (``backward``: the last such frame, the first the backward pass misses on
+        its way from the last frame to the reference); -1 where the track is complete."""
+        if backward:
+            chain = (self.status_bw.astype(bool) & ~self.recovered_bw)[::-1]
+        else:
+            chain = self.status_fw.astype(bool) & ~self.recovered_fw
+        missing = ~chain
+        first = np.where(missing.any(axis=0), missing.argmax(axis=0), -1)
+        if backward:
+            first = np.where(first >= 0, self.n_frames - 1 - first, -1)
+        return first
 
     @property
     def n_points(self) -> int:

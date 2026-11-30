@@ -7,16 +7,22 @@ An algorithm that declares ``parallel = True`` has its points split into fixed-s
 (:data:`CHUNK_POINTS`), each tracked by its own step. The chunks are independent, so they can be
 spread over worker processes (:mod:`app.core.track_workers`); because the chunk layout never
 depends on the number of workers, the result is the same with one process or many.
+
+An algorithm that offers it (``start_recovery``, the ``recover`` parameter) has the points each
+pass lost looked for again afterwards, from where their tracked neighbours are
+(:mod:`app.core.recovery`). That runs in this process on the pass's complete arrays, so it does
+not depend on the number of workers either.
 """
 import os
 import warnings
-from typing import Callable, List, Optional
+from typing import Callable, List, NamedTuple, Optional
 
 import numpy as np
 
 from app.core import trackers
 from app.core.image_sequence import ImageSequence
 from app.core.result import TrackerResult
+from app.core.trackers.base import LOSS_REASONS, LOST, NO_SEED
 from app.core.trackers.lk import DEFAULT_LK  # noqa: F401  (re-exported for existing callers)
 
 ProgressCb = Callable[[int, int], bool]  # (done, total) -> cancel?
@@ -35,11 +41,23 @@ def default_workers() -> int:
     return max(1, min(MAX_AUTO_WORKERS, (os.cpu_count() or 1) // 2))
 
 
+class PassArrays(NamedTuple):
+    """What one pass found for a set of points, in *pass order* (row 0 = the pass's first
+    frame): the reference frame for the forward pass, the last frame for the backward one."""
+
+    coords: np.ndarray  # (n, P, 2) float32
+    status: np.ndarray  # (n, P) uint8
+    err: np.ndarray  # (n, P) float32
+    loss_reason: np.ndarray  # (P,) uint8, a trackers.LOSS_REASONS code (0 = never lost)
+    loss_score: np.ndarray  # (P,) float32, the score that was not good enough (NaN = none)
+    shapes: Optional[np.ndarray] = None  # (n, P, 2, 2) float32 when recorded (NaN = unknown)
+
+
 class _Lane:
     """One chunk of points through one pass. Results are stored at the *position within the
     pass's frame order* (index 0 = the seed frame)."""
 
-    def __init__(self, n: int, seed_pts, step, seed_valid=None):
+    def __init__(self, n: int, seed_pts, step, seed_valid=None, record_shapes: bool = False):
         p = len(seed_pts)
         self.step = step
         self.coords = np.zeros((n, p, 2), dtype=np.float32)
@@ -54,11 +72,19 @@ class _Lane:
         self.status[0] = self.alive.astype(np.uint8)
         self.err[0, ~self.alive] = np.inf
         self.prev_pts = np.asarray(seed_pts).reshape(-1, 2).astype(np.float32)
+        # Why each point's track ended (0: it has not), and the score that was not enough.
+        self.loss_reason = np.where(self.alive, 0, NO_SEED).astype(np.uint8)
+        self.loss_score = np.full(p, np.nan, dtype=np.float32)
+        self.shapes = None
+        if record_shapes:
+            self.shapes = np.full((n, p, 2, 2), np.nan, dtype=np.float32)
+            self.shapes[0, self.alive] = np.eye(2, dtype=np.float32)
 
     def advance(self, i: int, prev_gray, cur_gray) -> None:
         """Run the algorithm's step (see trackers.Step) for the transition into position ``i``."""
         coords, alive = self.coords, self.alive
         p = len(alive)
+        was_alive = alive.copy()
         nxt, st, er = self.step(prev_gray, cur_gray, self.prev_pts, alive.copy())
         # A step's status describes only this one frame-to-frame transition. A point that has
         # already been lost must never become valid again: its returned location is undefined and
@@ -90,6 +116,33 @@ class _Lane:
         self.status[i] = alive.astype(np.uint8)
         self.err[i] = step_err
         self.prev_pts = next_pts
+        self._note_losses(was_alive & ~alive)
+        if self.shapes is not None and alive.any():
+            shapes = getattr(self.step, "shapes", None)
+            shapes = shapes() if callable(shapes) else None
+            if shapes is not None and np.shape(shapes) == (p, 2, 2):
+                self.shapes[i, alive] = np.asarray(shapes, dtype=np.float32)[alive]
+
+    def _note_losses(self, lost: np.ndarray) -> None:
+        """Remember why the points ``lost`` in the last step ended, as far as the step says."""
+        if not lost.any():
+            return
+        p = len(lost)
+        self.loss_reason[lost] = LOST
+        reasons = getattr(self.step, "loss_reasons", None)
+        if reasons is not None and np.shape(reasons) == (p,):
+            reasons = np.asarray(reasons)
+            known = lost & np.isin(reasons, [code for code in LOSS_REASONS if code])
+            self.loss_reason[known] = reasons[known]
+        scores = getattr(self.step, "loss_scores", None)
+        if scores is not None and np.shape(scores) == (p,):
+            scores = np.asarray(scores, dtype=np.float32)
+            known = lost & np.isfinite(scores)
+            self.loss_score[known] = scores[known]
+
+    def arrays(self) -> PassArrays:
+        return PassArrays(self.coords, self.status, self.err, self.loss_reason, self.loss_score,
+                          self.shapes)
 
 
 def _track_pass(get_gray, frame_order, lanes: List[_Lane], progress, total, done0,
@@ -113,41 +166,79 @@ def _track_pass(get_gray, frame_order, lanes: List[_Lane], progress, total, done
     return done
 
 
-def track_chunks(get_gray, reference_index: int, last_index: int, seed_chunks, algorithm,
-                 params: dict, progress: Optional[ProgressCb] = None):
-    """Track each array of ``seed_chunks`` with its own step of ``algorithm``: forward
-    (reference -> last), then backward seeded from the forward pass's last-frame positions.
+def track_pass(get_gray, frame_order, seed_chunks, valid_chunks, algorithm, params: dict,
+               progress: Optional[ProgressCb] = None, *, total: Optional[int] = None,
+               done0: int = 0, record_shapes: bool = False) -> Optional[List[PassArrays]]:
+    """One pass along ``frame_order`` (global frame indices): each array of ``seed_chunks``
+    (positions on ``frame_order[0]``) tracked with its own step of ``algorithm``.
+    ``valid_chunks`` gives, per chunk, which seeds are valid (None: all); the others stay
+    invalid throughout.
 
-    Returns, per chunk, ``(coords_fw, status_fw, err_fw, coords_bw, status_bw, err_bw)`` in cut
-    order (row 0 = the reference frame), or None if ``progress(done, total)`` asked to cancel.
+    Returns one :class:`PassArrays` per chunk, or None if ``progress(done, total)`` asked to
+    cancel; ``done`` counts the frame transitions from ``done0``, ``total`` defaults to the
+    transitions of this pass.
     """
-    n = last_index - reference_index + 1
-    total = 2 * (n - 1)
+    n = len(frame_order)
+    if total is None:
+        total = n - 1
     # One chunk needs no sharing; the hook never changes a result, so skipping it is safe.
     prepare = getattr(algorithm, "prepare_steps", None) if len(seed_chunks) > 1 else None
-    forward = [_Lane(n, seeds, algorithm.start_pass(params)) for seeds in seed_chunks]
-    done = _track_pass(get_gray, list(range(reference_index, last_index + 1)), forward,
-                       progress, total, 0, prepare)
-    if done is None:
+    if valid_chunks is None:
+        valid_chunks = [None] * len(seed_chunks)
+    lanes = [_Lane(n, seeds, algorithm.start_pass(params), seed_valid=valid,
+                   record_shapes=record_shapes)
+             for seeds, valid in zip(seed_chunks, valid_chunks)]
+    if _track_pass(get_gray, list(frame_order), lanes, progress, total, done0, prepare) is None:
         return None
-    # Backward pass: seed from forward's last-frame positions, walk last -> reference. A point
-    # that did not survive the complete forward pass has no trustworthy last-frame seed: keep it
-    # invalid throughout the backward pass so FB metrics cannot be rescued by garbage.
-    backward = [
-        _Lane(n, lane.coords[n - 1], algorithm.start_pass(params),
-              seed_valid=lane.status[n - 1].astype(bool))
-        for lane in forward
-    ]
-    done = _track_pass(get_gray, list(range(last_index, reference_index - 1, -1)), backward,
-                       progress, total, done, prepare)
-    if done is None:
+    return [lane.arrays() for lane in lanes]
+
+
+def track_chunks(get_gray, reference_index: int, last_index: int, seed_chunks, algorithm,
+                 params: dict, progress: Optional[ProgressCb] = None, *,
+                 record_shapes: bool = False):
+    """Both passes for each array of ``seed_chunks``, without a recovery in between: forward
+    (reference -> last), then backward seeded from the forward pass's last-frame positions.
+
+    Returns, per chunk, ``(forward, backward)``, two :class:`PassArrays` each in its own pass
+    order, or None if ``progress(done, total)`` asked to cancel.
+    """
+    steps = last_index - reference_index
+    total = 2 * steps
+    forward = track_pass(get_gray, range(reference_index, last_index + 1), seed_chunks, None,
+                         algorithm, params, progress, total=total, record_shapes=record_shapes)
+    if forward is None:
         return None
-    # Reindex backward arrays from pass order (last..reference) to cut order (reference..last).
-    return [
-        (fw.coords, fw.status, fw.err, bw.coords[::-1].copy(), bw.status[::-1].copy(),
-         bw.err[::-1].copy())
-        for fw, bw in zip(forward, backward)
-    ]
+    backward = track_pass(get_gray, range(last_index, reference_index - 1, -1),
+                          *backward_seeds(forward), algorithm, params, progress,
+                          total=total, done0=steps)
+    if backward is None:
+        return None
+    return list(zip(forward, backward))
+
+
+def backward_seeds(forward: List[PassArrays]):
+    """``(seed_chunks, valid_chunks)`` of the backward pass: the forward pass's last-frame
+    positions. A point that is not valid there has no trustworthy seed: it stays invalid
+    throughout the backward pass, so FB metrics cannot be rescued by garbage."""
+    return ([part.coords[-1] for part in forward],
+            [part.status[-1].astype(bool) for part in forward])
+
+
+def _merge(parts: List[PassArrays]) -> PassArrays:
+    """The chunks of a pass side by side (writable arrays: a recovery fills them in)."""
+    if len(parts) == 1:
+        return parts[0]
+    shapes = None
+    if all(part.shapes is not None for part in parts):
+        shapes = np.concatenate([part.shapes for part in parts], axis=1)
+    return PassArrays(
+        np.concatenate([part.coords for part in parts], axis=1),
+        np.concatenate([part.status for part in parts], axis=1),
+        np.concatenate([part.err for part in parts], axis=1),
+        np.concatenate([part.loss_reason for part in parts]),
+        np.concatenate([part.loss_score for part in parts]),
+        shapes,
+    )
 
 
 def _compute_fb_errors(coords_fw, coords_bw, status_fw, status_bw):
@@ -187,6 +278,113 @@ def _process_count(workers: int, n_chunks: int, n_frames: int, n_points: int) ->
     return count
 
 
+class _Run:
+    """One tracking run: where its frames come from, and how its passes are computed (worker
+    processes while they work, else this process)."""
+
+    def __init__(self, sequence, normalized, reference_index, last_index, algorithm, params,
+                 processes, record_shapes):
+        self.sequence = sequence
+        self.normalized = normalized
+        self.get_gray = sequence.load_gray if normalized is None else normalized.load_gray
+        self.reference_index = reference_index
+        self.last_index = last_index
+        self.algorithm = algorithm
+        self.params = params
+        self.processes = processes
+        self.record_shapes = record_shapes
+
+    def _in_workers(self, call):
+        """``call(track_workers)`` while worker processes are in use; None once they are not
+        (the caller then tracks here: the chunks are the same, so is the result)."""
+        if self.processes < 2:
+            return None
+        from app.core import track_workers  # deferred: only parallel runs need it
+
+        try:
+            return call(track_workers), True
+        except track_workers.WorkersUnavailable as exc:
+            warnings.warn(f"Tracking without worker processes: {exc}", RuntimeWarning, stacklevel=4)
+            self.processes = 1
+            return None
+
+    def both_passes(self, chunks, progress):
+        """Forward and backward without a recovery: per chunk ``(forward, backward)``."""
+        done = self._in_workers(lambda workers: workers.track_chunks(
+            self.sequence, self.reference_index, self.last_index, chunks, self.algorithm,
+            self.params, progress, self.processes, normalized=self.normalized))
+        if done is not None:
+            return done[0]
+        return track_chunks(self.get_gray, self.reference_index, self.last_index, chunks,
+                            self.algorithm, self.params, progress,
+                            record_shapes=self.record_shapes)
+
+    def one_pass(self, frame_order, chunks, valid, progress, total, done0, record_shapes=False):
+        done = self._in_workers(lambda workers: workers.track_pass(
+            self.sequence, list(frame_order), chunks, valid, self.algorithm, self.params,
+            progress, self.processes, normalized=self.normalized, total=total, done0=done0))
+        if done is not None:
+            return done[0]
+        return track_pass(self.get_gray, frame_order, chunks, valid, self.algorithm,
+                          self.params, progress, total=total, done0=done0,
+                          record_shapes=record_shapes)
+
+
+def _recovering_run(run: _Run, seed_pts, chunks, matcher, progress_cb, n):
+    """Forward pass, recovery, backward pass, recovery. Returns ``(forward, backward,
+    recovered_fw, recovered_bw)`` with the passes merged and in pass order, or None if cancelled.
+
+    Progress stays ``(done, total)`` with ``total = 2 * (n - 1)``: each pass and each recovery
+    is ``n - 1`` half steps.
+    """
+    from app.core import recovery  # deferred: needs scipy
+
+    steps = n - 1
+    total = 2 * steps
+    algorithm, params = run.algorithm, run.params
+    gate = recovery.gate_for(algorithm.window_size(params))
+
+    def halves(offset):
+        """A progress callback counting half steps from ``offset`` half steps."""
+        if progress_cb is None:
+            return None
+        return lambda done, _total=None: progress_cb((offset + done) // 2, total)
+
+    def recover(frame_order, arrays, matcher, offset):
+        report = halves(offset)
+        return recovery.recover(
+            run.get_gray, list(frame_order), arrays.coords, arrays.status, arrays.err, matcher,
+            gate, None if report is None else (lambda row: report(row - 1)), arrays.shapes)
+
+    forward_order = range(run.reference_index, run.last_index + 1)
+    parts = run.one_pass(forward_order, chunks, None, halves(0), steps, 0, run.record_shapes)
+    if parts is None:
+        return None
+    forward = _merge(parts)
+    recovered_fw = recover(forward_order, forward, matcher, steps)
+    if recovered_fw is None:
+        return None
+
+    backward_order = range(run.last_index, run.reference_index - 1, -1)
+    seeds, valid = forward.coords[-1], forward.status[-1].astype(bool)
+    seed_chunks = _seed_chunks(seeds, algorithm)
+    valid_chunks = _seed_chunks(valid, algorithm)
+    parts = run.one_pass(backward_order, seed_chunks, valid_chunks, halves(2 * steps), steps, 0)
+    if parts is None:
+        return None
+    backward = _merge(parts)
+    recovered_bw = np.zeros_like(recovered_fw)
+    if valid.any():
+        matcher = algorithm.start_recovery(params, run.get_gray(run.last_index), seeds)
+        if matcher is not None:
+            recovered_bw = recover(backward_order, backward, matcher, 3 * steps)
+            if recovered_bw is None:
+                return None
+    if progress_cb is not None and progress_cb(total, total):
+        return None
+    return forward, backward, recovered_fw, recovered_bw
+
+
 def track(
     sequence: ImageSequence,
     reference_index: int,
@@ -198,6 +396,7 @@ def track(
     method: str = trackers.DEFAULT_METHOD,
     workers: int = 1,
     normalized=None,
+    record_shapes: bool = False,
 ) -> Optional[TrackerResult]:
     """Track seed_pts forward (reference->last) then backward (last->reference, seeded from
     the forward result's last-frame positions) with the registered algorithm `method`, using
@@ -208,6 +407,15 @@ def track(
 
     ``normalized`` is a :class:`~app.core.normalization.NormalizedFrames` view of ``sequence``:
     the tracker then reads its intensity-normalized frames instead of the original ones.
+
+    With an algorithm's ``recover`` parameter the points each pass lost are looked for again
+    (:mod:`app.core.recovery`); the result's ``recovered_fw`` / ``recovered_bw`` mark what was
+    found that way. Validity is then no longer cumulative: a point can be invalid on some
+    frames and valid again later.
+
+    ``record_shapes`` keeps every point's local deformation gradient per frame of the forward
+    pass (``result.shape_fw``, as far as the algorithm estimates one). It is meant for a few
+    points (a preview): the run then stays in this process.
 
     coords_bw is reindexed so coords_bw[t] aligns with coords_fw[t] (cut 0 = reference).
     """
@@ -220,49 +428,47 @@ def track(
     if normalized is not None and normalized.sequence is not sequence:
         raise ValueError("The normalized frames belong to another image sequence")
     get_gray = sequence.load_gray if normalized is None else normalized.load_gray
-    h, w = get_gray(reference_index).shape[:2]
+    reference_gray = get_gray(reference_index)
+    h, w = reference_gray.shape[:2]
     if np.any(seed_pts < 0) or np.any(seed_pts[:, 0] >= w) or np.any(seed_pts[:, 1] >= h):
         raise ValueError("Tracking seeds must be inside the reference image")
     n = last_index - reference_index + 1
     chunks = _seed_chunks(seed_pts, algorithm)
-    processes = _process_count(workers, len(chunks), n, len(seed_pts))
-
-    parts = None
+    processes = 1 if record_shapes else _process_count(workers, len(chunks), n, len(seed_pts))
     if processes > 1:
         from app.core import track_workers  # deferred: only parallel runs need it
 
         if not track_workers.supports(sequence, algorithm):
             processes = 1
-    if processes > 1:
-        try:
-            parts = track_workers.track_chunks(
-                sequence, reference_index, last_index, chunks, algorithm, params,
-                progress_cb, processes, normalized=normalized)
-        except track_workers.WorkersUnavailable as exc:
-            # The chunks are the same either way, so tracking here gives the identical result.
-            warnings.warn(f"Tracking without worker processes: {exc}",
-                          RuntimeWarning, stacklevel=2)
-        else:
-            if parts is None:
-                return None
-    if parts is None:
-        parts = track_chunks(get_gray, reference_index, last_index, chunks,
-                             algorithm, params, progress_cb)
+    run = _Run(sequence, normalized, reference_index, last_index, algorithm, params, processes,
+               bool(record_shapes))
+
+    matcher = algorithm.start_recovery(params, reference_gray, seed_pts) if n > 1 else None
+    if matcher is None:
+        parts = run.both_passes(chunks, progress_cb)
         if parts is None:
             return None
+        forward = _merge([fw for fw, _ in parts])
+        backward = _merge([bw for _, bw in parts])
+        recovered_fw = recovered_bw = None
+    else:
+        done = _recovering_run(run, seed_pts, chunks, matcher, progress_cb, n)
+        if done is None:
+            return None
+        forward, backward, recovered_fw, recovered_bw = done
 
-    coords_fw, status_fw, err_fw, coords_bw, status_bw, err_bw = (
-        arrays[0] if len(arrays) == 1 else np.concatenate(arrays, axis=1)
-        for arrays in zip(*parts)
-    )
-    fb_mean, fb_max = _compute_fb_errors(coords_fw, coords_bw, status_fw, status_bw)
+    # Reindex the backward arrays from pass order (last..reference) to cut order.
+    coords_bw, status_bw, err_bw = (a[::-1].copy() for a in backward[:3])
+    if recovered_bw is not None:
+        recovered_bw = recovered_bw[::-1].copy()
+    fb_mean, fb_max = _compute_fb_errors(forward.coords, coords_bw, forward.status, status_bw)
 
     return TrackerResult(
         reference_index=reference_index,
         last_index=last_index,
-        coords_fw=coords_fw,
-        status_fw=status_fw,
-        err_fw=err_fw,
+        coords_fw=forward.coords,
+        status_fw=forward.status,
+        err_fw=forward.err,
         coords_bw=coords_bw,
         status_bw=status_bw,
         err_bw=err_bw,
@@ -272,4 +478,11 @@ def track(
         error_kind=algorithm.error_kind(params),
         tracking_params=dict(params),
         tracking_method=algorithm.id,
+        recovered_fw=recovered_fw,
+        recovered_bw=recovered_bw,
+        loss_reason_fw=forward.loss_reason,
+        loss_reason_bw=backward.loss_reason,
+        loss_score_fw=forward.loss_score,
+        loss_score_bw=backward.loss_score,
+        shape_fw=forward.shapes,
     )

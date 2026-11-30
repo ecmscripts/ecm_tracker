@@ -26,7 +26,21 @@ import cv2
 import numpy as np
 
 from app.core.trackers import icgn
-from app.core.trackers.base import AUTO, FIXED, INCREMENTAL, Param, TrackingAlgorithm, register
+from app.core.trackers.base import (
+    AUTO,
+    FIXED,
+    INCREMENTAL,
+    LEFT_IMAGE,
+    LOST,
+    LOW_SCORE,
+    NOT_CONVERGED,
+    WEAK_TEXTURE,
+    Matcher,
+    Param,
+    TrackingAlgorithm,
+    recover_param,
+    register,
+)
 
 # Subset pixels refined together: keeps the per-pixel temporaries cache-sized.
 _BATCH_SAMPLES = 1 << 14
@@ -42,7 +56,10 @@ class _DicPass:
     reference subsets were cut from. Whole frames are kept only for the pass's first frame and
     the newest one subsets were cut from (shared by the chunks of a process); points that still
     refer to an older frame get their subsets copied out before it is dropped, so updating
-    references when the ZNCC drops never holds a frame per update."""
+    references when the ZNCC drops never holds a frame per update.
+
+    After every call ``loss_reasons`` / ``loss_scores`` say why the points that call failed
+    were lost (see :data:`app.core.trackers.base.Step`)."""
 
     def __init__(self, params: dict):
         self.radius = params["subset_radius"]
@@ -65,6 +82,8 @@ class _DicPass:
         self._frames = {}  # frame id -> (image, d/dx, d/dy), each flattened float32
         self._next_frame = 0
         self._own = None  # (f, d/dx, d/dy) float32 (points, subset pixels): ref_frame == _OWN
+        self.loss_reasons = None
+        self.loss_scores = None
 
     # ---- state ------------------------------------------------------------------
     def _start(self, gray, pts, alive) -> None:
@@ -78,7 +97,11 @@ class _DicPass:
         self.f_norm = np.zeros(p)
         self.h_inv = np.zeros((p, m, m))
         self.shape = np.zeros((p, 4))  # ux, uy, vx, vy of the current subset warp
+        # Deformation from the pass's first frame to the frame a point's subset was cut from
+        # (the identity unless the reference is updated): the current shape times it is the total.
+        self.base = np.tile(np.eye(2), (p, 1, 1))
         self.usable = np.zeros(p, dtype=bool)
+        self.reason = np.full(p, LOST, dtype=np.uint8)  # why a point is not usable
         self._set_references(gray, pts, np.flatnonzero(alive))
 
     def _set_references(self, gray, pts, idx) -> None:
@@ -91,10 +114,12 @@ class _DicPass:
         fits = ((centres[:, 0] >= low) & (centres[:, 0] < self.width - low)
                 & (centres[:, 1] >= low) & (centres[:, 1] < self.height - low))
         self.usable[idx] = False
+        self.reason[idx[~fits]] = LEFT_IMAGE
         idx, centres = idx[fits], centres[fits]
         self.ref_frame[idx] = frame
         self.center[idx] = centres
         self.offset[idx] = pts[idx] - centres
+        self.base[idx] = np.einsum("pij,pjk->pik", self._linear(self.shape[idx]), self.base[idx])
         self.shape[idx] = 0.0
         for start in range(0, idx.size, self.batch):
             rows = idx[start:start + self.batch]
@@ -110,12 +135,26 @@ class _DicPass:
             self.f_mean[rows] = mean
             self.f_norm[rows] = norm
             self.usable[rows] = ok
+            self.reason[rows[~ok]] = WEAK_TEXTURE
         live = set(np.unique(self.ref_frame[self.usable]).tolist())
         for older in [key for key in self._frames if key in live and key not in (0, frame)]:
             self._keep_subsets(np.flatnonzero(self.usable & (self.ref_frame == older)))
             live.discard(older)
         for stale in [key for key in self._frames if key not in live]:
             del self._frames[stale]
+
+    @staticmethod
+    def _linear(shape):
+        """(k, 2, 2) linear parts of the subset warps with shape parameters ``shape`` (k, 4)."""
+        return np.stack([np.stack([1.0 + shape[:, 0], shape[:, 1]], axis=1),
+                         np.stack([shape[:, 2], 1.0 + shape[:, 3]], axis=1)], axis=1)
+
+    def shapes(self):
+        """(P, 2, 2) deformation gradient of every point from the pass's first frame to the
+        current one (None before the first call)."""
+        if self.center is None:
+            return None
+        return np.einsum("pij,pjk->pik", self._linear(self.shape), self.base)
 
     def _keep_subsets(self, rows) -> None:
         """Copy the reference subsets of points ``rows`` out of their frame (it is dropped)."""
@@ -159,14 +198,24 @@ class _DicPass:
         err = np.full(p, np.inf)
         zncc = np.full(p, -1.0)
         idx = np.flatnonzero(np.asarray(alive, dtype=bool) & self.usable)
+        # A point that was not usable any more fails for the reason that made it so.
+        reasons = np.where(np.asarray(alive, dtype=bool) & ~self.usable, self.reason, 0).astype(np.uint8)
+        scores = np.full(p, np.nan)
         guess = prev_pts[idx]
         if self.search_radius and idx.size:
             guess = guess + self._search(prev_gray, cur_gray, guess)
         image = icgn.spline_coefficients(cur_gray)
         for start in range(0, idx.size, self.batch):
             rows = idx[start:start + self.batch]
-            warp, ok, score = self._refine(image, rows, self._initial_warp(rows, guess[start:start + self.batch]))
-            ok &= score >= self.min_zncc
+            warp, why, score = self._refine(
+                image, rows, self._initial_warp(rows, guess[start:start + self.batch]))
+            # A subset can also leave the image because the refinement ran away with it: the
+            # point itself left only if it was at the border before.
+            ran_away = (why == LEFT_IMAGE) & ~icgn.near_border(
+                prev_pts[rows], self.width, self.height, 2.0 * self.radius + 2.0)
+            why[ran_away] = NOT_CONVERGED
+            converged = why == 0
+            ok = converged & (score >= self.min_zncc)
             next_pts[rows] = self._positions(rows, warp)
             status[rows[ok]] = 1
             err[rows[ok]] = np.maximum(0.0, 1.0 - score[ok])
@@ -175,6 +224,9 @@ class _DicPass:
                 [warp[:, 0, 0] - 1.0, warp[:, 0, 1], warp[:, 1, 0], warp[:, 1, 1] - 1.0], axis=1
             )
             self.usable[rows[~ok]] = False
+            reasons[rows] = np.where(ok, 0, np.where(converged, LOW_SCORE, why))
+            scores[rows[converged & ~ok]] = score[converged & ~ok]
+            self.reason[rows[~ok]] = reasons[rows[~ok]]
 
         tracked = np.flatnonzero(status)
         if self.reference == INCREMENTAL:
@@ -185,6 +237,7 @@ class _DicPass:
             update = tracked[:0]
         if update.size:
             self._set_references(cur_gray, next_pts, update)
+        self.loss_reasons, self.loss_scores = reasons, scores
         return next_pts, status, err
 
     def _search(self, prev_gray, cur_gray, pts):
@@ -210,8 +263,12 @@ class _DicPass:
     # ---- IC-GN ----------------------------------------------------------------------
     def _initial_warp(self, rows, guess):
         """(k, 2, 3) subset warps with the current shape, translated so each point is at ``guess``."""
-        shape = self.shape[rows]
-        a00, a01, a10, a11 = 1.0 + shape[:, 0], shape[:, 1], shape[:, 2], 1.0 + shape[:, 3]
+        return self._warp(rows, guess, self._linear(self.shape[rows]))
+
+    def _warp(self, rows, guess, linear):
+        """(k, 2, 3) subset warps with linear part ``linear`` (k, 2, 2), translated so each
+        point is at ``guess``."""
+        a00, a01, a10, a11 = linear[:, 0, 0], linear[:, 0, 1], linear[:, 1, 0], linear[:, 1, 1]
         d = self.offset[rows]
         c = self.center[rows]
         u = guess[:, 0] - c[:, 0] - a00 * d[:, 0] - a01 * d[:, 1]
@@ -229,41 +286,91 @@ class _DicPass:
                   & (ys.min(axis=1) >= 1.0) & (ys.max(axis=1) <= self.height - 3.0))
         return icgn.sample_spline(image, self.width, xs, ys), inside
 
-    def _refine(self, image, rows, warp):
-        """IC-GN on the ZNSSD criterion. Returns (warp, converged, ZNCC; -1 if not converged).
+    def _refine(self, image, rows, warp, min_start_score: float = -1.0):
+        """IC-GN on the ZNSSD criterion. Returns (warp, why, ZNCC): ``why`` is 0 for a converged
+        point, else why it was lost (its subset left the image, the current subset is flat, or
+        the iteration did not converge); the ZNCC is -1 where it did not converge.
 
         The ZNCC is that of the last iteration, whose update moved the subset by less than the
         tolerance. Per-pixel arithmetic is float32; the 6x6 solve and the warps are float64.
+        With ``min_start_score`` above -1 a point whose ZNCC at the given warp is lower is given
+        up at once (a matcher's cheap test of a guess).
         """
         f, fx, fy = self._gather(rows)
         f -= self.f_mean[rows, None]
         k = len(rows)
-        converged = np.zeros(k, dtype=bool)
+        why = np.full(k, NOT_CONVERGED, dtype=np.uint8)
         zncc = np.full(k, -1.0)
         active = np.arange(k)
-        for _ in range(self.max_iter):
+        for iteration in range(self.max_iter):
             if not active.size:
                 break
             g, inside = self._warped_subset(image, rows[active], warp[active])
             g -= g.mean(axis=1, keepdims=True)
             g_norm = np.sqrt(np.einsum("pn,pn->p", g, g, dtype=np.float64))
-            usable = inside & (g_norm > _EPS)
+            textured = g_norm > _EPS
+            usable = inside & textured
             g_norm = np.where(usable, g_norm, 1.0)
             f_norm = self.f_norm[rows[active]]
             score = np.einsum("pn,pn->p", f[active], g, dtype=np.float64) / (f_norm * g_norm)
+            poor = np.zeros(active.size, dtype=bool)
+            if iteration == 0 and min_start_score > -1.0:
+                poor = usable & ~(score >= min_start_score)
+                usable &= ~poor
             residual = f[active] - (f_norm / g_norm).astype(np.float32)[:, None] * g
             rx, ry = fx[active] * residual, fy[active] * residual
             gradient = icgn.gradient(rx, ry, self.dx32, self.dy32, self.affine)
             dp = -np.einsum("pij,pj->pi", self.h_inv[rows[active]], gradient.astype(np.float64))
             inverse, invertible = icgn.inverse_delta(dp)
             usable &= invertible
+            why[active[poor | (inside & ~textured)]] = LOW_SCORE
+            why[active[~inside]] = LEFT_IMAGE
             moved = active[usable]
             warp[moved] = icgn.compose(warp[moved], inverse[usable])
             done = usable & (icgn.step_size(dp, self.radius) < self.tolerance)
-            converged[active[done]] = True
+            why[active[done]] = 0
             zncc[active[done]] = score[done]
             active = active[usable & ~done]
-        return warp, converged, zncc
+        return warp, why, zncc
+
+
+class _DicMatcher(Matcher):
+    """Matches points against their subsets on one fixed frame, each from a given guess: the
+    refinement and the acceptance of :class:`_DicPass`, without its frame-to-frame state."""
+
+    def __init__(self, params: dict, gray, points):
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        self._pass = _DicPass(params)
+        self._pass._start(gray, points, np.ones(len(points), dtype=bool))
+        self.usable = self._pass.usable.copy()
+        self.usable.setflags(write=False)
+
+    def match(self, gray, rows, positions, shapes, min_start_score: float = -1.0):
+        state = self._pass
+        rows = np.asarray(rows, dtype=np.intp).reshape(-1)
+        found = np.array(positions, dtype=np.float64).reshape(-1, 2)
+        out_shapes = np.array(shapes, dtype=np.float64).reshape(-1, 2, 2)
+        ok = np.zeros(len(rows), dtype=bool)
+        err = np.full(len(rows), np.inf)
+        if not rows.size:
+            return found, ok, err, out_shapes
+        linear = out_shapes if state.affine else np.tile(np.eye(2), (len(rows), 1, 1))
+        image = icgn.spline_coefficients(gray)
+        for start in range(0, rows.size, state.batch):
+            part = np.arange(start, min(rows.size, start + state.batch))
+            # A subset that cannot be matched has no Hessian: it would "converge" where it is.
+            part = part[self.usable[rows[part]]]
+            if not part.size:
+                continue
+            batch = rows[part]
+            warp, why, score = state._refine(
+                image, batch, state._warp(batch, found[part], linear[part]), min_start_score)
+            good = (why == 0) & (score >= state.min_zncc)
+            found[part[good]] = state._positions(batch, warp)[good]
+            out_shapes[part[good]] = warp[good][:, :, :2]
+            err[part[good]] = np.maximum(0.0, 1.0 - score[good])
+            ok[part[good]] = True
+        return found, ok, err, out_shapes
 
 
 class DigitalImageCorrelation(TrackingAlgorithm):
@@ -296,6 +403,7 @@ class DigitalImageCorrelation(TrackingAlgorithm):
         Param("max_iter", 30, "max iterations", 1, 500),
         Param("tolerance", 0.001, "convergence (px)", 0.000001, 1.0, step=0.0001, decimals=6,
               help="IC-GN stops when an update moves the subset by less than this."),
+        recover_param(),
     )
 
     def error_kind(self, params: dict) -> str:
@@ -306,6 +414,12 @@ class DigitalImageCorrelation(TrackingAlgorithm):
 
     def start_pass(self, params: dict):
         return _DicPass(self.checked(params))
+
+    def start_recovery(self, params: dict, gray, points):
+        params = self.checked(params)
+        if not params["recover"] or params["reference"] != FIXED:
+            return None
+        return _DicMatcher(params, gray, points)
 
 
 register(DigitalImageCorrelation())

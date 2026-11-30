@@ -611,9 +611,11 @@ class CanvasView(QWidget):
     def _draw_tracked(self, painter: QPainter) -> None:
         """Draw the current frame's tracked points: optional motion trails and displacement
         arrows, then the markers. Markers are green, or colored by a per-point quantity (Display
-        dialog); during a cleanup preview kept points are green and points to drop red. Removed
-        points and points no longer validly tracked are not drawn. With a strain color mode the
-        area between the points can be filled too (also while the markers are hidden)."""
+        dialog); during a cleanup preview kept points are green and points to drop red. A point
+        that was found again on this frame after it had been lost (see app.core.recovery) is a
+        ring instead of a dot. Removed points and points without a valid position on this frame
+        are not drawn. With a strain color mode the area between the points can be filled too
+        (also while the markers are hidden)."""
         state = self._state
         result = state.result
         if result is None or not state.current_in_range:
@@ -638,12 +640,18 @@ class CanvasView(QWidget):
         groups = self._point_groups(np.flatnonzero(visible), cut)
         transform = self._transform
 
-        # Validity is cumulative, so a point valid now was valid at every earlier frame too.
+        # Without recovery validity is cumulative: a point valid now was valid at every earlier
+        # frame. A recovered point may have been invalid before; its position is frozen there,
+        # so a full trail runs straight across the gap, and the step from the previous frame is
+        # only drawn where that frame is valid too.
         trail = display["trail"]
         if trail != "none" and cut > 0:
             frames = [cut - 1, cut] if trail == "previous" else _trail_frames(cut)
+            before = result.status_fw[cut - 1].astype(bool)
             layer = LineLayer(self.width(), self.height(), self.devicePixelRatioF())
             for rgb, points, _ in groups:
+                if trail == "previous":
+                    points = points[before[points]]
                 if points.size:
                     path = coords[frames][:, points].transpose(1, 0, 2)  # (points, frames, 2)
                     layer.polylines(to_screen(transform, path), rgb)
@@ -678,16 +686,24 @@ class CanvasView(QWidget):
                                             self.image_to_screen(x + half, y + half)))
 
         ring = QColor(255, 255, 255, round(210 * opacity))
+        found_again = result.recovered_fw[cut]
         for rgb, points, on_ramp in groups:
             if not points.size:
                 continue
             color = QColor(*rgb)
             color.setAlpha(alpha)
+            tracked, recovered = points[~found_again[points]], points[found_again[points]]
             # A light ring keeps ramp colors legible on dark image regions.
             painter.setPen(QPen(ring if on_ramp else color, 1))
             painter.setBrush(QBrush(color))
-            for x, y in to_screen(transform, coords[cut, points]):
+            for x, y in to_screen(transform, coords[cut, tracked]):
                 painter.drawEllipse(QPointF(float(x), float(y)), radius, radius)
+            if recovered.size:
+                # Found again on this frame: a ring in the point's color, not a filled dot.
+                painter.setPen(QPen(color, 1.6))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                for x, y in to_screen(transform, coords[cut, recovered]):
+                    painter.drawEllipse(QPointF(float(x), float(y)), radius + 0.5, radius + 0.5)
         if self._preview_keep_mask is None and display["color_by"] != "uniform":
             self._draw_color_legend(painter, display["color_by"], cut)
 

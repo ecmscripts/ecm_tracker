@@ -29,6 +29,20 @@ ERROR_KINDS = ("photometric", "min_eigenvalue", "unknown")
 # against the previous frame.
 FIXED, AUTO, INCREMENTAL = 0, 1, 2
 
+# Why a point's own track ended in a pass (``TrackerResult.loss_reason_fw`` / ``_bw``).
+# TRACKED: it never did. LOST: the algorithm gives no reason. NO_SEED: the backward pass had no
+# valid position on the last frame to start the point from.
+TRACKED, LOST, LEFT_IMAGE, LOW_SCORE, NOT_CONVERGED, WEAK_TEXTURE, NO_SEED = range(7)
+LOSS_REASONS = {
+    TRACKED: "tracked",
+    LOST: "the tracker lost the point",
+    LEFT_IMAGE: "its window left the image",
+    LOW_SCORE: "the match was too poor",
+    NOT_CONVERGED: "the refinement found no stable match",
+    WEAK_TEXTURE: "its window has too little texture",
+    NO_SEED: "it has no valid position on the last frame to start from",
+}
+
 # Parameter names reserved by Session.track(method=..., progress=..., **params).
 _RESERVED_PARAMS = {"method", "progress"}
 
@@ -36,7 +50,53 @@ _RESERVED_PARAMS = {"method", "progress"}
 #   prev_pts: (P, 2) float32 positions on prev_gray; alive: (P,) bool, False = already lost
 #   next_pts: (P, 2) positions on cur_gray, status: (P,) nonzero = tracked, err: (P,) >= 0.
 #   Any of the three may be None (no positions = every point fails; no err = +inf).
+#
+# A step may be an object that says more about its last call through two optional members:
+#   step.loss_reasons  (P,) uint8: for the points that call failed, why (a LOSS_REASONS code)
+#   step.loss_scores   (P,) float: for those points the match score (e.g. the ZNCC) that was
+#                      not good enough, NaN where there is none
+#   step.shapes()      (P, 2, 2) float: each point's local deformation gradient from the pass's
+#                      first frame to the current one, as far as the algorithm estimates it
 Step = Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray], tuple]
+
+
+class Matcher:
+    """Matches points against the windows of ONE fixed frame, each from a given starting guess
+    (what :meth:`TrackingAlgorithm.start_recovery` returns).
+
+    Unlike a :data:`Step` it keeps nothing from call to call: where a point is on a frame
+    depends only on that frame, the point's reference window and the guess. That is what lets
+    the pipeline find a lost point again from where its neighbours are (see
+    :mod:`app.core.recovery`).
+    """
+
+    #: (P,) bool: the points whose reference window can be matched at all.
+    usable: np.ndarray
+
+    def match(self, gray, rows, positions, shapes, min_start_score: float = -1.0):
+        """Match points ``rows`` (indices into the points the matcher was started with) on
+        ``gray``, starting each at ``positions[k]`` with the window deformed by ``shapes[k]``
+        (2x2, reference -> current).
+
+        Returns ``(positions (k, 2) float64, ok (k,) bool, err (k,) float, shapes (k, 2, 2))``;
+        ``err`` is what the algorithm's step reports for a tracked point (lower is better) and
+        only meaningful where ``ok``. A point whose match at the starting guess already scores
+        below ``min_start_score`` (the algorithm's own score, e.g. the ZNCC) may be given up
+        without refining it. The result of a point must not depend on the other rows."""
+        raise NotImplementedError
+
+
+def recover_param() -> "Param":
+    """The shared ``recover`` parameter of the algorithms that implement
+    :meth:`TrackingAlgorithm.start_recovery`. Off by default, so existing settings, saved
+    trackers and macros reproduce their results."""
+    return Param(
+        "recover", False, "recover lost points", optional=True,
+        help="Look for every lost point again on each later frame, starting from where its "
+             "tracked neighbours say it should be, and accept it only if it matches its "
+             "original window. A point hidden for a few frames (a reflection, a blurred "
+             "frame, a sudden jump) then comes back instead of staying lost. Needs the fixed "
+             "reference window; with another reference nothing is recovered.")
 
 
 @dataclass(frozen=True)
@@ -57,6 +117,9 @@ class Param:
     decimals: Optional[int] = None
     choices: Tuple[Tuple[str, object], ...] = ()
     help: str = ""
+    #: A strict parameter set may leave this one out (its default is then used): for a
+    #: parameter added after complete sets were already written into results and scripts.
+    optional: bool = False
 
     def coerce(self, value):
         """``value`` as this parameter's type; ValueError if it is not acceptable."""
@@ -122,10 +185,12 @@ class TrackingAlgorithm:
     def checked(self, params) -> dict:
         """``params`` coerced to the schema; ValueError if any is missing or invalid (the strict
         check a :meth:`start_pass` typically begins with)."""
-        missing = [param.name for param in self.params if param.name not in params]
+        missing = [param.name for param in self.params
+                   if param.name not in params and not param.optional]
         if missing:
             raise ValueError(f"Missing {self.label or self.id} parameter(s): {', '.join(missing)}")
-        return {param.name: param.coerce(params[param.name]) for param in self.params}
+        return {param.name: param.coerce(params.get(param.name, param.default))
+                for param in self.params}
 
     def error_kind(self, params: dict) -> str:
         """What the step's ``err`` values mean with ``params`` (one of :data:`ERROR_KINDS`)."""
@@ -150,6 +215,13 @@ class TrackingAlgorithm:
         here that is cheaper once for all chunks than once per chunk (e.g. something that
         processes the whole frame) and leave the outcome in the steps. It must not change any
         point's result, and a step must also work when this was not called."""
+
+    def start_recovery(self, params: dict, gray, points) -> Optional["Matcher"]:
+        """A :class:`Matcher` of ``points`` ((P, 2), on ``gray``, a pass's first frame) for
+        finding lost points again, or None when ``params`` do not ask for it or the algorithm
+        cannot match against one fixed frame. It must accept exactly the matches the
+        algorithm's own step would (same criterion, same thresholds)."""
+        return None
 
 
 _registry: Dict[str, TrackingAlgorithm] = {}

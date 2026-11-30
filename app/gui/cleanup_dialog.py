@@ -45,17 +45,25 @@ BAND_LABELS = {
     "fb_max": "FB max error (px)",
     "distance": "Max single step (px)",
     "min_eigenvalue": "Min LK eigenvalue (keep ≥)",
+    "recovered": "Frames recovered",
 }
 BAND_TIPS = {
     "fw_failures": (
         "Frames of the tracked range the point is missing from in the forward pass\n"
         "(reference → last). A lost point stays lost, so this counts the frames from\n"
-        "where it was lost to the end. 0 = tracked through every frame."
+        "where it was lost to the end; with \"recover lost points\" it counts only the\n"
+        "frames the point could not be found on. 0 = valid on every frame."
     ),
     "bw_failures": (
         "The same for the backward pass (last → reference), which starts where the\n"
-        "forward pass ended. A point lost going forward is not tracked back and counts\n"
-        "every frame. 0 = tracked back through every frame."
+        "forward pass ended. A point that is not valid on the last frame is not tracked\n"
+        "back and counts every frame. 0 = valid on every frame."
+    ),
+    "recovered": (
+        "Frames of the forward pass on which the point was found again after it had\n"
+        "been lost (tracking with \"recover lost points\"). Such a position is matched\n"
+        "against the point's own window like any other; 0 keeps only points that were\n"
+        "never lost."
     ),
 }
 # The bands "Suggest" sets: the forward-backward errors are the primary quality signal.
@@ -386,7 +394,10 @@ class CleanupDialog(QDialog):
         applicable = {
             name: ((name not in {"opencv_error", "mean_error"} or metrics.error_kind == "photometric")
                    and (name != "min_eigenvalue" or (metrics.error_kind == "min_eigenvalue"
-                                                     and metrics.min_eigenvalue is not None)))
+                                                     and metrics.min_eigenvalue is not None))
+                   # Only a result with recovered entries has something to filter by them.
+                   and (name != "recovered" or (metrics.recovered_count is not None
+                                                and bool(metrics.recovered_count.any()))))
             for name in BAND_METRICS
         }
         # Data-driven baseline: every band disabled at "keep everything" (an upper band at the
@@ -398,6 +409,8 @@ class CleanupDialog(QDialog):
                 hi = 0.0
             else:
                 values = getattr(metrics, BAND_METRICS[name])
+                if values is None:
+                    values = np.zeros(metrics.n_points)
                 finite = values[np.isfinite(values)]
                 top = float(finite.max()) if finite.size else 0.0
                 hi = float(int(top)) if name in COUNT_BANDS else _ceil(top)

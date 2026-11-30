@@ -232,6 +232,9 @@ class TimelineBar(QWidget):
             valid = int(quality.n_valid[cut])
             share = valid / quality.n_active * 100 if quality.n_active else 0.0
             text += f"\nValid points: {valid} / {quality.n_active} ({share:.0f}%)"
+            recovered = 0 if quality.n_recovered is None else int(quality.n_recovered[cut])
+            if recovered:
+                text += f", {recovered} of them recovered"
             fb = quality.fb_median[cut]
             text += ("\nMedian FB error: no information (last frame)" if cut == len(quality.n_valid) - 1
                      else "\nMedian FB error: —" if not np.isfinite(fb)
@@ -355,6 +358,17 @@ class TimelineBar(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(VALID_COLOR, 1.5))
         painter.drawPolyline(QPolygonF(outline))
+        if quality.n_recovered is not None and quality.n_recovered.any() and quality.n_active:
+            # Dashed: the share that was tracked without being lost. The band between it and
+            # the outline is what recovery found again.
+            own = (quality.n_valid - quality.n_recovered) / quality.n_active
+            own_y = rect.bottom() - own * (rect.height() - 2)
+            dashed = []
+            for x0, x1, y in zip(lefts, rights, own_y):
+                dashed += [QPointF(x0, y), QPointF(x1, y)]
+            pen = QPen(VALID_COLOR, 1, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawPolyline(QPolygonF(dashed))
 
         # Lane 2: median forward-backward error, its own 0..max scale; gaps where it is unknown.
         rect = lanes[1]

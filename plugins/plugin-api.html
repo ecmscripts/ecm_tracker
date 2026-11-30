@@ -137,7 +137,7 @@ state after an event. Request a new snapshot after scientific state changes.
 | frame_indices (N,) | Global image indices; first is reference_index |
 | point_ids (A,) | Original zero-based point columns, stable within this result |
 | coords (N,A,2) | Image pixels, (x,y), x right / y down; origin upper left |
-| valid (N,A) | True = measured/trusted; False = lost track with frozen coordinates |
+| valid (N,A) | True = measured/trusted; False = lost track with frozen coordinates. Check it per frame: with &quot;recover lost points&quot; a point can be invalid on some frames and valid again later |
 | quality (N,A) | Forward per-step quality of the tracking algorithm; ignore the seed row and invalid entries |
 | tracking_method | Id of the producing tracking algorithm (`&quot;lk&quot;` = pyramidal Lucas-Kanade) |
 | tracking_params | Read-only producing algorithm parameters (legacy results may have none) |
