@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="The complete offline guide to ECM Tracker: image tracking, alignment, cleanup, exports, and analysis plugins.">
+<meta name="description" content="The complete offline guide to ECM Tracker: open an image sequence, track it, clean up and export the tracks, and analyze them with the plugins.">
 <title>ECM Tracker — User manual</title>
 <style>
 :root{--ink:#17283d;--muted:#526277;--accent:#2058be;--soft:#edf3fc;--line:#dbe3ee;--paper:#fff;--ground:#f4f6fa;--green:#126645;--amber:#815312;--radius:12px}
@@ -27,74 +27,63 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <aside class="sidebar" aria-label="Manual navigation">
 <p class="toc-label">In this guide</p>
 <nav aria-label="Contents">
-<a href="#workflow"><span>01</span>Quick start &amp; workspace</a>
+<p class="toc-group">Track a sequence</p>
+<a href="#workflow"><span>01</span>Quick start</a>
 <a href="#loading"><span>02</span>Images &amp; frames</a>
-<a href="#pairs"><span>03</span>Image-pair alignment</a>
-<a href="#roi"><span>04</span>Regions &amp; points</a>
-<a href="#track"><span>05</span>Tracking &amp; parameters</a>
-<a href="#cleanup"><span>06</span>Cleanup &amp; undo</a>
-<a href="#display"><span>07</span>Viewing &amp; display</a>
-<a href="#export"><span>08</span>Save, reopen &amp; export</a>
-<p class="toc-group">Analysis tools</p>
-<a href="#affine"><span>09</span>Affine Zone Tool</a>
-<a href="#mts"><span>10</span>MTS Uniaxial</a>
-<a href="#pressure"><span>11</span>Pressure–Strain</a>
+<a href="#roi"><span>03</span>Region &amp; points</a>
+<a href="#track"><span>04</span>Tracking</a>
+<a href="#cleanup"><span>05</span>Check &amp; clean up</a>
+<a href="#export"><span>06</span>Save &amp; export</a>
+<p class="toc-group">Go further</p>
+<a href="#display"><span>07</span>Viewing &amp; local strain</a>
+<a href="#normalize"><span>08</span>Uneven lighting</a>
+<a href="#analyses"><span>09</span>Several experiments</a>
+<p class="toc-group">Special cases &amp; analysis tools</p>
+<a href="#pairs"><span>10</span>Image pairs</a>
+<a href="#affine"><span>11</span>Affine Zone Tool</a>
+<a href="#mts"><span>12</span>MTS Uniaxial</a>
+<a href="#pressure"><span>13</span>Pressure–Strain</a>
 <p class="toc-group">Keep at hand</p>
-<a href="#plugins"><span>12</span>Plugin management</a>
-<a href="#scripting"><span>13</span>Scripting &amp; macros</a>
-<a href="#shortcuts"><span>14</span>Shortcuts &amp; gestures</a>
-<a href="#troubleshooting"><span>15</span>Troubleshooting &amp; terms</a>
+<a href="#plugins"><span>14</span>Plugin management</a>
+<a href="#scripting"><span>15</span>Scripting &amp; macros</a>
+<a href="#shortcuts"><span>16</span>Shortcuts &amp; gestures</a>
+<a href="#troubleshooting"><span>17</span>Troubleshooting &amp; terms</a>
 </nav>
-<p class="sidebar-note">New to the app? Start with the five steps.<br><br>Looking up a setting? Expand the reference panels, then use your browser’s Find command.</p>
+<p class="sidebar-note">New to the app? Sections 01–06 take you from a folder of images to exported tracks.<br><br>Looking up a setting? Expand the reference panels, then use your browser’s Find command.</p>
 </aside>
 <main id="manual">
 <header class="intro">
 <div class="eyebrow">Images → tracks → measurements</div>
 <h1>ECM Tracker<br>User manual</h1>
-<p class="lead">Track features through an image sequence, refine the results, and turn their motion into useful measurements.</p>
-<div class="intro-meta"><span>Core workflow</span><span>Image pairs</span><span>All three analysis plugins</span></div>
-<p class="small">Read the short workflows in order, or jump to a tool. Expand the reference panels for settings and data formats. Screenshots use demonstration data; click any image to inspect it at full resolution.</p>
+<p class="lead">Open a folder of images, track features through it, keep the good tracks and export their coordinates.</p>
+<div class="intro-meta"><span>Track a sequence: 01–06</span><span>Go further: 07–09</span><span>Image pairs &amp; analysis tools: 10–13</span></div>
+<p class="small">Sections 01–06 are the whole everyday workflow, in order. The rest you can read when you need it. Expand the reference panels for settings and data formats. Screenshots use demonstration data; click any image to inspect it at full resolution.</p>
 <div class="actions"><a class="button primary" href="#workflow">Start tracking ↓</a><button class="button js-only" id="expand-all" type="button" aria-expanded="false">Expand all references</button><button class="button js-only" id="print-manual" type="button">Print / save PDF</button></div>
 <noscript><p class="small">Reference panels work without JavaScript. Open the panels you need before finding text or printing.</p></noscript>
 </header>
 <details class="mobile-toc"><summary>Jump to a section</summary><nav aria-label="Compact contents">
-<a href="#workflow">01 · Quick start</a><a href="#loading">02 · Images &amp; frames</a><a href="#pairs">03 · Image pairs</a><a href="#roi">04 · Regions &amp; points</a><a href="#track">05 · Tracking</a><a href="#cleanup">06 · Cleanup</a><a href="#display">07 · Display</a><a href="#export">08 · Save &amp; export</a><a href="#affine">09 · Affine zones</a><a href="#mts">10 · MTS Uniaxial</a><a href="#pressure">11 · Pressure–Strain</a><a href="#plugins">12 · Plugins</a><a href="#scripting">13 · Scripting</a><a href="#shortcuts">14 · Shortcuts</a><a href="#troubleshooting">15 · Troubleshooting</a>
+<a href="#workflow">01 · Quick start</a><a href="#loading">02 · Images &amp; frames</a><a href="#roi">03 · Region &amp; points</a><a href="#track">04 · Tracking</a><a href="#cleanup">05 · Check &amp; clean up</a><a href="#export">06 · Save &amp; export</a><a href="#display">07 · Viewing</a><a href="#normalize">08 · Uneven lighting</a><a href="#analyses">09 · Several experiments</a><a href="#pairs">10 · Image pairs</a><a href="#affine">11 · Affine zones</a><a href="#mts">12 · MTS Uniaxial</a><a href="#pressure">13 · Pressure–Strain</a><a href="#plugins">14 · Plugins</a><a href="#scripting">15 · Scripting</a><a href="#shortcuts">16 · Shortcuts</a><a href="#troubleshooting">17 · Troubleshooting</a>
 </nav></details>
 
 <section id="workflow">
-<h2><span class="num">01</span>Quick start &amp; workspace</h2>
-<p class="section-lead">A complete tracking run in five steps.</p>
+<h2><span class="num">01</span>Quick start</h2>
+<p class="section-lead">From a folder of images to exported tracks in five steps.</p>
 <ol class="steps">
-<li><strong>Open your images.</strong><p>Choose <strong>File → Open Directory…</strong> for a sequence, or <strong>Open Files…</strong> for selected images. You can also drop a folder or images onto the window. Several experiments? See <a href="#analyses">working with several experiments</a>.</p></li>
-<li><strong>Choose the range.</strong><p>On the <strong>timeline</strong> under the image, drag the blue brackets to set <strong>Reference</strong> and <strong>Last</strong> (or type them in the boxes above it). Drag the left bracket, or choose <strong>View → Go to Reference Frame</strong>, to show the starting image.</p></li>
-<li><strong>Choose what to track.</strong><p>Use <strong>ROI → Define → Rectangle</strong> and drag around the specimen. Click <strong>Corners</strong> to find features, or <strong>Grid</strong> to seed regular points.</p></li>
-<li><strong>Run and inspect.</strong><p>Click the blue <strong>Run</strong> button. Scrub or play the timeline: its quality lanes show where tracking degrades. Use <strong>Cleanup</strong> to preview and remove poor tracks.</p></li>
-<li><strong>Save your work, then export.</strong><p><strong>File → Save Project</strong> (<kbd>Ctrl</kbd>+<kbd>S</kbd>) keeps everything in one file you can reopen later. The toolbar’s <strong>Export</strong> dropdown writes coordinates for analysis.</p></li>
+<li><strong>Open your images.</strong><p>Choose <strong>File → Open Directory…</strong> (<kbd>Ctrl</kbd>+<kbd>O</kbd>) and pick the folder that holds the image sequence, or drop the folder onto the window. <a href="#loading">More on opening images</a>.</p></li>
+<li><strong>Choose the frames to track.</strong><p>On the <strong>timeline</strong> under the image, drag the left blue bracket to the first frame to track (<strong>Reference</strong>) and the right one to the last (<strong>Last</strong>). By default the whole sequence is tracked.</p></li>
+<li><strong>Choose what to track.</strong><p>On the reference frame, click <strong>Define → Rectangle</strong> in the toolbar and drag around the specimen. Then click <strong>Corners</strong> to place points on distinct features, or <strong>Grid</strong> for evenly spaced points.</p></li>
+<li><strong>Track and check.</strong><p>Click the blue <strong>Run</strong> button. Step or play through the frames to see that the points follow the material; the lanes under the timeline show where tracking gets worse. <strong>Cleanup</strong> removes poor tracks.</p></li>
+<li><strong>Save, then export.</strong><p><strong>File → Save Project</strong> (<kbd>Ctrl</kbd>+<kbd>S</kbd>) keeps all of it in one file next to your images; opening the folder again brings it back. <strong>Export</strong> in the toolbar writes the coordinates as NumPy or CSV.</p></li>
 </ol>
-<div class="route-grid"><a class="route" href="#pairs"><strong>Two images?</strong>Align the pair before tracking.</a><a class="route" href="#mts"><strong>MTS experiment?</strong>Start in MTS Uniaxial.</a><a class="route" href="#pressure"><strong>Pressure logger?</strong>Add pressure after loading images.</a></div>
-<figure><a href="help-assets/workspace.png"><img src="help-assets/workspace.png" width="3200" height="1700" alt="ECM Tracker showing the toolbar, the left pane with the Analyses list (a search box with sort and filter buttons above it; one tracked analysis with unsaved changes and two experiment folders not opened yet, two of the three with green and yellow quality flags) and the Plugins buttons, a speckle image with an ROI and tracked points, and the frame timeline with its quality lanes underneath."></a><figcaption><strong>Your workspace.</strong> Tools are grouped across the top (in a narrow window the buttons show only their icons, and the groups that still do not fit move into the <strong>More</strong> (») menu at the right end); the open analyses (with their quality flags, search, sort and filter) and the plugin launch buttons sit on the left and the frame timeline under the image. The status bar identifies the current image and tracked range.</figcaption></figure>
-<p>Drag the divider beside the image to resize or collapse the left pane; drag it back to reveal it. Its width is remembered. Launch analysis tools from the pane’s <strong>Plugins</strong> buttons. <strong>Manage plugins…</strong> under them (or the top <strong>Plugins</strong> menu) enables, disables, installs, and removes plugins.</p>
-
-<h3 id="analyses">Working with several experiments</h3>
-<p>Every folder you open becomes an <strong>analysis</strong> in the <strong>Analyses</strong> list at the top of the left pane. Opening another folder adds a new analysis: the current one stays open with all its work, saved or not. Click a row to switch to it. <kbd>Ctrl</kbd>+<kbd>PgDn</kbd> / <kbd>Ctrl</kbd>+<kbd>PgUp</kbd> step through the list.</p>
-<ul>
-<li><strong>Open many at once.</strong> Choose <strong>File → Open Multiple Folders…</strong> (or the panel’s <strong>Open Folders…</strong> button), then the folder that contains your experiment folders. A checklist shows every folder with images up to three levels deep, with its image count and any saved project; tick the ones to open. Opening a folder that has no images of its own shows the same list. You can also drop several folders or project files onto the window.</li>
-<li><strong>Saved work comes back with the folder.</strong> When an experiment folder contains a project (<code>.ecmproj</code>), the folder opens with it: tracking, cleanup, range and settings included. With several projects in one folder, the most recently saved one is used. If that project cannot be opened, you are offered to open the images without it; the project file is left unchanged.</li>
-<li><strong>Light on memory.</strong> A folder in the list is not read until you open it (rows say <em>Not opened</em>). An analysis you leave keeps no images in memory and its tracking data waits on disk; switching back does not check the images again.</li>
-<li><strong>Saving.</strong> A dot on a row marks unsaved changes. <strong>Save Project</strong> saves the active analysis; one that was never saved goes straight into its image folder as <code>&lt;folder name&gt;.ecmproj</code> (a number is added rather than overwriting another file). <strong>Save All</strong> (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd>) saves every analysis with unsaved changes, without switching to them. Right-click a row to save it elsewhere, show its folder, or close it.</li>
-<li><strong>Quality flags.</strong> Mark each measurement as good, questionable or bad: click the dot at the left of a row and choose <strong>green</strong>, <strong>yellow</strong> or <strong>red</strong> (or right-click → <strong>Quality Flag</strong>, or press <kbd>1</kbd>, <kbd>2</kbd>, <kbd>3</kbd> in the list; <kbd>0</kbd> removes the flag). A flag is saved at once, also for a folder you have not opened, in a small file in the image folder (<code>.ecm_tracker.json</code>), so it stays with the images and is not an unsaved change.</li>
-<li><strong>Rename folders.</strong> Select a row and press <kbd>F2</kbd> (or right-click → <strong>Rename Folder…</strong>) to rename its image folder in place; <kbd>Enter</kbd> renames, <kbd>Esc</kbd> cancels. To rename several at once, select them with <kbd>Ctrl</kbd>+click or <kbd>Shift</kbd>+click (a plain click opens a row) and press <kbd>F2</kbd>: the batch rename finds and replaces text (optionally with a regular expression), adds a prefix or suffix, changes the case and numbers the folders with <code>{n}</code>. Its preview shows every new name and marks names that are taken or not allowed before anything changes. The folder is renamed on disk, a project named after it (<code>exp_1.ecmproj</code>) gets the new name too, and every project and open analysis is updated at once: unsaved work, quality flags and the recent list stay as they were. If a file in the folder is in use, nothing is renamed. Quality flags set with <kbd>1</kbd>–<kbd>3</kbd> also apply to every selected row.</li>
-<li><strong>Sort and filter.</strong> The bar above the list searches names and folders. The sort button orders the rows by when they were opened, name, quality flag or progress (<strong>Reverse Order</strong> flips it). The filter button shows only the flags and progress you tick, and keeps <strong>name filters</strong>: words a name must contain (with several checked words, a name needs one of them, or all with <strong>Match all</strong>). Start a word with <code>!</code> to hide names that contain it; <code>*</code> matches anything, e.g. <code>sample*0deg</code>. Filters change only what the list shows; <strong>Show all</strong> under the bar turns them off and keeps your saved words. <kbd>Ctrl</kbd>+<kbd>PgDn</kbd> / <kbd>Ctrl</kbd>+<kbd>PgUp</kbd> follow the list as shown. The sort order and filters are remembered.</li>
-<li><strong>Meta projects: reopen the same set.</strong> <strong>File → Save Meta Project</strong> saves the list of open analyses (and which one is active) as a small <code>.ecmmeta</code> file, by default next to the experiment folders. <strong>File → Open Meta Project…</strong>, <strong>File → Recent Meta Projects</strong> or dropping the file onto the window opens them all again and continues with the analysis you were working on. A meta project only lists the folders: each analysis keeps its work in its own project, so saving a meta project offers to save analyses with unsaved changes first. Analyses that are open but not in the meta project can be closed or kept open. When you quit, the open meta project remembers the active analysis, and asks whether to update its list if you added or closed analyses. Folders that are missing (a disconnected drive) are skipped and stay listed in it; renamed folders are followed.</li>
-<li><strong>Closing.</strong> <strong>File → Close Analysis</strong> (<kbd>Ctrl</kbd>+<kbd>W</kbd>), or <kbd>Delete</kbd> in the list, asks only when that analysis has unsaved changes. Quitting lists every analysis with unsaved changes and can save them all.</li>
-</ul>
-<p class="small">Plugin windows work on the active analysis. Switching works like opening new images for them: zones and other plugin settings that belonged to the previous images are reset. MTS Uniaxial keeps its own project files; reopen the experiment from its window.</p>
+<figure><a href="help-assets/workspace.png"><img src="help-assets/workspace.png" width="3200" height="1700" alt="ECM Tracker after tracking: the toolbar with its groups IMAGE, ROI, DETECT, POINTS, TRACK, VIEW and SCRIPT; the left pane with the Analyses list and the Plugins buttons; a speckle image with green tracked points; and the timeline with play controls, quick-script slots, the Current, Reference and Last boxes and the two quality lanes."></a><figcaption><strong>The main window.</strong> The toolbar runs left to right in the order you work: prepare the image, draw the region, place points, track, view. In a narrow window the buttons show only their icons, and groups that still do not fit move into the <strong>More</strong> (») menu at the right end. Under the image is the timeline; on the left the list of open analyses and the plugin buttons.</figcaption></figure>
+<p>Drag the divider beside the image to resize or collapse the left pane; its width is remembered. The pane’s <strong>Plugins</strong> buttons open the analysis tools (sections <a href="#affine">11</a>–<a href="#pressure">13</a>).</p>
+<div class="route-grid"><a class="route" href="#track"><strong>Points get lost?</strong>Tune or change the tracker.</a><a class="route" href="#normalize"><strong>Flickering light?</strong>Normalize the intensity first.</a><a class="route" href="#analyses"><strong>Many experiments?</strong>Open and compare them together.</a></div>
 </section>
 
 <section id="loading">
 <h2><span class="num">02</span>Images &amp; frames</h2>
-<p><strong>Open Directory…</strong> reads supported images directly inside a folder; <strong>Open Files…</strong> uses your selection. Both sort names numerically, so <code>image_2</code> precedes <code>image_10</code>. Supported extensions are <strong>PNG, JPG/JPEG, BMP, and TIF/TIFF</strong>.</p>
-<p>Ordinary sequences must have matching image dimensions. Color and grayscale images are normalized internally; tracking uses grayscale. For two differently sized images, use <a href="#pairs">Open Image Pair…</a>. MTS uses acquisition-log order instead of filename sorting.</p>
+<p><strong>File → Open Directory…</strong> reads the supported images directly inside a folder; <strong>Open Files…</strong> uses the images you select. Both sort names numerically, so <code>image_2</code> comes before <code>image_10</code>. Supported formats are <strong>PNG, JPG/JPEG, BMP and TIF/TIFF</strong>. You can also drop a folder or images onto the window.</p>
+<p>All images of a sequence must have the same size. Color and grayscale images both work; tracking uses grayscale. A folder you open becomes an <em>analysis</em> in the list on the left; opening another folder adds a second one and keeps the first open (see <a href="#analyses">several experiments</a>). If the folder already holds a saved project, it opens with all its work.</p>
 <h3 id="frames">Choose the tracking range</h3>
 <p>The <strong>timeline</strong> under the image shows every loaded frame. The shaded band between the two blue brackets is the tracked range; the dark playhead is the image you see.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Control</th><th scope="col">Purpose</th></tr></thead><tbody>
@@ -106,63 +95,11 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </tbody></table></div>
 <p>Frame controls use <strong>zero-based indices</strong>: <code>0</code> is the first loaded image. In the status bar, <strong>Frame 1/N</strong> is a human-readable count; <strong>cut 0</strong> means the reference image within the tracked range.</p>
 <div class="callout warning"><span class="callout-label">Changing the range</span>A tracking result belongs to its range, so changing Reference or Last discards it; moving Reference also clears the ROI and seed points (they are defined on the reference image). The app asks before either happens; changing only Last keeps the ROI and seeds.</div>
-<h3 id="normalize">Even out changing light (Normalize Intensity)</h3>
-<p>Lighting that flickers or slowly drifts changes the gray values of the same spot from image to image, and the tracker can take that for motion. <strong>Normalize</strong> in the toolbar (or <strong>Parameters → Normalize Intensity…</strong>) evens it out. <strong>Your images are never changed</strong>, neither on disk nor in memory: the normalization is a handful of settings through which tracking, corner detection and the display read each image. Adjust or remove it at any time.</p>
-<ol>
-<li><strong>Drag a rectangle on the image</strong> over the area whose brightness should stay the same in every image: the specimen, or a part of the background that does not change. Drag inside the rectangle to move it, drag its edges or corners to resize it, or click <strong>Whole image</strong>.</li>
-<li><strong>Pick a method</strong> and watch the image and the two plots: every control previews at once.</li>
-<li><strong>Apply</strong>. Until then it is only a preview; closing the window discards an unapplied change.</li>
-</ol>
-<div class="table-wrap"><table><thead><tr><th scope="col">Method</th><th scope="col">What it matches to the reference image</th><th scope="col">Use it for</th></tr></thead><tbody>
-<tr><td>Brightness (gain)</td><td>The region's mean, by scaling.</td><td>A lamp that flickers or fades.</td></tr>
-<tr><td>Brightness (offset)</td><td>The region's mean, by adding a constant.</td><td>A drifting black level.</td></tr>
-<tr><td>Brightness and contrast</td><td>Mean and spread (gain and offset together).</td><td>A good first choice.</td></tr>
-<tr><td>Percentile range</td><td>A dark and a bright percentile of the region.</td><td>Images with highlights, dust or dead pixels, which lie beyond the percentiles and have no influence.</td></tr>
-<tr><td>Full histogram</td><td>The whole gray-value distribution.</td><td>Changes that are not a straight line (e.g. gamma). The strongest method: it also follows real changes of what the region shows.</td></tr>
-</tbody></table></div>
-<p><strong>Strength</strong> blends from the original (0&nbsp;%) to the full correction (100&nbsp;%). The upper plot shows the region's histogram on the current image, original (gray) and normalized (blue), over the reference image's (filled): when the method works, the blue line lies on the filled shape. The lower plot shows the region's mean brightness and contrast on every image of the tracked range, before and after; click it to go to an image. Hold <strong>Show original</strong> to compare with the untouched image.</p>
-<p>Every image is matched to the <strong>reference image</strong>, which itself is never changed, so the ROI and seed points you defined there stay valid. The settings are saved with the project.</p>
-<div class="callout"><span class="callout-label">Existing tracking results are kept</span>Applying, changing or removing a normalization does not discard tracked points: their coordinates are still valid positions. The window and the status bar tell you when the points were tracked with other settings; press <strong>Run</strong> again to track with the current ones.</div>
-<div class="callout warning"><span class="callout-label">Choose the region with care</span>The methods assume that the region shows the same material in every image. If bright or dark parts move in or out of it (a specimen stretching out of the rectangle, a clamp moving in), that is taken for a lighting change. Prefer a region that keeps its content, and check the lower plot: the normalized lines should be flat, not merely different.</div>
-<h3 id="quality-lanes">Per-frame quality lanes</h3>
-<p>After tracking, two lanes under the timeline summarize the tracked range frame by frame, each on its own scale. <strong>Valid points</strong> is the share of the active points still tracked validly (it can only fall: a lost point stays lost). <strong>Median FB error</strong> is the median distance between where the forward and the backward pass put the points in that frame; the last frame has no value because it seeds the backward pass. A sudden drop or spike shows where tracking degrades. Hover for exact values.</p>
 <details class="reference"><summary>Image validation and intensity conversion</summary><div class="detail-body"><p>Loading validates every image before replacing the sequence; you can cancel the progress dialog. Unreadable files or inconsistent dimensions prevent the new sequence from loading. Keep source images unchanged while working.</p><p>16-bit pixels are mapped to 8-bit by division by 257. Floating-point images in [0, 1] are scaled to [0, 255]; other floating values are clipped to that range. Alpha is discarded. This conversion is for display and tracking; originals are untouched.</p></div></details>
 </section>
 
-<section id="pairs">
-<h2><span class="num">03</span>Image-pair alignment</h2>
-<p class="section-lead">Bring two images into a shared coordinate system before tracking their remaining motion.</p>
-<ol>
-<li>Choose <strong>File → Open Image Pair…</strong> and select the <strong>reference</strong> and <strong>destination</strong> images in that order.</li>
-<li>Drag the destination over the fixed reference. Adjust <strong>Destination opacity</strong> to compare matching features; 50% shows both.</li>
-<li>Choose a deformation mode, adjust alignment, then select <strong>Apply Alignment</strong>. Both images are cropped to the green valid-overlap rectangle.</li>
-<li>Continue with the normal ROI, detection, tracking, and cleanup workflow.</li>
-</ol>
-<figure><a href="help-assets/alignment.png"><img src="help-assets/alignment.png" width="2240" height="1520" loading="lazy" alt="Align Image Pair dialog showing overlaid images, the green valid crop, a yellow pivot, deformation mode, rotation, offsets, and opacity controls."></a><figcaption><strong>Align, then crop.</strong> The green rectangle defines the usable image area. The yellow pivot anchors scale and affine adjustments; the orange handle controls enabled rotation.</figcaption></figure>
-<div class="table-wrap"><table><thead><tr><th scope="col">Control</th><th scope="col">How it works</th></tr></thead><tbody>
-<tr><td>Translation</td><td>Move the destination without changing its shape. Positive X moves right; positive Y moves down.</td></tr>
-<tr><td>Uniform Scale</td><td>Use the scale percentage or square corner handles. Aspect ratio is preserved.</td></tr>
-<tr><td>Affine</td><td>Drag square corner handles to adjust stretch and shear while keeping opposite edges parallel. The scale percentage preserves the current affine proportions.</td></tr>
-<tr><td>Rotation</td><td>Enable the checkbox, then use the angle field or orange round handle. Positive angles rotate clockwise about the destination’s center. Disabling rotation remembers the angle.</td></tr>
-<tr><td>Set Pivot / Clear Pivot</td><td>Translate a feature into place, choose Set Pivot, then click it on the destination. Scaling and affine adjustments hold that point fixed. Clear Pivot restores default anchoring without moving the image.</td></tr>
-<tr><td>X / Y offset</td><td>Enter offsets in pixels, or use arrow keys on the alignment canvas for 1-pixel steps; Shift+arrow gives 10-pixel steps.</td></tr>
-<tr><td>− / + / Fit View</td><td>Zoom out, zoom in, or fit both images. Wheel zoom and Space+drag or right-drag pan also work.</td></tr>
-<tr><td>Reset Alignment</td><td>Clear offsets, deformation presets, rotation, and pivot.</td></tr>
-</tbody></table></div>
-<p>Without a pivot, corner dragging anchors the opposite corner; the scale percentage anchors the center. Each deformation mode remembers its settings. A selected pivot survives mode switches and follows its feature during translation and rotation. Escape cancels pivot picking; zoom and pan remain available.</p>
-<p><strong>Apply Alignment</strong> needs a nonempty valid overlap. Integer-only translation uses exact pixel crops; other transforms resample the original destination once. Source files are never changed.</p>
-<h3>Save or revise an alignment</h3>
-<p><strong>File → Save Pair Setup…</strong> writes an <code>.ecmpair.json</code> file with source references and alignment, even before you seed points. Use <strong>Open Pair Setup…</strong> to restore it. Keep both originals; relative source paths let you move the setup and images together.</p>
-<p><strong>Parameters → Adjust Pair Alignment…</strong> reopens the original images. Cancel or unchanged geometry preserves your work. Applying changed geometry asks before clearing the ROI, points, tracking, and cleanup history. Pivot-only changes preserve tracking. Save the revised setup afterwards; save trackers separately.</p>
-<div class="callout"><span class="callout-label">What the motion means</span>Tracking and coordinate exports measure <strong>residual motion after alignment</strong>. The Affine Zone Tool can restore alignment scale/shear in its analysis; the other plugins analyze residual motion.</div>
-<details class="reference" id="pair-coordinates"><summary>Coordinate recovery and alignment correction</summary><div class="detail-body">
-<p>The cropped image’s upper-left pixel is <code>(0, 0)</code>. To recover an original reference coordinate, add the saved crop origin. To recover an original destination coordinate, add the crop origin to its tracked coordinate and apply the inverse saved destination-to-reference alignment. Subtracting the offset alone is correct only for translation.</p>
-<p>The Affine Zone Tool’s <strong>Include alignment affine maps if present</strong> is on by default. It restores alignment scale/shear in tables, curves, CSV, and the gauge, while excluding alignment translation and rigid rotation. Directions use restored, rotation-aligned axes; gauge arrows are mapped back to the aligned image. Turn it off to inspect residual deformation.</p>
-</div></details>
-</section>
-
 <section id="roi">
-<h2><span class="num">04</span>Regions &amp; feature points</h2>
+<h2><span class="num">03</span>Regions &amp; feature points</h2>
 <p>A <strong>region of interest (ROI)</strong> limits automatic seeding. It is defined on the reference image and stays fixed in image coordinates; it does not follow the material.</p>
 <h3>Draw a region</h3>
 <p>On the reference image, open <strong>ROI → Define</strong>: <strong>Rectangle</strong> draws corner-to-corner; <strong>Circle</strong> draws from center to radius; <strong>N-Gon</strong> accepts left-clicked vertices and a right-click to close, with at least three vertices. Press <kbd>Esc</kbd> to cancel an unfinished region. The shortcuts <kbd>R</kbd>, <kbd>C</kbd>, and <kbd>N</kbd> also jump to Reference before drawing.</p>
@@ -194,11 +131,18 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </section>
 
 <section id="track">
-<h2><span class="num">05</span>Tracking &amp; parameters</h2>
-<p>With at least one seed, click <strong>Track → Run</strong>. The selected tracking algorithm (pyramidal Lucas–Kanade by default, affine Lucas–Kanade, or digital image correlation) follows points from Reference to Last, then tracks backward from Last to Reference. The backward pass checks consistency. <strong>Cancel</strong> stops the run without installing partial results.</p>
-<p>Scrub Current to check that markers follow actual features. A failed point remains invalid for the rest of that pass; a visible marker does not guarantee a fully valid track. <strong>Track → Clear</strong> discards results and cleanup history after confirmation, but keeps the ROI and seeds.</p>
-<p>If the lighting flickers or drifts during the sequence, <a href="#normalize">normalize the intensity</a> before tracking. Plain Lucas–Kanade is the most sensitive to it; affine Lucas–Kanade with normalized windows and digital image correlation tolerate brightness and contrast changes by design.</p>
-<div class="callout warning"><span class="callout-label">Running again</span>A successful rerun replaces the result, resets the active set, and clears cleanup history. Save trackers first if you want to retain the previous result.</div>
+<h2><span class="num">04</span>Tracking</h2>
+<p>With at least one seed point, click <strong>Run</strong> (TRACK group). The tracker follows every point from Reference to Last, then back from Last to Reference; comparing the two passes tells how reliable each track is. A progress window shows the run; <strong>Cancel</strong> stops it and keeps nothing of it.</p>
+<p>Step or play through the frames to check that the markers follow the material. A point that is lost stays lost for the rest of the pass. <strong>Clear</strong> (TRACK group) discards the result and its cleanup history after asking, but keeps the region and seed points.</p>
+<h3 id="algorithm">Choose a tracking method</h3>
+<p><strong>Parameters → Tracker…</strong> selects the method and its settings. The defaults suit most sequences; change them when points get lost or when you need local strain.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Method</th><th scope="col">Use it when</th></tr></thead><tbody>
+<tr><td>Pyramidal Lucas–Kanade <span class="small">(default)</span></td><td>The material moves more than it deforms, and you want results quickly. Fastest; its windows only shift, so strong local stretching makes it less precise.</td></tr>
+<tr><td>Affine Lucas–Kanade</td><td>The specimen stretches, shears or rotates noticeably, or you want <a href="#display">local strain maps</a>. Each window deforms with the material. Slower, and ignores brightness changes.</td></tr>
+<tr><td>Digital image correlation (DIC)</td><td>The same cases as affine Lucas–Kanade, with the most precise sub-pixel positions on speckle patterns. The slowest method.</td></tr>
+</tbody></table></div>
+<p>If the lighting flickers or drifts during the sequence, <a href="#normalize">normalize the intensity</a> before tracking. Plain Lucas–Kanade is the most sensitive to it.</p>
+<div class="callout warning"><span class="callout-label">Running again</span>A new run replaces the result, brings back every point and clears the cleanup history. Save the project under another name first (<strong>File → Save Project As…</strong>) if you want to keep the previous result.</div>
 <details class="reference"><summary>Tracker parameters — all settings and tuning</summary><div class="detail-body">
 <p>Open <strong>Parameters → Tracker…</strong>. <strong>Algorithm</strong> selects the tracking method: Pyramidal Lucas–Kanade (the default, settings below), Affine Lucas–Kanade or Digital image correlation (DIC; both in the next sections). Each method keeps its own settings, and OK applies the selected method with the settings shown for it. Changes affect the next run; they do not recalculate an existing result. OK, Cancel, and Save as defaults work as described in the <a href="#detect">parameter reference</a>.</p>
 <p>For Affine Lucas–Kanade and DIC the dialog also shows <strong>Worker processes</strong>. These methods track every point on its own, so a large job (many points and frames) is shared among several processes and finishes several times sooner. <em>Automatic</em> uses half the CPU cores, at most 8; 1 keeps all the work in the app itself. The number never changes the result, only the time, and it is a setting of this computer: it is not saved in projects or recorded in macros. Small jobs are always tracked in the app itself.</p>
@@ -249,8 +193,12 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </section>
 
 <section id="cleanup">
-<h2><span class="num">06</span>Cleanup &amp; undo</h2>
-<p>Open <strong>Track → Cleanup</strong>. Each filter shows a histogram of its metric over the <em>active</em> points. Click or drag in a histogram to set that filter’s threshold (this also turns the filter on), or type an exact value in the box beside it. Bars that would be removed turn red, and <strong>removes N</strong> tells how many points that filter alone would remove. A point must pass <strong>every enabled filter</strong> to survive; the count under the filters shows the combined result.</p>
+<h2><span class="num">05</span>Check &amp; clean up</h2>
+<p class="section-lead">Find where tracking struggled, then remove the tracks you cannot trust.</p>
+<h3 id="quality-lanes">Per-frame quality lanes</h3>
+<p>After tracking, two lanes under the timeline summarize the tracked range frame by frame, each on its own scale. <strong>Valid points</strong> is the share of the active points still tracked validly (it can only fall: a lost point stays lost). <strong>Median FB error</strong> is the median distance between where the forward and the backward pass put the points in that frame; the last frame has no value because it seeds the backward pass. A sudden drop or spike shows where tracking degrades. Hover for exact values. <strong>Display → Color points by → FB error</strong> shows the same on the image, point by point (see <a href="#display">Viewing</a>).</p>
+<h3 id="cleanup-dialog">Remove poor tracks</h3>
+<p>Click <strong>Cleanup</strong> (TRACK group). Each filter shows a histogram of its metric over the <em>active</em> points. Click or drag in a histogram to set that filter’s threshold (this also turns the filter on), or type an exact value in the box beside it. Bars that would be removed turn red, and <strong>removes N</strong> tells how many points that filter alone would remove. A point must pass <strong>every enabled filter</strong> to survive; the count under the filters shows the combined result.</p>
 <div class="legend"><span><i class="dot green" aria-hidden="true"></i><strong>Green:</strong> would keep</span><span><i class="dot red" aria-hidden="true"></i><strong>Red:</strong> would drop</span></div>
 <figure><div class="figure-pair"><a href="help-assets/cleanup-controls.png"><img src="help-assets/cleanup-controls.png" width="1760" height="1152" loading="lazy" alt="Cleanup dialog with a histogram per filter; the maximum single-step filter is enabled at 2.5 pixels, its two rejected points shown as a red bar, and 158 of 160 points kept."></a><a href="help-assets/cleanup-preview.png"><img src="help-assets/cleanup-preview.png" width="600" height="996" loading="lazy" alt="Close-up of the image canvas with green retained tracks and red tracks rejected by the cleanup preview."></a></div><figcaption><strong>Preview before applying.</strong> The distance threshold keeps 158 of 160 points; the canvas crop shows the rejected tracks. Thresholds depend on the experiment; this is not a recommended universal value.</figcaption></figure>
 <p><strong>Suggest</strong> turns on the two forward–backward error filters at a robust outlier cutoff of the active points: the median plus three robust standard deviations (1.4826 × the median absolute deviation). It is a starting point to inspect, not a universal rule. <kbd>Enter</kbd> in a value box only commits the value; nothing is applied or reset until you click a button.</p>
@@ -272,8 +220,33 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </div></details>
 </section>
 
+<section id="export">
+<h2><span class="num">06</span>Save &amp; export</h2>
+<p class="section-lead">Save a project to continue working. Export coordinates to use elsewhere.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Action</th><th scope="col">What it preserves</th></tr></thead><tbody>
+<tr><td>Save Project / Save Project As…<br><code>.ecmproj</code></td><td>Everything needed to continue in one file: the image list with a content fingerprint, frame range and current frame, ROI, detection and tracker parameters, the intensity normalization, seeds and—when available—the full tracking result and active mask, plus the plugins’ work (affine zones, the MTS experiment, the loaded pressure file). Does not embed the images themselves or undo history.</td></tr>
+<tr><td>Save Trackers…<br><code>.npz</code></td><td>Seeds, ROI, frame range/current frame, detection and tracker parameters, and—when available—the full tracking result and active mask. Can save seeds before tracking. Does not embed source images or undo history.</td></tr>
+<tr><td>Export → NumPy<br><code>.npy</code> + companions</td><td>Active, fully forward-valid coordinates, with accompanying frame-range and identity data.</td></tr>
+<tr><td>Export → CSV<br><code>.csv</code></td><td>One row per tracked frame, with its filename and interleaved x/y columns for retained points.</td></tr>
+</tbody></table></div>
+<p>A project that was never saved is written into its image folder as <code>&lt;folder name&gt;.ecmproj</code> by <strong>Save Project</strong>; use <strong>Save Project As…</strong> to choose another place. To resume, open the experiment folder (its newest project opens with it), choose <strong>File → Open Project…</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>), pick it from <strong>File → Open Recent</strong>, or drop the <code>.ecmproj</code> file onto the window. The images are reloaded and checked against the saved fingerprint, so a project is never applied to images that changed. A project stores image paths relative to itself, so keep it next to (or in a folder near) its images and move them together; if the project is moved on its own, the original absolute paths are tried. A tracker file can still be loaded onto an open sequence with <strong>File → Load Trackers…</strong> (or by dropping it); loading replaces current points/results after confirmation, and the app checks frame count and, for current-format files, ordered image-content identity. A legacy file without identity information is explicitly reported.</p>
+<div class="callout"><span class="callout-label">Your work is protected</span>An asterisk in the title bar (and a dot in the Analyses list) marks unsaved seed points, tracking or cleanup. Before you quit or close an analysis, the app offers to save them. Every analysis with unsaved changes is kept in a recovery copy (the active one is refreshed every minute); if ECM Tracker does not close normally, the next start offers to restore all of them. Tracker files hold only the points and tracking, not the plugins’ work; save a project for that. MTS Uniaxial additionally keeps <a href="#mts-project">its own project folder</a> in the experiment.</div>
+<p>The toolbar <strong>Export</strong> dropdown offers NumPy and CSV. <strong>File → Export…</strong> and its shortcut export NumPy. Only active points valid in <em>every forward frame</em> are exported; the exported count can be lower than the active count. No fully valid points means Export is disabled.</p>
+<p><strong>Save strain field (.npz)</strong> in the same dropdown (also <strong>File → Export Strain Field…</strong>) writes the local strain of all active points for every frame of the tracked range, with the strain window set in Display. The file holds <code>frame_indices</code>, <code>point_ids</code>, <code>reference_coords</code>, <code>coords</code>, <code>valid</code>, the deformation gradient <code>F</code> (frames, points, 2, 2), <code>exx</code>, <code>eyy</code>, <code>exy</code>, <code>e1</code>, <code>e2</code>, <code>n_points</code> (points used by each fit) and <code>radius</code>. Unlike the coordinate exports it keeps points that are lost partway: their strains are <code>nan</code> from then on. Load it in Python with <code>numpy.load</code>.</p>
+<details class="reference"><summary>Coordinate formats, identities, and companion files</summary><div class="detail-body">
+<p>Coordinates are <strong>pixels</strong>, with origin at the upper-left pixel, x rightwards and y downwards. They are positions, not displacements or calibrated physical lengths. Frames run from Reference through Last inclusive; in pair mode they use the aligned crop’s coordinates.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">File</th><th scope="col">Layout</th></tr></thead><tbody>
+<tr><td><code>coords.npy</code></td><td><code>float32</code> array shaped <code>(frames, kept_points, 2)</code>; the last axis is x, y.</td></tr>
+<tr><td><code>coords.bundle.npz</code></td><td>Authoritative combined export: <code>coords</code>, original zero-based <code>point_ids</code>, and global <code>frame_indices</code>. This is an analysis export, not a reloadable tracker snapshot.</td></tr>
+<tr><td><code>sequence.txt</code></td><td>Global zero-based reference and last indices, separated by a space. A custom NumPy filename uses <code>&lt;stem&gt;.sequence.txt</code>; its bundle is <code>&lt;stem&gt;.bundle.npz</code>.</td></tr>
+<tr><td><code>coords.csv</code></td><td><code>filename,p1x,p1y,p2x,p2y,…</code>; one row per frame, coordinates to six decimal places. Point labels are sequential export columns, not original point IDs.</td></tr>
+</tbody></table></div>
+<p>Retained points keep their original ordering. Save the NumPy bundle when you need original point identities. For recovering original pair-image coordinates, see <a href="#pair-coordinates">coordinate recovery</a>.</p>
+</div></details>
+</section>
+
 <section id="display">
-<h2><span class="num">07</span>Viewing &amp; display</h2>
+<h2><span class="num">07</span>Viewing &amp; local strain</h2>
 <p>The toolbar’s <strong>View</strong> group (and the <strong>View</strong> menu) provides <strong>Zoom In</strong>, <strong>Zoom Out</strong>, <strong>Fit</strong>, <strong>Pan</strong>, and <strong>Display</strong>. A mouse wheel zooms around the pointer. Middle/right-drag pans; Pan mode or holding Space enables left-drag panning. Double-click fits the image.</p>
 <p>On a trackpad, two-finger scrolling pans; <kbd>Ctrl</kbd>+scroll (<kbd>⌘</kbd> on macOS) zooms. Native macOS pinch gestures also zoom. Right-click finishes a polygon or zone when its drawing tool is active, instead of panning.</p>
 <p>Open <strong>Display</strong> for <strong>Show trackers</strong>, marker size (radius, 1–15 screen pixels), opacity (0–100%), <strong>Color points by</strong>, <strong>Trails</strong>, <strong>Displacement arrows</strong> with their <strong>Arrow scale</strong>, <strong>Show window-size box</strong>, and <strong>Show ROI</strong>. The green boxes around tracked points show the tracking window used by the result. Built-in defaults show green markers with trails from the previous frame and the ROI, with size 3 and opacity 100%; arrows and window boxes are off.</p>
@@ -289,65 +262,116 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 <p><strong>Local strain.</strong> The strain modes show how the specimen deforms <em>from place to place</em>, where the analysis plugins report one value for the whole specimen or a zone. At every point the motion of the active points around it (within the strain window) is fitted with one local deformation, as the plugins do for a whole zone. <strong>Exx</strong>, <strong>Eyy</strong> and <strong>Exy</strong> are the Green–Lagrange strains along the image’s horizontal axis, its vertical axis, and in shear; <strong>e1</strong> and <strong>e2</strong> are the largest and smallest principal strain (stretch − 1), whatever their direction. All are dimensionless (0.05 = 5%) and zero on the reference frame. The color scale is symmetric around zero and fixed over the tracked range, so colors can be compared between frames.</p>
 <p>Use a regular <strong>Grid</strong> of points, and track with <strong>Affine Lucas–Kanade</strong> or <strong>DIC</strong>: local strain compares neighbouring points, so it needs their positions far more precisely than a whole-specimen strain does, and standard Lucas–Kanade is too noisy for it once the specimen strains. Remove bad tracks with Cleanup first; a removed point no longer influences its neighbours. A point is gray, and left out of the filled map, where it has no strain: it is lost in that frame, or fewer than 6 valid points lie in its window (widen the window, or seed more densely).</p>
 <p>When points are colored, a key in the image’s lower-left corner gives the scale in pixels. The scale is fixed for the whole tracked range (so colors do not shift while you step through frames) and ends at a high percentile rather than the maximum, so one runaway point cannot wash out the rest; larger values take the darkest color (marked ≥ on the key).</p>
-<p>Seeds are cyan; active, valid tracks are green (or colored by the chosen quantity). The ROI has a yellow outline and is shown only on the reference frame: it marks where seeds go and does not follow the deformation. During a cleanup or RANSAC preview, points are green (kept) or red (would drop), whatever the color option. Red rings indicate Point Manager selection.</p>
+<p>Seeds are cyan; active, valid tracks are green (or colored by the chosen quantity). The ROI has a yellow outline and is shown only on the reference frame: it marks where seeds go and does not follow the deformation. With <strong>Show ROI</strong> off it stays visible until there are seed points, so you can still see the region you are seeding. During a cleanup or RANSAC preview, points are green (kept) or red (would drop), whatever the color option. Red rings indicate Point Manager selection.</p>
 <p>Changes preview live; Cancel restores the prior display. Save as defaults persists the displayed settings separately. These controls change appearance, not tracking data.</p>
 </section>
 
-<section id="export">
-<h2><span class="num">08</span>Save, reopen &amp; export</h2>
-<p class="section-lead">Save a project to continue working. Export coordinates to use elsewhere.</p>
-<div class="table-wrap"><table><thead><tr><th scope="col">Action</th><th scope="col">What it preserves</th></tr></thead><tbody>
-<tr><td>Save Project / Save Project As…<br><code>.ecmproj</code></td><td>Everything needed to continue in one file: the image list (or the image pair and its alignment) with a content fingerprint, frame range and current frame, ROI, detection and tracker parameters, seeds and—when available—the full tracking result and active mask. Does not embed the images themselves or undo history.</td></tr>
-<tr><td>Save Trackers…<br><code>.npz</code></td><td>Seeds, ROI, frame range/current frame, detection and tracker parameters, and—when available—the full tracking result and active mask. Can save seeds before tracking. Does not embed source images or undo history.</td></tr>
-<tr><td>Save Pair Setup…<br><code>.ecmpair.json</code></td><td>The pair’s original source references and alignment, including pivot. Does not save points or tracking.</td></tr>
-<tr><td>Export → NumPy<br><code>.npy</code> + companions</td><td>Active, fully forward-valid coordinates, with accompanying frame-range and identity data.</td></tr>
-<tr><td>Export → CSV<br><code>.csv</code></td><td>One row per tracked frame, with its filename and interleaved x/y columns for retained points.</td></tr>
+<section id="normalize">
+<h2><span class="num">08</span>Uneven lighting</h2>
+<p class="section-lead">Even out flickering or drifting brightness before tracking, without touching the images.</p>
+<p>Lighting that flickers or slowly drifts changes the gray values of the same spot from image to image, and the tracker can take that for motion. <strong>Normalize</strong> (IMAGE group, at the left of the toolbar; or <strong>Parameters → Normalize Intensity…</strong>) evens it out. The button stays highlighted while a normalization is applied. <strong>Your images are never changed</strong>, neither on disk nor in memory: the normalization is a handful of settings through which tracking, corner detection and the display read each image. Adjust or remove it at any time.</p>
+<ol>
+<li><strong>Drag a rectangle on the image</strong> over the area whose brightness should stay the same in every image: the specimen, or a part of the background that does not change. Drag inside the rectangle to move it, drag its edges or corners to resize it, or click <strong>Whole image</strong>.</li>
+<li><strong>Pick a method</strong> and watch the image and the two plots: every control previews at once.</li>
+<li><strong>Apply</strong>. Until then it is only a preview; closing the window discards an unapplied change. <strong>Remove normalization</strong> switches it off again.</li>
+</ol>
+<figure><a href="help-assets/normalize.png"><img src="help-assets/normalize.png" width="1164" height="1800" loading="lazy" alt="Normalize Intensity window: the region size with Draw on image and Whole image, the method Brightness and contrast at 100 percent strength, the region's histogram on frame 4 moved onto the reference frame's, and the mean brightness and contrast over the tracked range, flickering originally and flat after normalization."></a><figcaption><strong>A flickering sequence, evened out.</strong> In the upper plot the normalized histogram (blue) lies on the reference frame’s (filled). In the lower plot the original brightness and contrast (gray) jump from frame to frame; normalized (blue) they are flat. The note under it gives the largest remaining difference.</figcaption></figure>
+<div class="table-wrap"><table><thead><tr><th scope="col">Method</th><th scope="col">What it matches to the reference image</th><th scope="col">Use it for</th></tr></thead><tbody>
+<tr><td>Brightness (gain)</td><td>The region's mean, by scaling.</td><td>A lamp that flickers or fades.</td></tr>
+<tr><td>Brightness (offset)</td><td>The region's mean, by adding a constant.</td><td>A drifting black level.</td></tr>
+<tr><td>Brightness and contrast</td><td>Mean and spread (gain and offset together).</td><td>A good first choice.</td></tr>
+<tr><td>Percentile range</td><td>A dark and a bright percentile of the region.</td><td>Images with highlights, dust or dead pixels, which lie beyond the percentiles and have no influence.</td></tr>
+<tr><td>Full histogram</td><td>The whole gray-value distribution.</td><td>Changes that are not a straight line (e.g. gamma). The strongest method: it also follows real changes of what the region shows.</td></tr>
 </tbody></table></div>
-<p>A project that was never saved is written into its image folder as <code>&lt;folder name&gt;.ecmproj</code> by <strong>Save Project</strong>; use <strong>Save Project As…</strong> to choose another place. To resume, open the experiment folder (its newest project opens with it), choose <strong>File → Open Project…</strong> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>), pick it from <strong>File → Open Recent</strong>, or drop the <code>.ecmproj</code> file onto the window. The images are reloaded and checked against the saved fingerprint, so a project is never applied to images that changed. A project stores image paths relative to itself, so keep it next to (or in a folder near) its images and move them together; if the project is moved on its own, the original absolute paths are tried. A tracker file can still be loaded onto an open sequence with <strong>File → Load Trackers…</strong> (or by dropping it); loading replaces current points/results after confirmation, and the app checks frame count and, for current-format files, ordered image-content identity. A legacy file without identity information is explicitly reported.</p>
-<div class="callout"><span class="callout-label">Your work is protected</span>An asterisk in the title bar (and a dot in the Analyses list) marks unsaved seed points, tracking or cleanup. Before you quit or close an analysis, the app offers to save them. Every analysis with unsaved changes is kept in a recovery copy (the active one is refreshed every minute); if ECM Tracker does not close normally, the next start offers to restore all of them. Projects and tracker files do not save plugin-specific state such as affine zones. MTS has its own <a href="#mts-project">automatic project persistence</a>.</div>
-<p>The toolbar <strong>Export</strong> dropdown offers NumPy and CSV. <strong>File → Export…</strong> and its shortcut export NumPy. Only active points valid in <em>every forward frame</em> are exported; the exported count can be lower than the active count. No fully valid points means Export is disabled.</p>
-<p><strong>Save strain field (.npz)</strong> in the same dropdown (also <strong>File → Export Strain Field…</strong>) writes the local strain of all active points for every frame of the tracked range, with the strain window set in Display. The file holds <code>frame_indices</code>, <code>point_ids</code>, <code>reference_coords</code>, <code>coords</code>, <code>valid</code>, the deformation gradient <code>F</code> (frames, points, 2, 2), <code>exx</code>, <code>eyy</code>, <code>exy</code>, <code>e1</code>, <code>e2</code>, <code>n_points</code> (points used by each fit) and <code>radius</code>. Unlike the coordinate exports it keeps points that are lost partway: their strains are <code>nan</code> from then on. Load it in Python with <code>numpy.load</code>.</p>
-<details class="reference"><summary>Coordinate formats, identities, and companion files</summary><div class="detail-body">
-<p>Coordinates are <strong>pixels</strong>, with origin at the upper-left pixel, x rightwards and y downwards. They are positions, not displacements or calibrated physical lengths. Frames run from Reference through Last inclusive; in pair mode they use the aligned crop’s coordinates.</p>
-<div class="table-wrap"><table><thead><tr><th scope="col">File</th><th scope="col">Layout</th></tr></thead><tbody>
-<tr><td><code>coords.npy</code></td><td><code>float32</code> array shaped <code>(frames, kept_points, 2)</code>; the last axis is x, y.</td></tr>
-<tr><td><code>coords.bundle.npz</code></td><td>Authoritative combined export: <code>coords</code>, original zero-based <code>point_ids</code>, and global <code>frame_indices</code>. This is an analysis export, not a reloadable tracker snapshot.</td></tr>
-<tr><td><code>sequence.txt</code></td><td>Global zero-based reference and last indices, separated by a space. A custom NumPy filename uses <code>&lt;stem&gt;.sequence.txt</code>; its bundle is <code>&lt;stem&gt;.bundle.npz</code>.</td></tr>
-<tr><td><code>coords.csv</code></td><td><code>filename,p1x,p1y,p2x,p2y,…</code>; one row per frame, coordinates to six decimal places. Point labels are sequential export columns, not original point IDs.</td></tr>
+<p><strong>Strength</strong> blends from the original (0&nbsp;%) to the full correction (100&nbsp;%). The upper plot shows the region's histogram on the current image, original (gray) and normalized (blue), over the reference image's (filled): when the method works, the blue line lies on the filled shape. The lower plot shows the region's mean brightness and contrast on every image of the tracked range, before and after; click it to go to an image. Hold <strong>Show original</strong> to compare with the untouched image.</p>
+<p>Every image is matched to the <strong>reference image</strong>, which itself is never changed, so the ROI and seed points you defined there stay valid. The settings are saved with the project.</p>
+<div class="callout"><span class="callout-label">Existing tracking results are kept</span>Applying, changing or removing a normalization does not discard tracked points: their coordinates are still valid positions. The window and the status bar tell you when the points were tracked with other settings; press <strong>Run</strong> again to track with the current ones.</div>
+<div class="callout warning"><span class="callout-label">Choose the region with care</span>The methods assume that the region shows the same material in every image. If bright or dark parts move in or out of it (a specimen stretching out of the rectangle, a clamp moving in), that is taken for a lighting change. Prefer a region that keeps its content, and check the lower plot: the normalized lines should be flat, not merely different.</div>
+</section>
+
+<section id="analyses">
+<h2><span class="num">09</span>Several experiments</h2>
+<p class="section-lead">Keep a whole series of experiments open, switch between them, flag their quality and save them together.</p>
+<p>Every folder you open becomes an <strong>analysis</strong> in the <strong>Analyses</strong> list at the top of the left pane. Opening another folder adds a new analysis: the current one stays open with all its work, saved or not. Click a row to switch to it. <kbd>Ctrl</kbd>+<kbd>PgDn</kbd> / <kbd>Ctrl</kbd>+<kbd>PgUp</kbd> step through the list.</p>
+<ul>
+<li><strong>Open many at once.</strong> Choose <strong>File → Open Multiple Folders…</strong> (or the panel’s <strong>Open Folders…</strong> button), then the folder that contains your experiment folders. A checklist shows every folder with images up to three levels deep, with its image count and any saved project; tick the ones to open. Opening a folder that has no images of its own shows the same list. You can also drop several folders or project files onto the window.</li>
+<li><strong>Saved work comes back with the folder.</strong> When an experiment folder contains a project (<code>.ecmproj</code>), the folder opens with it: tracking, cleanup, range and settings included. With several projects in one folder, the most recently saved one is used. If that project cannot be opened, you are offered to open the images without it; the project file is left unchanged.</li>
+<li><strong>Light on memory.</strong> A folder in the list is not read until you open it (rows say <em>Not opened</em>). An analysis you leave keeps no images in memory and its tracking data waits on disk; switching back does not check the images again.</li>
+<li><strong>Saving.</strong> A dot on a row marks unsaved changes. <strong>Save Project</strong> saves the active analysis; one that was never saved goes straight into its image folder as <code>&lt;folder name&gt;.ecmproj</code> (a number is added rather than overwriting another file). <strong>Save All</strong> (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd>) saves every analysis with unsaved changes, without switching to them. Right-click a row to save it elsewhere, show its folder, or close it.</li>
+<li><strong>Quality flags.</strong> Mark each measurement as good, questionable or bad: click the dot at the left of a row and choose <strong>green</strong>, <strong>yellow</strong> or <strong>red</strong> (or right-click → <strong>Quality Flag</strong>, or press <kbd>1</kbd>, <kbd>2</kbd>, <kbd>3</kbd> in the list; <kbd>0</kbd> removes the flag). A flag is saved at once, also for a folder you have not opened, in a small file in the image folder (<code>.ecm_tracker.json</code>), so it stays with the images and is not an unsaved change.</li>
+<li><strong>Rename folders.</strong> Select a row and press <kbd>F2</kbd> (or right-click → <strong>Rename Folder…</strong>) to rename its image folder in place; <kbd>Enter</kbd> renames, <kbd>Esc</kbd> cancels. To rename several at once, select them with <kbd>Ctrl</kbd>+click or <kbd>Shift</kbd>+click (a plain click opens a row) and press <kbd>F2</kbd>: the batch rename finds and replaces text (optionally with a regular expression), adds a prefix or suffix, changes the case and numbers the folders with <code>{n}</code>. Its preview shows every new name and marks names that are taken or not allowed before anything changes. The folder is renamed on disk, a project named after it (<code>exp_1.ecmproj</code>) gets the new name too, and every project and open analysis is updated at once: unsaved work, quality flags and the recent list stay as they were. If a file in the folder is in use, nothing is renamed. Quality flags set with <kbd>1</kbd>–<kbd>3</kbd> also apply to every selected row.</li>
+<li><strong>Sort and filter.</strong> The bar above the list searches names and folders. The sort button orders the rows by when they were opened, name, quality flag or progress (<strong>Reverse Order</strong> flips it). The filter button shows only the flags and progress you tick, and keeps <strong>name filters</strong>: words a name must contain (with several checked words, a name needs one of them, or all with <strong>Match all</strong>). Start a word with <code>!</code> to hide names that contain it; <code>*</code> matches anything, e.g. <code>sample*0deg</code>. Filters change only what the list shows; <strong>Show all</strong> under the bar turns them off and keeps your saved words. <kbd>Ctrl</kbd>+<kbd>PgDn</kbd> / <kbd>Ctrl</kbd>+<kbd>PgUp</kbd> follow the list as shown. The sort order and filters are remembered.</li>
+<li><strong>Meta projects: reopen the same set.</strong> <strong>File → Save Meta Project</strong> saves the list of open analyses (and which one is active) as a small <code>.ecmmeta</code> file, by default next to the experiment folders. <strong>File → Open Meta Project…</strong>, <strong>File → Recent Meta Projects</strong> or dropping the file onto the window opens them all again and continues with the analysis you were working on. A meta project only lists the folders: each analysis keeps its work in its own project, so saving a meta project offers to save analyses with unsaved changes first. Analyses that are open but not in the meta project can be closed or kept open. When you quit, the open meta project remembers the active analysis, and asks whether to update its list if you added or closed analyses. Folders that are missing (a disconnected drive) are skipped and stay listed in it; renamed folders are followed.</li>
+<li><strong>Closing.</strong> <strong>File → Close Analysis</strong> (<kbd>Ctrl</kbd>+<kbd>W</kbd>), or <kbd>Delete</kbd> in the list, asks only when that analysis has unsaved changes. Quitting lists every analysis with unsaved changes and can save them all.</li>
+</ul>
+<p class="small">Plugin windows always work on the active analysis. Each analysis keeps its own plugin work (zones, the MTS experiment, the pressure file): it is set aside when you switch away and comes back when you switch back, and it is saved with that analysis’s project.</p>
+</section>
+
+<section id="pairs">
+<h2><span class="num">10</span>Image-pair alignment</h2>
+<p class="section-lead">A special case: two separately taken images that must be lined up by hand before their remaining motion is tracked.</p>
+<p>Use this only when you have exactly two images that are not a continuous sequence, for example before and after a treatment, possibly with different sizes or a shifted camera. An ordinary image sequence does not need it: open its folder as in <a href="#workflow">Quick start</a>.</p>
+<ol>
+<li>Choose <strong>File → Open Image Pair…</strong> and select the <strong>reference</strong> and <strong>destination</strong> images in that order.</li>
+<li>Drag the destination over the fixed reference. Adjust <strong>Destination opacity</strong> to compare matching features; 50% shows both.</li>
+<li>Choose a deformation mode, adjust alignment, then select <strong>Apply Alignment</strong>. Both images are cropped to the green valid-overlap rectangle.</li>
+<li>Continue with the normal ROI, detection, tracking, and cleanup workflow.</li>
+</ol>
+<figure><a href="help-assets/alignment.png"><img src="help-assets/alignment.png" width="2240" height="1520" loading="lazy" alt="Align Image Pair dialog showing overlaid images, the green valid crop, a yellow pivot, deformation mode, rotation, offsets, and opacity controls."></a><figcaption><strong>Align, then crop.</strong> The green rectangle defines the usable image area. The yellow pivot anchors scale and affine adjustments; the orange handle controls enabled rotation.</figcaption></figure>
+<div class="table-wrap"><table><thead><tr><th scope="col">Control</th><th scope="col">How it works</th></tr></thead><tbody>
+<tr><td>Translation</td><td>Move the destination without changing its shape. Positive X moves right; positive Y moves down.</td></tr>
+<tr><td>Uniform Scale</td><td>Use the scale percentage or square corner handles. Aspect ratio is preserved.</td></tr>
+<tr><td>Affine</td><td>Drag square corner handles to adjust stretch and shear while keeping opposite edges parallel. The scale percentage preserves the current affine proportions.</td></tr>
+<tr><td>Rotation</td><td>Enable the checkbox, then use the angle field or orange round handle. Positive angles rotate clockwise about the destination’s center. Disabling rotation remembers the angle.</td></tr>
+<tr><td>Set Pivot / Clear Pivot</td><td>Translate a feature into place, choose Set Pivot, then click it on the destination. Scaling and affine adjustments hold that point fixed. Clear Pivot restores default anchoring without moving the image.</td></tr>
+<tr><td>X / Y offset</td><td>Enter offsets in pixels, or use arrow keys on the alignment canvas for 1-pixel steps; Shift+arrow gives 10-pixel steps.</td></tr>
+<tr><td>− / + / Fit View</td><td>Zoom out, zoom in, or fit both images. Wheel zoom and Space+drag or right-drag pan also work.</td></tr>
+<tr><td>Reset Alignment</td><td>Clear offsets, deformation presets, rotation, and pivot.</td></tr>
 </tbody></table></div>
-<p>Retained points keep their original ordering. Save the NumPy bundle when you need original point identities. For recovering original pair-image coordinates, see <a href="#pair-coordinates">coordinate recovery</a>.</p>
+<p>Without a pivot, corner dragging anchors the opposite corner; the scale percentage anchors the center. Each deformation mode remembers its settings. A selected pivot survives mode switches and follows its feature during translation and rotation. Escape cancels pivot picking; zoom and pan remain available.</p>
+<p><strong>Apply Alignment</strong> needs a nonempty valid overlap. Integer-only translation uses exact pixel crops; other transforms resample the original destination once. Source files are never changed.</p>
+<h3>Save or revise an alignment</h3>
+<p>A project (<strong>File → Save Project</strong>) stores the pair, its alignment and all tracking work, like any other analysis. <strong>File → Save Pair Setup…</strong> writes only the two source references and the alignment (including the pivot) as a small <code>.ecmpair.json</code> file, even before you seed points; <strong>Open Pair Setup…</strong> restores it. Keep both originals; relative source paths let you move the setup and images together.</p>
+<p><strong>Parameters → Adjust Pair Alignment…</strong> reopens the original images. Cancel or unchanged geometry preserves your work. Applying changed geometry asks before clearing the ROI, points, tracking, and cleanup history. Pivot-only changes preserve tracking. Save the project afterwards.</p>
+<div class="callout"><span class="callout-label">What the motion means</span>Tracking and coordinate exports measure <strong>residual motion after alignment</strong>. The Affine Zone Tool can restore alignment scale/shear in its analysis; the other plugins analyze residual motion.</div>
+<details class="reference" id="pair-coordinates"><summary>Coordinate recovery and alignment correction</summary><div class="detail-body">
+<p>The cropped image’s upper-left pixel is <code>(0, 0)</code>. To recover an original reference coordinate, add the saved crop origin. To recover an original destination coordinate, add the crop origin to its tracked coordinate and apply the inverse saved destination-to-reference alignment. Subtracting the offset alone is correct only for translation.</p>
+<p>The Affine Zone Tool’s <strong>Include alignment scale/shear</strong> checkbox (shown only for an image pair) is on by default. It restores alignment scale/shear in tables, curves, CSV, and the gauge, while excluding alignment translation and rigid rotation. Directions use restored, rotation-aligned axes; gauge arrows are mapped back to the aligned image. Turn it off to inspect residual deformation.</p>
 </div></details>
 </section>
 
 <section id="affine">
-<h2><span class="num">09</span>Affine Zone Tool</h2>
-<p class="section-lead">Measure deformation in one or more areas of the tracked specimen.</p>
+<h2><span class="num">11</span>Affine Zone Tool</h2>
+<p class="section-lead">Measure how one or more areas of the tracked specimen stretch, frame by frame.</p>
 <ol>
-<li>Launch <strong>Affine Zone Tool</strong> from the left pane. Choose <strong>New Zone</strong>; the main image jumps to Reference. Left-click at least three vertices.</li>
-<li>Right-click to finish a zone and immediately start another, or choose <strong>Finish Zone</strong> to finish and stop drawing. <strong>All Points Zone</strong> encloses all active tracked reference points; it needs at least three non-collinear points.</li>
-<li>Browse frames to read each zone’s <strong>Pts</strong>, principal stretches <strong>λ1 / λ2</strong>, and directions <strong>v1 / v2</strong>. Click its color cell to change the overlay/curve color.</li>
-<li>Use <strong>RANSAC…</strong> on a selected row to preview outliers, then <strong>Apply Cleaning</strong> if appropriate. Undo exclusions in the main Cleanup dialog.</li>
-<li>Open <strong>Plot Curves</strong> or <strong>Direction Gauge</strong>, or write per-frame results with <strong>Export CSV…</strong>.</li>
+<li>Track the sequence first (zones can already be drawn before). Click <strong>Affine Zone Tool</strong> in the left pane.</li>
+<li>Click <strong>Draw</strong> (<kbd>D</kbd>). The main image jumps to the reference frame and comes to the front. Click the vertices of a zone, or drag a rectangle. <kbd>Enter</kbd>, a right-click, a click on the first vertex or <strong>Close shape</strong> finishes the zone, and you can draw the next one right away. <kbd>Backspace</kbd> removes the last vertex; <kbd>Esc</kbd> drops the unfinished shape, and a second <kbd>Esc</kbd> (or <strong>Done</strong>) stops drawing. <strong>All points</strong> adds one zone around every active tracked point.</li>
+<li>Step through the frames: the table shows each zone’s <strong>Points</strong>, principal stretches <strong>λ1 / λ2</strong>, the direction <strong>θ1</strong> of λ1 and the area ratio <strong>J</strong>. On the image, each zone’s outline follows the material.</li>
+<li>Optionally remove points that do not move with their zone: <strong>RANSAC…</strong>, then <strong>Remove outliers</strong>. Undo it in the main Cleanup dialog.</li>
+<li><strong>Plot</strong> shows λ1 / λ2 of every zone over the frames, <strong>Directions</strong> the principal axes on the image, and <strong>Export CSV…</strong> writes every zone and frame to a file.</li>
 </ol>
-<figure><div class="figure-stack"><a href="help-assets/zones-controls.png"><img src="help-assets/zones-controls.png" width="1640" height="520" loading="lazy" alt="Affine Zone Tool with two colored zones, point counts, principal stretches, directions, analysis buttons, and alignment correction checkbox."></a><a href="help-assets/zones-gauge.png"><img src="help-assets/zones-gauge.png" width="1640" height="1040" loading="lazy" alt="Direction gauge showing solid major and dashed minor axes for two zones, with a local frame slider."></a></div><figcaption><strong>One fit per zone.</strong> Table and gauge use the same deformation analysis. The gauge’s own frame slider does not move the main window’s Current frame.</figcaption></figure>
-<p><strong>λ = 1</strong> means unchanged length; above 1 means extension, below 1 contraction. The larger stretch is λ1. A homogeneous affine fit describes each zone; at least three well-spread valid points are needed. A failed fit is not a zero-strain measurement.</p>
-<p>Curves use the zone color: solid for λ1, dashed for λ2. The gauge places the major/minor axes at each zone’s point centroid; axis lengths vary with stretch. <strong>Clear Zones</strong> removes all zones, not tracks. Zones remain when the tool is closed and reopened, but are cleared by a new sequence/reference, plugin reload, or app restart.</p>
-<p>For image pairs, <strong>Include alignment affine maps if present</strong> restores scale/shear by default; see <a href="#pair-coordinates">alignment correction</a>. The setting affects all reported results, not tracking or RANSAC.</p>
+<figure><div class="figure-stack"><a href="help-assets/zones-controls.png"><img src="help-assets/zones-controls.png" width="1520" height="720" loading="lazy" alt="Affine Zone Tool: the Draw, Edit, All points, Delete, Clear, Undo and Redo buttons; a table with two colored zones and their points, λ1, λ2, θ1 and J on frame 11; and the RANSAC, Plot, Directions and Export CSV buttons."></a><a href="help-assets/zones-gauge.png"><img src="help-assets/zones-gauge.png" width="1640" height="1240" loading="lazy" alt="Direction gauge showing, at the center of each of two zones, its solid major and dashed minor axis in the zone color, with a frame slider underneath."></a></div><figcaption><strong>One fit per zone.</strong> The table and the direction gauge use the same deformation fit. The gauge’s own frame slider does not move the main window’s current frame.</figcaption></figure>
+<h3 id="zones-edit">Edit, recolor and delete zones</h3>
+<p><strong>Edit</strong> (<kbd>E</kbd>), or a double-click on a row: click a zone on the image to select it, then drag a vertex or the whole zone. Drag the small handle in the middle of an edge to add a vertex there; right-click a vertex to remove it. <kbd>Delete</kbd> removes the selected zone, <kbd>Esc</kbd> stops editing. Right-click a row for <strong>Edit shape</strong>, <strong>Change color…</strong>, <strong>RANSAC cleaning…</strong> and <strong>Delete</strong>; click the color swatch to change the color directly. <strong>Delete</strong> removes the selected zones, <strong>Clear</strong> all of them (never the tracked points). The arrow buttons, <kbd>Ctrl</kbd>+<kbd>Z</kbd> and <kbd>Ctrl</kbd>+<kbd>Y</kbd> undo and redo zone changes.</p>
+<p>Zones are drawn on the reference frame and saved with the project. Changing the reference frame or opening other images removes them.</p>
+<h3>Reading the results</h3>
+<p><strong>λ = 1</strong> means unchanged length; above 1 means extension, below 1 contraction. The larger stretch is λ1; λ2 is perpendicular to it. <strong>θ1</strong> is in degrees from the image’s +x axis, clockwise on screen (image y points down). <strong>J = λ1 · λ2</strong> is the change of area. One homogeneous affine fit describes each zone, so at least three well-spread valid points are needed; dashes in a row mean no valid fit on that frame, not zero strain. Hover θ1 for the direction vectors of both axes.</p>
+<p>In <strong>Plot</strong>, each zone has its color: solid for λ1, dashed for λ2; click the plot to go to a frame. The gauge draws the major (solid) and minor (dashed) axis at each zone’s point centroid; their length grows with the stretch. For image pairs, <strong>Include alignment scale/shear</strong> restores the alignment’s scale and shear in every reported result; see <a href="#pair-coordinates">alignment correction</a>.</p>
 <details class="reference" id="ransac"><summary>RANSAC settings, fit interpretation, and zone CSV</summary><div class="detail-body">
-<p>RANSAC identifies points inconsistent with one affine motion. Zone RANSAC uses the selected zone and <strong>Frame</strong>, synchronized with the main Current control. Selecting another table row updates the preview. Applying removes that zone’s outlier tracks from the app-wide active set; other zones sharing those points are affected.</p>
+<p>RANSAC finds the points that do not follow one affine motion with the rest of their zone. It judges the zone selected in the table (selecting another row previews that zone with the same settings), or every zone with <strong>All zones</strong>. <strong>Frame</strong> is the frame they are judged at: it starts at the last tracked frame and moves together with the main window’s current frame. Outliers are drawn red on the image. <strong>Remove outliers</strong> removes them from the active points of the whole analysis, so other zones that contain them lose them too.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Setting</th><th scope="col">Default</th><th scope="col">Meaning</th></tr></thead><tbody>
-<tr><td>Points per fit</td><td>6</td><td>Points sampled for each candidate affine fit; allowed range starts at 3.</td></tr>
-<tr><td>Reproj threshold (px)</td><td>3</td><td>Largest accepted distance between predicted and observed position. Lower is stricter.</td></tr>
+<tr><td>Reprojection threshold</td><td>3 px</td><td>Largest accepted distance between predicted and observed position. Lower is stricter.</td></tr>
+<tr><td>Points per fit</td><td>6</td><td>Points sampled for each candidate affine fit; 3 is the minimal exact sample, more average noise.</td></tr>
 <tr><td>Max iterations</td><td>2000</td><td>Upper limit on candidate fits.</td></tr>
 <tr><td>Confidence</td><td>0.99</td><td>Target probability used to determine how many RANSAC trials to attempt.</td></tr>
 </tbody></table></div>
 <p>Reported deformation is a least-squares fit over the surviving valid points, not a continuously applied RANSAC fit. Zone membership is determined by reference positions. From the fitted linear map <code>F</code>, principal stretches and current-configuration directions come from <code>B = F Fᵀ</code>. Directions are axes: reversing an eigenvector’s sign does not change its physical direction; equal stretches have no unique principal orientation.</p>
-<p>CSV columns are <code>zone, frame_global, n_points, lambda1, lambda2, v1x, v1y, v2x, v2y, quality_flag</code>. Zones start at 1, frames at 0. <code>quality_flag</code> is the analysis’s <a href="#analyses">quality flag</a> when you export (the same on every row): 0 none, 1 green, 2 yellow, 3 red. Rows without a valid fit are omitted. Default filenames distinguish residual analysis (<code>zone_stretches.csv</code>) from nontrivial restored alignment (<code>zone_stretches_with_alignment.csv</code>).</p>
+<p>CSV columns are <code>zone, frame_global, n_points, lambda1, lambda2, v1x, v1y, v2x, v2y, quality_flag</code>. Zones start at 1, frames at 0. <code>quality_flag</code> is the analysis’s <a href="#analyses">quality flag</a> when you export (the same on every row): 0 none, 1 green, 2 yellow, 3 red. Rows without a valid fit are omitted. The save dialog starts in the analysis’s project folder (or its image folder). Default filenames distinguish residual analysis (<code>zone_stretches.csv</code>) from nontrivial restored alignment (<code>zone_stretches_with_alignment.csv</code>).</p>
 </div></details>
 </section>
 
 <section id="mts">
-<h2><span class="num">10</span>MTS Uniaxial</h2>
+<h2><span class="num">12</span>MTS Uniaxial</h2>
 <p class="section-lead">Synchronize images with a tensile test, select a reference, then measure strain and stress.</p>
 <p>Launch <strong>MTS Uniaxial</strong> from the left pane. Start here when preparing an MTS experiment: the plugin loads the sequence and sets the main tracking range. Its window guides you through six steps, listed in a sidebar with each step's status. A step unlocks once the steps before it are done; changing an earlier step locks the steps it invalidates again. <strong>Back</strong> and <strong>Next</strong> at the bottom (<kbd>Ctrl</kbd>+<kbd>PgUp</kbd> / <kbd>Ctrl</kbd>+<kbd>PgDn</kbd>) move between them, and the window reopens on the furthest step the experiment has reached, at its last size.</p>
 <ol class="steps">
@@ -394,7 +418,7 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </section>
 
 <section id="pressure">
-<h2><span class="num">11</span>Pressure–Strain</h2>
+<h2><span class="num">13</span>Pressure–Strain</h2>
 <p>Load images in the main window, launch <strong>Pressure–Strain</strong>, then click <strong>Load CSV…</strong>. The pressure file must contain <code>Timestamp</code>, <code>Arduino_ms</code> and <code>Raw_mbar</code> columns, and the image file names must carry the capture time. Run tracking and cleanup in the main window.</p>
 <p>Choose <strong>ε₁</strong>, <strong>ε₂</strong>, or their <strong>mean</strong> in Strain. Enable <strong>Shift pressure at first plotted frame to zero</strong> to subtract the pressure at Reference. Click <strong>Plot</strong> or <strong>Export CSV…</strong>; both use the current selection and zeroing. At least three suitable active points are needed for homogeneous strain fitting.</p>
 <div class="callout warning"><span class="callout-label">Check image timestamps</span>Each frame's capture time is read from its <strong>file name</strong> (<code>Image_&lt;epoch ms&gt;</code> (13 digits, may be zero-padded to 16) or <code>Image_YYYYMMDDHHMMSSmmm</code>, local time); other names are rejected. Pressure is interpolated at that time on the logger's <code>Arduino_ms</code> clock, shifted onto the PC clock by the median of <code>Timestamp − Arduino_ms</code>. Camera and logger must share one clock (same or synchronized computer). Frames outside the pressure log's time range get no pressure. Choosing a later Reference slices this existing alignment; it does not re-anchor the pressure record.</div>
@@ -406,7 +430,7 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </section>
 
 <section id="plugins">
-<h2><span class="num">12</span>Plugin management</h2>
+<h2><span class="num">14</span>Plugin management</h2>
 <p>All plugins live in one <code>plugins</code> folder next to the application. Plugins included with ECM Tracker and plugins you add are handled the same way. The left pane shows a launch button for every <em>enabled</em> plugin.</p>
 <p>Open <strong>Plugins → Manage Plugins…</strong> (or <strong>Manage plugins…</strong> under the pane’s buttons) to see every plugin in the folder. <strong>Check</strong> a plugin to enable it: it loads and its button appears. <strong>Uncheck</strong> it to disable it: its window closes, its button disappears, and it is not loaded on later starts. The choice is remembered; newly added plugins start enabled. Select a plugin to see its description, folder, and any load error.</p>
 <p><strong>Install from Zip…</strong> adds a plugin from a <code>.zip</code> archive of its folder and enables it; installing a plugin that is already present asks before replacing it. <strong>Remove…</strong> moves the selected plugin’s folder to the Recycle Bin/Trash. You can also copy a plugin folder into <strong>Plugins → Open Plugins Folder…</strong> and choose <strong>Reload Plugins</strong>.</p>
@@ -415,7 +439,7 @@ figure{margin:25px 0}figure a{display:block;line-height:0;border:1px solid var(-
 </section>
 
 <section id="scripting">
-<h2><span class="num">13</span>Scripting &amp; macros</h2>
+<h2><span class="num">15</span>Scripting &amp; macros</h2>
 <p>Everything the toolbar and menus do is also a Python command on one object, <code>session</code>. Use it interactively in the <strong>Python Console</strong>, write and save scripts in the <strong>Script Editor</strong>, record your clicks as a macro, or run the same scripts without any window.</p>
 <ul>
 <li><strong>Python Console</strong> (<strong>Scripting → Console</strong>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>) docks below the image. Type <code>session</code> for a summary or <code>help(session.track)</code> for one command. <kbd>Tab</kbd> completes, <kbd>↑</kbd>/<kbd>↓</kbd> browse history, <kbd>Ctrl</kbd>+<kbd>C</kbd> interrupts. Commands update the image and tools exactly like the matching buttons.</li>
@@ -442,7 +466,7 @@ mts.export_measures()</code></pre>
 </section>
 
 <section id="shortcuts">
-<h2><span class="num">14</span>Shortcuts &amp; gestures</h2>
+<h2><span class="num">16</span>Shortcuts &amp; gestures</h2>
 <p>Use <kbd>⌘</kbd> on macOS wherever <kbd>Ctrl</kbd> appears below. Navigation keys act on the focused control; click the image first for canvas shortcuts.</p>
 <div class="table-wrap"><table><thead><tr><th scope="col">Shortcut</th><th scope="col">Action / context</th></tr></thead><tbody>
 <tr><td><kbd>Ctrl</kbd> + <kbd>O</kbd></td><td>Open directory (as a new analysis).</td></tr>
@@ -452,6 +476,8 @@ mts.export_measures()</code></pre>
 <tr><td><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>S</kbd></td><td>Save all projects (every analysis with unsaved changes).</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>PgDn</kbd> / <kbd>Ctrl</kbd> + <kbd>PgUp</kbd></td><td>Next / previous analysis.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>W</kbd></td><td>Close the active analysis.</td></tr>
+<tr><td><kbd>F2</kbd></td><td>Rename the image folders of the selected analyses.</td></tr>
+<tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>0</kbd></td><td>In the Analyses list: quality flag green / yellow / red / none.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>L</kbd></td><td>Load trackers onto the open images.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>E</kbd></td><td>Export NumPy coordinates.</td></tr>
 <tr><td><kbd>Ctrl</kbd> + <kbd>Q</kbd></td><td>Quit.</td></tr>
@@ -459,7 +485,8 @@ mts.export_measures()</code></pre>
 <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Previous / next image when the main canvas has focus.</td></tr>
 <tr><td><kbd>P</kbd></td><td>Play / pause the sequence.</td></tr>
 <tr><td><kbd>N</kbd> / <kbd>R</kbd> / <kbd>C</kbd></td><td>Jump to Reference and begin polygon / rectangle / circle ROI.</td></tr>
-<tr><td><kbd>Esc</kbd></td><td>Cancel an unfinished ROI, or a timeline bracket drag; in alignment, cancel pivot picking (otherwise cancel the dialog). Does not universally cancel plugin drawing.</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Cancel an unfinished ROI, or a timeline bracket drag. In the Affine Zone Tool, drop the unfinished zone (again: stop drawing). In alignment, cancel pivot picking (otherwise cancel the dialog).</td></tr>
+<tr><td><kbd>D</kbd> / <kbd>E</kbd>, <kbd>Ctrl</kbd> + <kbd>Z</kbd> / <kbd>Y</kbd></td><td>Affine Zone Tool: draw / edit zones; undo / redo a zone change.</td></tr>
 <tr><td><kbd>Space</kbd> + drag</td><td>Temporary pan on the main or alignment canvas.</td></tr>
 <tr><td><kbd>Ctrl</kbd>-click / <kbd>Shift</kbd>-click</td><td>Toggle selection / extend a row range in Point Manager, including selection through the image.</td></tr>
 <tr><td>Arrow / <kbd>Shift</kbd> + arrow</td><td>Move destination 1 / 10 px on the alignment canvas.</td></tr>
@@ -468,24 +495,25 @@ mts.export_measures()</code></pre>
 <tr><td><kbd>F5</kbd> / <kbd>F9</kbd> / <kbd>Shift</kbd> + <kbd>F5</kbd></td><td>Script Editor: run script / run selection or line / stop.</td></tr>
 <tr><td><kbd>F1</kbd></td><td>Open help.</td></tr>
 </tbody></table></div>
-<p><strong>Mouse reminders:</strong> wheel to zoom (over the timeline: step frames); middle/right-drag to pan in the main view; right-drag or Space+drag in alignment. Right-click closes an ROI polygon; in Affine Zone Tool it closes the zone and continues drawing. Use Finish Zone to stop.</p>
+<p><strong>Mouse reminders:</strong> wheel to zoom (over the timeline: step frames); middle/right-drag to pan in the main view; right-drag or Space+drag in alignment. Right-click closes an ROI polygon; in the Affine Zone Tool it closes the zone and continues drawing (<strong>Done</strong> stops), and in Edit mode it removes the vertex under the pointer.</p>
 <p class="small">In this manual, Expand all references exposes technical details for your browser’s Find command (<kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>⌘</kbd>+<kbd>F</kbd>). Printing automatically includes reference panels.</p>
 </section>
 
 <section id="troubleshooting">
-<h2><span class="num">15</span>Troubleshooting &amp; terms</h2>
+<h2><span class="num">17</span>Troubleshooting &amp; terms</h2>
 <div class="table-wrap"><table><thead><tr><th scope="col">Symptom</th><th scope="col">What to check</th></tr></thead><tbody>
 <tr><td>Define, Corners, or Grid is unavailable</td><td>Load images. Define requires the reference image; Corners and Grid require a completed ROI and always detect on Reference. Add can seed manually without an ROI.</td></tr>
 <tr><td>Run or Export is unavailable</td><td>Run needs seeds. Export needs at least one active point valid throughout the forward pass. Undo excessive filtering or improve and rerun tracking.</td></tr>
 <tr><td>Changing Reference / Last asks to discard work</td><td>A tracking result belongs to its range, and the ROI and seeds to the reference image. Save the project first if you may need them again, then confirm.</td></tr>
 <tr><td>Markers disappeared</td><td>Check Show trackers and opacity; display a frame within the tracked range. Seeds appear only at Reference. Failed/excluded points may be hidden.</td></tr>
-<tr><td>Image load fails</td><td>Check supported formats, readable files, and matching dimensions. Use pair mode for two differently sized images. If files changed on disk, reopen and retrack.</td></tr>
+<tr><td>Image load fails</td><td>Check supported formats, readable files, and matching dimensions. For exactly two differently sized images, see <a href="#pairs">image pairs</a>. If files changed on disk, reopen and retrack.</td></tr>
+<tr><td>Points drift or get lost where the light changes</td><td>Apply a <a href="#normalize">normalization</a> and run tracking again, or switch to affine Lucas–Kanade or DIC, which ignore brightness changes.</td></tr>
 <tr><td>An analysis says “Could not open”</td><td>Hover the row for the reason. Its images may have moved or changed since it was saved; restore them and click the row again. For a folder whose project cannot be opened, right-click → <strong>Open Images Without the Project</strong>.</td></tr>
 <tr><td>Trackers or pair setup will not reopen</td><td>Open matching original images in the same order. Restore missing sources; ensure pair geometry matches. An identity mismatch prevents loading unrelated data.</td></tr>
 <tr><td>Cleanup changed nothing</td><td>Enable a filter, tighten its threshold, and apply. Changing max only adjusts scale. To restore excluded tracks, undo; resetting thresholds is different.</td></tr>
-<tr><td>Zone / strain result is missing</td><td>Use at least three non-collinear valid points, and enough points for the chosen RANSAC sample size. Check the selected zone and frame. Missing/NaN results are not zero deformation.</td></tr>
+<tr><td>Zone / strain result is missing</td><td>Use at least three non-collinear valid points, and enough points for the chosen RANSAC sample size. Check the selected zone and frame. Missing/NaN results are not zero deformation. Zones disappeared? They are removed when the reference frame changes or other images are opened.</td></tr>
 <tr><td>MTS cannot find a reference</td><td>Check channel, offset, crop, search window, and sensor coverage. For preforce, a sample must exceed the threshold. Inspect detection and use override when appropriate.</td></tr>
-<tr><td>Pressure alignment fails</td><td>Check required CSV columns, finite ordered times, and increasing image modification times. A copied set with identical timestamps has no usable timing span.</td></tr>
+<tr><td>Pressure alignment fails</td><td>Check the required CSV columns and finite, increasing logger times. The image file names must carry the capture time (<code>Image_&lt;epoch ms&gt;</code> or <code>Image_YYYYMMDDHHMMSSmmm</code>), and the frames must fall inside the pressure log’s time range.</td></tr>
 <tr><td>A plugin button is disabled or missing</td><td>A missing button means the plugin is disabled: enable it in <strong>Plugins → Manage Plugins…</strong>. A disabled button has failed to load: read its error tooltip or the Plugin Manager, check installation, and reload. A plugin’s internal controls may instead be waiting for images, a reference, tracking, or enough valid points.</td></tr>
 </tbody></table></div>
 <details class="reference"><summary>Small glossary</summary><div class="detail-body"><dl class="glossary">

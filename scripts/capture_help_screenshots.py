@@ -163,10 +163,41 @@ def capture_mts(scratch, shot, settle):
     print("MTS checks passed: load, crop, reference, tracking, RANSAC, both exports.")
 
 
+def capture_normalization(host, scratch, base, shot, settle):
+    """The Normalize Intensity window on a flickering sequence, opened as another analysis."""
+    import time
+    import cv2
+    import numpy as np
+    from PySide6.QtTest import QTest
+
+    folder = scratch / "flicker"
+    folder.mkdir()
+    gains = (1.0, .82, 1.12, .9, .7, 1.05, .86, 1.15)
+    for t, gain in enumerate(gains):
+        frame = np.clip(base.astype(np.float32) * gain + 6 * np.sin(t), 0, 255).astype(np.uint8)
+        assert cv2.imwrite(str(folder / f"frame_{t:02d}.png"), frame)
+    host.session.open_directory(folder, new_analysis=True)
+    host._go_to_frame(4)
+    host._open_normalization()
+    dialog = host._normalization_dialog
+    dialog.resize(560, 900)
+    dialog.set_region((40, 30, 560, 360))
+    dialog.method_combo.setCurrentIndex(dialog.method_combo.findData("linear"))
+    deadline = time.time() + 60
+    while not dialog.scan_done():  # the range chart reads its histograms on a thread
+        assert time.time() < deadline, "the histogram scan did not finish"
+        dialog._scan.wait(0.05)
+        settle()
+    QTest.qWait(dialog.CURVE_DELAY_MS + 60)
+    shot(dialog, "normalize.png")
+    dialog.close()
+    settle()
+
+
 def capture(scratch):
     import cv2
     import numpy as np
-    from PySide6.QtCore import QPointF, QRect, Qt
+    from PySide6.QtCore import QRect, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QMessageBox
     from unittest.mock import patch
@@ -257,20 +288,16 @@ def capture(scratch):
 
     zones = AffineZonesWindow(PluginContext(host, "affine_zones"),
                               host.session.plugin("affine_zones"))
-    zones.resize(820, 260)
+    zones.resize(760, 360)
     zones.show()
-    zones._start_zone()
-    for x, y in ((65, 55), (345, 55), (345, 365), (65, 365)):
-        zones._tool.on_press(QPointF(x, y), None)
-    zones._finish_zone(continue_drawing=True)
-    for x, y in ((365, 55), (575, 55), (575, 365), (365, 365)):
-        zones._tool.on_press(QPointF(x, y), None)
-    zones._finish_zone()
+    # Two zones, as Draw adds them (through the engine command, so they are undoable).
+    zones._edit(zones.engine.add_zone, [(65, 55), (345, 55), (345, 365), (65, 365)])
+    zones._edit(zones.engine.add_zone, [(365, 55), (575, 55), (575, 365), (365, 365)])
     host._go_to_frame(11)
-    zones.table.selectRow(0)
+    zones.select_zone(0)
     shot(zones, "zones-controls.png")
     zones._open_gauge()
-    zones._gauge_window.resize(820, 520)
+    zones._gauge_window.resize(820, 620)
     zones._gauge_window.slider.setValue(11)
     shot(zones._gauge_window, "zones-gauge.png")
     zones.close()
@@ -293,6 +320,8 @@ def capture(scratch):
     assert series is not None and len(series.strain) == 12
     export_plot_csv(str(scratch / "pressure-strain.csv"), series, paths)
     pressure.close()
+
+    capture_normalization(host, scratch, base, shot, settle)
 
     pair = AlignedImagePairSequence([paths[0], paths[-1]], alignment=PairAlignment(
         mode="affine", affine_stretch=((.96, .012), (.012, 1.02)),
