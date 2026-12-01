@@ -304,7 +304,11 @@ QCheckBox::indicator {
     border-radius: 4px;
     background: #ffffff;
 }
-QCheckBox::indicator:checked { background: #2563eb; border-color: #2563eb; }
+QCheckBox::indicator:checked {
+    background: #2563eb;
+    border-color: #2563eb;
+    image: url(@ICON_DIR@/check-white.svg);
+}
 QCheckBox::indicator:disabled { background: #f0f1f3; border-color: #e3e6ea; }
 
 /* ---- Menus & status bar ---------------------------------------------- */

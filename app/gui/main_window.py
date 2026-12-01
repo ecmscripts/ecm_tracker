@@ -171,6 +171,7 @@ class MainWindow(QMainWindow):
         self._point_manager = None
         self._normalization_dialog = None
         self._tracker_lab = None
+        self.tracker_lab_memory = {}  # the Lab's setup B, probe count and order between openings
         self._scripts_running = False  # console/editor code is running: controls are locked
         self._progress_depth = 0  # open progress dialogs: plugin windows are locked
 

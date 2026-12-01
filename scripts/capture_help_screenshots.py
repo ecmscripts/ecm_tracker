@@ -4,7 +4,7 @@ Run from the repository: uv run python scripts/capture_help_screenshots.py [--on
 All experiment files and settings stay in a temporary directory. Only the manual's
 PNG assets are written into the repository. No personal plugins are loaded.
 ``--only mts`` captures just the MTS Uniaxial figures (``mts-*.png``), ``--only lab`` just the
-Tracker Lab (``tracker-lab.png``).
+Tracker Lab (``tracker-lab.png``, ``window-size.png``).
 """
 from datetime import datetime
 from pathlib import Path
@@ -168,8 +168,9 @@ def capture_mts(scratch, shot, settle):
 
 
 def capture_lab(scratch, shot, settle):
-    """The Tracker Lab on a sequence with a reflection passing over part of the specimen: the
-    applied settings lose the points under it, the draft (recover lost points) finds them again."""
+    """The Tracker Lab on a sequence with a reflection passing over part of the specimen: setup
+    A (the settings in use) loses the points under it, setup B (recover lost points) finds them
+    again."""
     import cv2
     import numpy as np
     from PySide6.QtWidgets import QMessageBox
@@ -201,25 +202,40 @@ def capture_lab(scratch, shot, settle):
                       lambda window: TrackerLabDialog(window, background=False)):
         host._open_tracker_lab()
     lab = host._tracker_lab
+    lab.resize(1460, 940)
     settle()
-    applied = lab.result("applied")
-    lost = np.flatnonzero(applied.status_fw[-1] == 0)
-    assert lost.size, "the demonstration needs points the applied settings lose"
-    lab.form.field("recover").setChecked(True)
+    first = lab.result("a")
+    lost = np.flatnonzero(first.status_fw[-1] == 0)
+    assert lost.size, "the demonstration needs points setup A loses"
+    lab.cards["b"].form.field("recover").setChecked(True)
     lab._schedule(now=True)
     settle()
-    draft = lab.result("draft")
-    assert draft is not None and draft.has_recovered
-    found = [int(k) for k in lost if draft.status_fw[-1, k]]
+    second = lab.result("b")
+    assert second is not None and second.has_recovered
+    found = [int(k) for k in lost if second.status_fw[-1, k]]
     assert found, "the demonstration needs a point that recovery finds again"
     lab.select_probe(found[0])
     host.session.set_current_frame(9)
     settle()
     shot(lab, "tracker-lab.png")
+    # The window-size search, for setup B switched to DIC.
+    form = lab.cards["b"].form
+    form.method.setCurrentIndex(form.method.findData("dic"))
+    lab._schedule(now=True)
+    settle()
+    sizes = lab.open_size_search("b")
+    sizes.resize(820, 640)
+    sizes.start()
+    settle()
+    assert sizes.search is not None and sizes._finished, "the window-size search did not finish"
+    print(f"Window-size search: {sizes.search.param} {sizes.search.best} of "
+          f"{sizes.search.low}..{sizes.search.high}", flush=True)
+    shot(sizes, "window-size.png")
+    sizes.close()
     lab.close()
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
         host.close()
-    print("Tracker Lab checks passed: probes lost by the applied settings, recovered by the draft.")
+    print("Tracker Lab checks passed: probes lost by setup A, recovered by setup B.")
 
 
 def capture_normalization(host, scratch, base, shot, settle):

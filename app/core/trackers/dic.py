@@ -379,6 +379,7 @@ class DigitalImageCorrelation(TrackingAlgorithm):
     label = "Digital image correlation (DIC)"
     description = ("Subset matching by ZNCC with sub-pixel IC-GN refinement. "
                    "Quality is reported as 1 − ZNCC (0 = perfect match).")
+    size_param = "subset_radius"
     params = (
         Param("subset_radius", 15, "subset radius (px)", 3, 100,
               help="Half-width of the square correlation subset: 15 gives 31 × 31 px. Larger subsets "

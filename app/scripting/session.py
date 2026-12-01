@@ -53,6 +53,7 @@ import math
 import os
 import shutil
 import tempfile
+import time
 import weakref
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -1434,6 +1435,90 @@ class Session:
         if result is None:
             raise OperationCancelled("The preview was cancelled.")
         return result
+
+    def optimize_window_size(self, points=None, *, method: Optional[str] = None,
+                             low: Optional[int] = None, high: Optional[int] = None,
+                             survival_tolerance: Optional[float] = None,
+                             error_tolerance: Optional[float] = None,
+                             progress: Optional[ProgressCb] = None, **params):
+        """Find the smallest good window size for a tracker by trying sizes on a few seed
+        points (``points``: seed indices, default :meth:`probe_points`).
+
+        ``method`` and the keyword parameters are as for :meth:`preview_track`; the size
+        parameter (``win_size`` for Lucas-Kanade, ``subset_radius`` for DIC) is tried from
+        ``low`` to ``high`` (default: about 0.4x to 2.5x of its current value). A size is
+        acceptable when it keeps about as many probe positions as the best size (within
+        ``survival_tolerance``, a share, default 0.05, and at least one probe) and has about its
+        forward-backward error (within ``error_tolerance``, relative, default 0.25); the
+        smallest acceptable size is recommended (see :mod:`app.core.size_search`).
+
+        Returns a :class:`~app.core.size_search.SizeSearch` (``.best``, ``.trials``,
+        ``.explanation``, ``.params_for(value)``). Nothing is changed and nothing is recorded:
+        apply a size with :meth:`set_tracking_params`. Raises :class:`OperationCancelled` if
+        cancelled."""
+        from app.core import size_search
+        from app.core.probe import FrameStore, run_probe
+
+        self._require_sequence()
+        s = self.state
+        features = s.features
+        if features is None or len(features) == 0:
+            raise SessionError("No seed points to track. Detect or add seeds first.")
+        algorithm = trackers.get(s.tracking_method if method is None else method)
+        param = size_search.size_param(algorithm.id)
+        if param is None:
+            raise SessionError(f"{algorithm.label or algorithm.id} has no window size to optimize")
+        merged = _strict_params(algorithm.label or algorithm.id, algorithm.validate,
+                                s.tracking_params_for(algorithm.id), params)
+        default_low, default_high = size_search.default_range(param, int(merged[param.name]))
+        low = default_low if low is None else low
+        high = default_high if high is None else high
+        survival_tolerance = (size_search.DEFAULT_SURVIVAL_TOLERANCE
+                              if survival_tolerance is None else survival_tolerance)
+        error_tolerance = (size_search.DEFAULT_ERROR_TOLERANCE
+                           if error_tolerance is None else error_tolerance)
+        try:
+            size_search.check_limits(param, low, high)
+            size_search.check_tolerances(survival_tolerance, error_tolerance)
+        except size_search.SizeSearchError as exc:
+            raise ValueError(str(exc)) from None
+        if points is None:
+            indices = [int(i) for i in self.probe_points()]
+        else:
+            indices = [_index(i, "seed index") for i in points]
+            if len(indices) < 2 or len(set(indices)) != len(indices):
+                raise ValueError("Give at least two different seed indices")
+            if any(not 0 <= i < len(features) for i in indices):
+                raise IndexError(f"Seed indices must be in 0..{len(features) - 1}")
+        store = FrameStore(s.frames)  # every size reads the same frames: decode them once
+        steps = max(1, 2 * (s.last_index - s.reference_index))
+        points_xy = features[indices].copy()
+        budget = (size_search.INITIAL_TRIALS + size_search.MAX_REFINEMENTS + 1) * steps
+        with self._progress("Trying window sizes...", budget, 500, progress) as cb:
+            number = [0]
+
+            def started(index, _estimate, _value):
+                number[0] = index
+
+            def evaluate(value):
+                start = time.perf_counter()
+
+                def report(done, _total):
+                    return cb(min(budget - 1, number[0] * steps + done), budget)
+
+                result = run_probe(store, s.reference_index, s.last_index, points_xy,
+                                   algorithm.id, dict(merged, **{param.name: value}),
+                                   None if cb is None else report)
+                return None if result is None else (result, time.perf_counter() - start)
+
+            found = size_search.search(evaluate, algorithm.id, merged, low, high,
+                                       survival_tolerance=survival_tolerance,
+                                       error_tolerance=error_tolerance, started=started)
+            if found is not None and cb is not None:
+                cb(budget, budget)
+        if found is None:
+            raise OperationCancelled("The window size search was cancelled.")
+        return found
 
     @command
     def clear_tracking(self) -> None:

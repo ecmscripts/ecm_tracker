@@ -185,6 +185,7 @@ class TrackerForm:
             rows, fields = [], {}
             if algorithm.description:
                 description = QLabel(algorithm.description)
+                description.setObjectName("algorithmDescription")
                 description.setWordWrap(True)
                 form.addRow(description)
                 rows.append(description)
@@ -218,6 +219,10 @@ class TrackerForm:
     def field(self, name: str, method: str = None) -> QWidget:
         """The editor of parameter ``name`` (of ``method``, default: the selected algorithm)."""
         return self._fields[method or self.method.currentData()][name]
+
+    def label(self, name: str, method: str = None):
+        """The row label of parameter ``name`` (of ``method``, default: the selected algorithm)."""
+        return self._form.labelForField(self.field(name, method))
 
     def values(self):
         """``(method, params)`` of the selected algorithm."""

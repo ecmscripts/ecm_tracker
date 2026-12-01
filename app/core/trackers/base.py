@@ -158,6 +158,10 @@ class TrackingAlgorithm:
     #: in fixed-size chunks, one step per chunk, and may spread the chunks over worker
     #: processes, which import the algorithm's module to find it in the registry.
     parallel: bool = False
+    #: The name of the parameter that sets the window size (the one :meth:`window_size` reads,
+    #: an integer with ``low``/``high``), or None. It lets the window-size search
+    #: (:mod:`app.core.size_search`) try other sizes.
+    size_param: Optional[str] = None
 
     @property
     def settings_section(self) -> str:

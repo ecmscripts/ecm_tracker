@@ -91,6 +91,16 @@ preview.status_fw[-1].mean()              # share still valid on the last frame
 preview.loss_reason_fw, preview.lost_at() # why (a trackers.LOSS_REASONS code) and on which cut
                                           # frame each point's own track ended (-1: it did not)
 
+# the window size: try sizes on the probes, recommend the smallest one close to the best sizes
+# on both counts (probe positions kept, forward-backward error); see app/core/size_search.py
+found = session.optimize_window_size()    # the current method; win_size / subset_radius from
+                                          # about 0.4x to 2.5x of its current value
+found = session.optimize_window_size(method="dic", low=6, high=40,
+                                     survival_tolerance=0.05, error_tolerance=0.25)
+found.best, found.explanation, found.notes
+[(t.value, t.survival, t.error, t.acceptable) for t in found.trials]
+session.set_tracking_params(**{found.param: found.best})  # applying it is up to you
+
 # cleanup (each keyword enables one filter; undo with undo_cleanup())
 session.cleanup(fb_mean=0.5, fb_max=2.0, fw_failures=0, distance=15, drop_left_image=True, drop_left_roi=True)
 session.cleanup(fw_failures=0, bw_failures=0)  # only complete tracks (the dialog's "Remove incomplete tracks")
@@ -216,7 +226,8 @@ Rules the kernel enforces (the same ones the GUI enforces):
   with `recover=True`, where a point can be invalid on some frames and valid again later
   (`recovered()` marks those positions). Positions where `valid()` is False are frozen at the
   last valid one and are never measurements.
-* `preview_track()` and `probe_points()` are reads: they change nothing and are not recorded.
+* `preview_track()`, `probe_points()` and `optimize_window_size()` are reads: they change
+  nothing and are not recorded.
 * Long commands report progress (a cancellable dialog in the GUI, a one-line counter
   headless). Cancelling raises `OperationCancelled`.
 

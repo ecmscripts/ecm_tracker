@@ -11,7 +11,9 @@ Lab window and ``session.preview_track`` share:
 * :class:`FrameStore` keeps the decoded frames of the tracked range, so trying other settings
   again and again decodes every frame only once.
 * :func:`run_probe` tracks the probes (in this process, recording each point's local
-  deformation) and :func:`summarize` condenses the outcome.
+  deformation) and :func:`summarize` condenses the outcome; :func:`outcomes` and
+  :func:`frame_states` classify it per probe and per frame, and :func:`compare` says in words
+  how two settings fare on the same probes.
 * :func:`explain` says in words what happened to one probe, and :func:`patches` cuts the
   images that show it: the point's reference window next to the current frame, resampled back
   into the reference shape, where a correct track stands still.
@@ -146,6 +148,40 @@ def run_probe(frames, reference_index: int, last_index: int, points, method: str
                  workers=1, record_shapes=True)
 
 
+#: What happened to a probe over the whole range in the forward pass (:func:`outcomes`):
+#: tracked on every frame by its own track, valid on the last frame only thanks to recovery
+#: (it was lost on the way and found again), or without a position on the last frame.
+TRACKED_THROUGHOUT, FOUND_AGAIN, LOST_POINT = 0, 1, 2
+#: What a probe has on one frame of the forward pass (:func:`frame_states`), ordered by how
+#: much it says: a frame that shows several states at once (a narrow chart) shows the largest.
+ON_TRACK, RECOVERED_HERE, NO_POSITION, LOST_HERE = 0, 1, 2, 3
+
+
+def outcomes(result: TrackerResult) -> np.ndarray:
+    """``(P,)`` uint8: :data:`TRACKED_THROUGHOUT`, :data:`FOUND_AGAIN` or :data:`LOST_POINT`
+    for every point of ``result`` (the forward pass)."""
+    valid = result.status_fw.astype(bool)
+    codes = np.full(result.n_points, TRACKED_THROUGHOUT, dtype=np.uint8)
+    codes[~valid.all(axis=0) | result.recovered_fw.any(axis=0)] = FOUND_AGAIN
+    codes[~valid[-1]] = LOST_POINT
+    return codes
+
+
+def frame_states(result: TrackerResult) -> np.ndarray:
+    """``(F, P)`` uint8: what every point has on every frame of the forward pass. The frame its
+    own track ended on is :data:`LOST_HERE` (unless it was found again right there), later frames
+    without a position :data:`NO_POSITION`, recovered ones :data:`RECOVERED_HERE`."""
+    valid = result.status_fw.astype(bool)
+    states = np.where(valid, ON_TRACK, NO_POSITION).astype(np.uint8)
+    states[valid & result.recovered_fw] = RECOVERED_HERE
+    lost = result.lost_at()
+    columns = np.flatnonzero(lost >= 0)
+    rows = lost[columns]
+    missing = ~valid[rows, columns]
+    states[rows[missing], columns[missing]] = LOST_HERE
+    return states
+
+
 @dataclass(frozen=True)
 class ProbeSummary:
     """What a preview run did to its probe points."""
@@ -158,11 +194,17 @@ class ProbeSummary:
     fb_median: float  # median of the finite mean FB errors, px (NaN: none)
     valid_share: float  # share of all point-frames with a valid position
     seconds: Optional[float] = None  # how long the run took
+    tracked: int = 0  # tracked on every frame by their own track (no loss, nothing recovered)
 
     @property
     def lost(self) -> int:
         """Points without a valid position on the last frame."""
         return self.n_points - self.valid_last
+
+    @property
+    def found_again(self) -> int:
+        """Points valid on the last frame that were lost on the way and found again."""
+        return self.valid_last - self.tracked
 
 
 def summarize(result: TrackerResult, seconds: Optional[float] = None) -> ProbeSummary:
@@ -177,7 +219,63 @@ def summarize(result: TrackerResult, seconds: Optional[float] = None) -> ProbeSu
         fb_median=float(np.median(fb)) if fb.size else float("nan"),
         valid_share=float(valid.mean()),
         seconds=seconds,
+        tracked=int((outcomes(result) == TRACKED_THROUGHOUT).sum()),
     )
+
+
+def compare(a: TrackerResult, b: TrackerResult, seconds_a: Optional[float] = None,
+            seconds_b: Optional[float] = None, names=("A", "B")) -> str:
+    """A sentence or two on how the probes fare with ``b`` against ``a`` (both of the same
+    probes): how many reach the last frame, the forward-backward error, the time (``seconds_*``:
+    the tracking time of each run, without decoding frames), and on how many probes they differ.
+    """
+    first, second = names
+    if a.n_points != b.n_points:
+        raise ValueError("Both results must be of the same probe points")
+    sa, sb = summarize(a), summarize(b)
+    n = sa.n_points
+    parts = []
+    gain = sb.valid_last - sa.valid_last
+    if gain:
+        more = "more" if gain > 0 else "fewer"
+        parts.append(f"{second} brings {abs(gain)} {more} probe{'s' if abs(gain) != 1 else ''} to "
+                     f"the last frame ({sb.valid_last} of {n} against {sa.valid_last})")
+    elif sa.valid_last == n:
+        parts.append(f"Both bring all {n} probes to the last frame")
+    else:
+        parts.append(f"Both bring {sa.valid_last} of {n} probes to the last frame")
+    fa, fb = sa.fb_median, sb.fb_median
+    if np.isfinite(fa) and np.isfinite(fb) and fa > 0 and fb > 0:
+        ratio = fb / fa
+        values = f"({_px(fb)} against {_px(fa)})"
+        if ratio >= 1.2:
+            amount = f"{ratio:.1f}×" if ratio >= 2 else f"{(ratio - 1) * 100:.0f} %"
+            parts.append(f"its median forward–backward error is {amount} larger {values}")
+        elif ratio <= 1 / 1.2:
+            amount = f"{1 / ratio:.1f}×" if ratio <= 0.5 else f"{(1 - ratio) * 100:.0f} %"
+            parts.append(f"its median forward–backward error is {amount} smaller {values}")
+        else:
+            parts.append(f"its median forward–backward error is about the same {values}")
+    if seconds_a and seconds_b and seconds_a > 0.05 and seconds_b > 0.05:
+        ratio = seconds_b / seconds_a
+        if ratio >= 1.5:
+            parts.append(f"it is {ratio:.1f}× slower")
+        elif ratio <= 1 / 1.5:
+            parts.append(f"it is {1 / ratio:.1f}× faster")
+    text = parts[0]
+    if len(parts) > 1:
+        text += "; " + "; ".join(parts[1:])
+    text += "."
+    differ = int(((outcomes(a) != outcomes(b)) | (a.lost_at() != b.lost_at())).sum())
+    if differ:
+        text += (f" {first} and {second} treat {differ} of the {n} probes differently.")
+    else:
+        text += f" {first} and {second} treat every probe alike."
+    return text
+
+
+def _px(value: float) -> str:
+    return f"{value:.2g} px" if value < 0.01 else f"{value:.3g} px"
 
 
 def estimate_full_run(seconds: float, decode_seconds: float, n_probes: int, n_points: int,

@@ -292,8 +292,60 @@ def test_preview_reads_the_normalized_frames():
     assert np.array_equal(full.coords_fw[:, indices], evened.coords_fw)
 
 
+
+
+def test_outcomes_frame_states_and_comparison():
+    frames, seeds, _ = _frames()
+    plain = probe.run_probe(frames, 0, N_FRAMES - 1, seeds, "lk_affine", _params("lk_affine"))
+    found = probe.run_probe(frames, 0, N_FRAMES - 1, seeds, "lk_affine", _params("lk_affine", recover=True))
+    lost = np.flatnonzero(plain.status_fw[-1] == 0)
+    kept = np.flatnonzero(plain.status_fw.all(axis=0))
+    assert lost.size and kept.size
+
+    codes = probe.outcomes(plain)
+    assert (codes[lost] == probe.LOST_POINT).all() and (codes[kept] == probe.TRACKED_THROUGHOUT).all()
+    again = probe.outcomes(found)
+    assert (again[lost] == probe.FOUND_AGAIN).all() and (again[kept] == probe.TRACKED_THROUGHOUT).all()
+    for result in (plain, found):
+        summary = probe.summarize(result)
+        assert summary.tracked + summary.found_again + summary.lost == summary.n_points
+    assert probe.summarize(found).found_again == lost.size and probe.summarize(plain).found_again == 0
+
+    # Per frame: tracked up to the loss, "lost here" on that frame, nothing after it ...
+    states = probe.frame_states(plain)
+    assert states.shape == (N_FRAMES, len(seeds)) and states.dtype == np.uint8
+    k = int(lost[0])
+    at = int(plain.lost_at()[k])
+    assert at == HIDDEN[0]
+    assert (states[:at, k] == probe.ON_TRACK).all() and states[at, k] == probe.LOST_HERE
+    assert (states[at + 1:, k] == probe.NO_POSITION).all()
+    assert (states[:, kept] == probe.ON_TRACK).all()
+    # ... and with recovery the frames it was found again on.
+    recovered = probe.frame_states(found)[:, k]
+    assert (recovered == probe.RECOVERED_HERE).sum() == int(found.recovered_fw[:, k].sum()) > 0
+    assert recovered[at] in (probe.LOST_HERE, probe.RECOVERED_HERE)
+
+    # The comparison in words.
+    text = probe.compare(plain, found)
+    assert text.startswith(f"B brings {lost.size} more probes to the last frame"), text
+    assert f"treat {lost.size} of the {len(seeds)} probes differently" in text, text
+    assert probe.compare(found, plain).startswith(f"B brings {lost.size} fewer probe")
+    same = probe.compare(plain, plain, 1.0, 3.0)
+    assert same.startswith("Both bring") and "about the same" in same and "3.0× slower" in same
+    assert "treat every probe alike" in same
+    assert "faster" in probe.compare(plain, plain, 3.0, 1.0)
+    assert "slower" not in probe.compare(plain, plain, 1.0, 1.2)
+    try:
+        probe.compare(plain, probe.run_probe(frames, 0, N_FRAMES - 1, seeds[:3], "lk_affine",
+                                             _params("lk_affine")))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("results of other probes cannot be compared")
+
+
 # ---------------------------------------------------------------------- the window
-def _window(background=False, seeds=True):
+def _window(background=False, seeds=True, window=None):
     global _APP
     from PySide6.QtWidgets import QApplication
 
@@ -303,13 +355,14 @@ def _window(background=False, seeds=True):
     from app.gui.tracker_lab import TrackerLabDialog
 
     frames, points, truth = _frames()
-    window = MainWindow()
-    window.resize(1100, 760)
-    window.show()
-    window.session.open_directory(_on_disk(frames))
-    if seeds:
-        window.session.set_seeds(points)
-    window.session.set_tracking_method("lk_affine", win_size=21)
+    if window is None:
+        window = MainWindow()
+        window.resize(1100, 760)
+        window.show()
+        window.session.open_directory(_on_disk(frames))
+        if seeds:
+            window.session.set_seeds(points)
+        window.session.set_tracking_method("lk_affine", win_size=21)
     with patch.object(main_window, "TrackerLabDialog",
                       lambda parent: TrackerLabDialog(parent, background=background)):
         window._open_tracker_lab()
@@ -329,8 +382,9 @@ def _settle(lab):
     raise AssertionError("the probes never finished")
 
 
-def test_lab_previews_a_draft_and_applies_it():
-    from PySide6.QtWidgets import QTableWidgetItem
+def test_lab_compares_two_setups_and_uses_either():
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
 
     window, lab, seeds = _window()
     try:
@@ -340,88 +394,140 @@ def test_lab_previews_a_draft_and_applies_it():
         probes = lab.probes()
         assert len(probes) == 24 and np.array_equal(probes, window.session.probe_points(24))
         _settle(lab)
-        applied = lab.result("applied")
-        assert applied is not None and lab.result("draft") is applied and lab.is_applied()
-        assert applied.n_points == 24 and np.array_equal(applied.coords_fw[0], seeds[probes])
-        assert not lab.apply_btn.isEnabled() and lab.run_btn.isEnabled()
-        assert lab.status_label.text() == "These are the applied settings."
-        lost = np.flatnonzero(applied.status_fw[-1] == 0)
-        assert lost.size >= 2
-        assert lab.summary.item(0, 1).text() == f"{24 - lost.size} of 24"
-        assert lab.summary.item(0, 0).text() == "Applied: Affine Lucas-Kanade"
-        assert lab.summary.item(1, 0).text() == "Draft: same as applied"
-        assert lab.table.rowCount() == 24
-        assert lab.table.item(int(lost[0]), 1).text() == f"lost at {HIDDEN[0]}"
-        assert lab.table.item(int(lost[0]), 4).text().startswith(f"Lost at frame {HIDDEN[0]}")
-        assert "usually recovers more" not in lab.estimate_label.text()
 
-        # Changing a value tracks the probes again with the draft; the session is untouched.
+        # Both setups open as the settings in use: one run, one lane, B says so.
+        a = lab.result("a")
+        assert a is not None and lab.result("b") is a and lab.same_setups()
+        assert lab.in_use("a") and lab.in_use("b")
+        assert a.n_points == 24 and np.array_equal(a.coords_fw[0], seeds[probes])
+        assert lab.cards["a"].in_use.isVisibleTo(lab) and not lab.cards["a"].use_btn.isVisibleTo(lab)
+        assert lab.cards["b"].subtitle.text() == "The same settings as A"
+        assert lab.run_btn.text() == "Run tracking with A = B" and lab.run_btn.isEnabled()
+        assert lab.status_label.text() == "Up to date"
+        lost = np.flatnonzero(a.status_fw[-1] == 0)
+        assert lost.size >= 2
+        assert lab.score_cards["a"].summary_text() == f"{24 - lost.size} of 24 probes reach the last frame"
+        assert "same settings as A" in lab.score_cards["b"].summary_text()
+        assert "same settings" in lab.verdict_label.text()
+        assert len(lab.grid._lanes) == 1
+        # Problems first: the lost probes lead the map, and the selection follows its top.
+        order = lab.grid.order()
+        assert set(order[:lost.size]) == set(lost.tolist()) and lab._selected == order[0]
+
+        # Changing B tracks the probes again with B; A is kept, the session is untouched.
         recorder = window.session.start_recording()
-        lab.form.field("recover").setChecked(True)
-        assert lab.busy() and not lab.is_applied() and lab.apply_btn.isEnabled()
+        lab.cards["b"].form.field("recover").setChecked(True)
+        assert lab.busy() and not lab.same_setups() and not lab.in_use("b") and lab.in_use("a")
+        assert lab.cards["b"].use_btn.isVisibleTo(lab) and lab.cards["a"].in_use.isVisibleTo(lab)
+        assert lab.cards["b"].subtitle.text() == "1 setting differs from A"
+        assert lab.cards["b"].form.label("recover").property("differs") == "b"
+        assert lab.cards["a"].form.label("recover").property("differs") == "a"
+        assert lab.cards["b"].form.label("win_size").property("differs") == ""
         assert lab.status_label.text() == "Tracking the probes…"
         _settle(lab)
-        draft = lab.result("draft")
-        assert draft is not applied and draft.has_recovered and draft.status_fw[-1].all()
-        assert lab.result("applied") is applied  # not tracked again: it was kept
+        b = lab.result("b")
+        assert b is not a and b.has_recovered and b.status_fw[-1].all()
+        assert lab.result("a") is a  # not tracked again: it was kept
         assert window.session.tracking_params["recover"] is False and window.state.result is None
-        assert lab.status_label.text() == "Preview, not applied yet."
-        assert lab.summary.item(1, 1).text() == "24 of 24" and lab.summary.item(1, 3).text() == str(lost.size)
-        assert lab.summary.item(1, 0).text() == "Draft: Affine Lucas-Kanade"
-        assert lab.table.item(int(lost[0]), 2).text().startswith("recovered on ")
-        assert f"all {len(seeds)} points" in lab.estimate_label.text()
+        assert lab.run_btn.text() == "Run tracking with A"
+        assert lab.score_cards["b"].summary_text() == "24 of 24 probes reach the last frame"
+        assert f"brings {lost.size} more probes" in lab.verdict_label.text()
         # Recovery starts from tracked neighbours, and only the probes are tracked here: the
         # window says that a full run finds more.
-        assert "usually recovers more" in lab.estimate_label.text()
+        assert "usually recovers more" in lab.footnote.text()
+        assert len(lab.grid._lanes) == 2
+        tip = lab._describe_cell(int(lost[0]), HIDDEN[0])
+        assert f"frame {HIDDEN[0]}" in tip and "A: lost here" in tip and "\nB: " in tip, tip
 
-        # The selected probe: a sentence, the patches, the curves; a click on the chart
-        # goes to that frame.
+        # The selected probe: what each setup did (frame numbers are links), the images, the
+        # curves; a click on a link or on the chart goes to that frame.
         lab.select_probe(int(lost[0]))
-        assert lab.selected_seed() == int(probes[lost[0]])
-        assert f"Probe {int(probes[lost[0]])}: Lost at frame {HIDDEN[0]}" in lab.detail_label.text()
-        assert "Found again" in lab.detail_label.text()
+        assert lab.selected_seed() == int(probes[lost[0]]) and not lab._auto_select
+        assert lab.probe_title.text() == f"Probe #{int(probes[lost[0]])}"
+        assert f'Lost at <a href="frame:{HIDDEN[0]}">frame {HIDDEN[0]}</a>' in lab.sentences["a"].text()
+        assert "Found again" in lab.sentences["b"].text()
+        lab._on_link(f"frame:{HIDDEN[0]}")
+        assert window.session.current_index == HIDDEN[0]
         window.session.set_current_frame(HIDDEN[1] + 1)
         _APP.processEvents()
-        assert lab.patch_view._images is not None and "Found again on this frame" in lab.patch_view._note
-        window.session.set_current_frame(HIDDEN[0])
-        assert lab.patch_view._note.startswith("No valid position") or lab.patch_view._note.startswith("Found again")
+        assert lab.patches.has_images()
+        captions = lab.patches.captions()
+        assert captions[0].startswith("no position") and captions[1].startswith("found again"), captions
         window.session.set_current_frame(1)
-        assert lab.patch_view._note.startswith("Tracked on this frame")
-        assert lab.chart._count == N_FRAMES and lab.chart._lost_at == HIDDEN[0]
-        assert len(lab.chart._lanes) == 2 and len(lab.chart._lanes[0][1]) == 2  # applied + draft
-        assert abs(lab.chart._lanes[0][2] - 0.25) < 1e-9  # the limit: 1 - minimum correlation
+        assert all(c.startswith("tracked") for c in lab.patches.captions())
+        assert lab.chart.frame_count == N_FRAMES
+        quality, distance = lab.chart.lanes()
+        assert len(quality[1]) == 2 and len(distance[1]) == 2  # A and B on one scale
+        assert abs(quality[2] - 0.25) < 1e-9  # the limit: 1 - minimum correlation
+        assert [lost_at for _c, lost_at, _f in lab.chart.markers()] == [HIDDEN[0], HIDDEN[0]]
         lab.chart.frameRequested.emit(6)
         assert window.session.current_index == 6
-        for widget in (lab, lab.patch_view, lab.chart, window.canvas):
+        # The map: arrows step through the frames and the probes.
+        QTest.keyClick(lab.grid, Qt.Key.Key_Right)
+        assert window.session.current_index == 7
+        row = lab._selected
+        QTest.keyClick(lab.grid, Qt.Key.Key_Down)
+        order = lab.grid.order()
+        assert lab._selected == order[min(order.index(row) + 1, len(order) - 1)]
+        for widget in (lab, lab.patches, lab.chart, lab.grid, window.canvas):
             assert not widget.grab().isNull()
 
-        # Going back to settings tried before is instant: their result was kept.
-        lab.form.field("recover").setChecked(False)
-        assert lab.result("draft") is applied and lab.is_applied()
-        lab.form.field("recover").setChecked(True)
-        _settle(lab)
-        assert lab.result("draft") is draft
-
-        # Apply: one recorded command; the draft is then the applied settings.
-        lab.apply_btn.click()
-        assert window.session.tracking_params["recover"] is True and lab.is_applied()
-        assert lab.result("applied") is draft and not lab.apply_btn.isEnabled()
+        # Use B: one recorded command; A keeps its settings and its result.
+        lab.cards["b"].use_btn.click()
+        assert window.session.tracking_params["recover"] is True
+        assert lab.in_use("b") and not lab.in_use("a")
+        assert lab.setup("a")[1]["recover"] is False
+        assert lab.result("a") is a and lab.result("b") is b
+        assert lab.cards["a"].use_btn.isVisibleTo(lab) and lab.run_btn.text() == "Run tracking with B"
         script = recorder.script()
         assert script.count("session.set_tracking_method(") == 1 and "recover=True" in script, script
         assert "preview" not in script
 
-        # Apply & Run applies and tracks all points; the Lab pauses meanwhile and resumes.
-        lab.form.field("win_size").setValue(23)
-        lab.run_btn.click()
+        # Use A and run: applies A and tracks all points; the Lab pauses meanwhile and resumes.
+        lab.cards["a"].use_and_run_action.trigger()
         _APP.processEvents()
         result = window.state.result
-        assert result is not None and result.n_points == len(seeds) and result.win_size == 23
-        assert result.has_recovered and window.session.tracking_params["win_size"] == 23
-        assert not lab._paused
+        assert result is not None and result.n_points == len(seeds)
+        assert window.session.tracking_params["recover"] is False and not result.has_recovered
+        assert not lab._paused and lab.in_use("a") and not lab.in_use("b")
         _settle(lab)
-        assert lab.is_applied() and lab.result("applied").win_size == 23
         window.session.stop_recording()
-        assert isinstance(lab.table.item(0, 0), QTableWidgetItem)
+
+        # Swap, copy and reset are instant: the results of settings tried before are kept.
+        lab.swap_setups()
+        assert lab.setup("a")[1]["recover"] is True and lab.setup("b")[1]["recover"] is False
+        assert lab.result("a") is b and lab.result("b") is a and not lab.busy()
+        lab.copy_setup("a", "b")
+        assert lab.same_setups() and lab.result("b") is b
+        lab.reset_setup("a")
+        lab.reset_setup("b")
+        assert lab.in_use("a") and lab.in_use("b") and lab.result("a") is a
+    finally:
+        close_discarding(window)
+
+
+def test_lab_compares_algorithms_that_measure_differently():
+    window, lab, seeds = _window()
+    try:
+        _settle(lab)
+        lk = lab.cards["a"].form
+        lk.method.setCurrentIndex(lk.method.findData("lk"))
+        lab.cards["b"].form.field("recover").setChecked(True)
+        _settle(lab)
+        assert lab.result("a").tracking_method == "lk" and lab.result("b").tracking_method == "lk_affine"
+        assert lab.cards["a"].subtitle.text() == "Another algorithm than B"
+        assert lab.cards["a"].form._form.labelForField(lk.method).property("differs") == "a"
+        assert not lab.in_use("a") and not lab.in_use("b")
+        assert lab.run_btn.text() == "Run tracking"  # neither: the settings in use
+        lab.select_probe(0)
+        titles = [title for title, _series, _limit in lab.chart.lanes()]
+        # An LK error and a correlation have no common scale: a lane each, then the FB lane.
+        assert titles == ["A: Match error", "B: 1 − correlation", "FB distance (px)"], titles
+        window.session.set_current_frame(3)
+        marks = lab._shown_markers()
+        assert {which for _r, which, *_ in marks} == {"a", "b"} and len(marks) == 2 * len(lab.probes())
+        window.canvas.repaint()
+        assert lab._paint_probes in window.canvas._overlays
     finally:
         close_discarding(window)
 
@@ -430,56 +536,59 @@ def test_lab_follows_the_session():
     window, lab, seeds = _window()
     try:
         _settle(lab)
-        first = lab.result("applied")
-        # Settings changed elsewhere: a draft that was simply the applied settings follows ...
+        first = lab.result("a")
+        # Settings changed elsewhere: setups that were simply the settings in use follow ...
         window.session.set_tracking_method("dic", subset_radius=10)
         _settle(lab)
-        assert lab.draft()[0] == "dic" and lab.is_applied()
-        assert lab.result("applied").tracking_method == "dic"
-        # ... a draft the user edited stays.
-        lab.form.field("subset_radius").setValue(12)
+        assert lab.setup("a")[0] == lab.setup("b")[0] == "dic" and lab.in_use("a") and lab.in_use("b")
+        assert lab.result("a").tracking_method == "dic"
+        # ... one the user edited stays.
+        lab.cards["b"].form.field("subset_radius").setValue(12)
         _settle(lab)
         window.session.set_tracking_params(min_zncc=0.6)
         _settle(lab)
-        assert lab.draft()[1]["subset_radius"] == 12 and not lab.is_applied()
-        assert lab.result("applied").tracking_params["min_zncc"] == 0.6
-        assert lab.result("draft").win_size == 25
+        assert lab.setup("b")[1]["subset_radius"] == 12 and not lab.in_use("b")
+        assert lab.setup("a")[1]["min_zncc"] == 0.6 and lab.in_use("a")
+        assert lab.result("a").tracking_params["min_zncc"] == 0.6
+        assert lab.result("b").win_size == 25
 
         # Another range: other frames are tracked.
         window.session.set_frame_range(last=N_FRAMES - 3)
         _settle(lab)
-        assert lab.result("draft").n_frames == N_FRAMES - 2
+        assert lab.result("b").n_frames == N_FRAMES - 2
+        assert lab.grid._count == N_FRAMES - 2
         assert np.array_equal(lab.probes(), window.session.probe_points(24))
 
         # Other seed points: the probes are chosen anew among them.
         window.session.set_seeds(seeds[:30])
         _settle(lab)
-        assert lab.probes().max() < 30 and lab.result("draft").n_points == len(lab.probes()) == 24
+        assert lab.probes().max() < 30 and lab.result("b").n_points == len(lab.probes()) == 24
         window.session.clear_seeds()
         _APP.processEvents()
-        assert len(lab.probes()) == 0 and lab.result("draft") is None and not lab.busy()
-        assert not lab.run_btn.isEnabled() and "seed points first" in lab.status_label.text()
+        assert len(lab.probes()) == 0 and lab.result("b") is None and not lab.busy()
+        assert not lab.run_btn.isEnabled() and lab.status_label.text() == "No seed points"
+        assert "seed points first" in lab.grid._hint and not lab.choose_btn.isEnabled()
         assert not lab.grab().isNull()
         window.session.set_seeds(seeds)
         _settle(lab)
-        assert len(lab.probes()) == 24 and lab.result("draft") is not None
+        assert len(lab.probes()) == 24 and lab.result("b") is not None
 
         # A normalization changes the frames the probes are tracked on.
-        before = lab.result("draft")
+        before = lab.result("b")
         window.session.set_normalization((20, 20, 220, 160), "linear")
         _settle(lab)
-        assert lab.result("draft") is not before
+        assert lab.result("b") is not before
 
         # While a script runs the window is locked and tracks nothing; then it carries on.
         window.set_scripts_running(True)
         assert not lab.isEnabled() and lab._paused and not lab.busy()
-        assert lab.status_label.text() == "Paused while the tracking runs."
-        lab.form.field("subset_radius").setValue(11)  # (as a script could not, but a signal can)
+        assert lab.status_label.text() == "Paused while the tracking runs"
+        lab.cards["b"].form.field("subset_radius").setValue(11)  # (as a script could not, but a signal can)
         assert not lab.busy()
         window.set_scripts_running(False)
         assert lab.isEnabled() and not lab._paused
         _settle(lab)
-        assert lab.result("draft").win_size == 23
+        assert lab.result("b").win_size == 23
 
         # Another sequence: the window closes (its probes belong to the old images).
         frames, _, _ = _frames(hidden=())
@@ -492,6 +601,30 @@ def test_lab_follows_the_session():
         close_discarding(window)
 
 
+def test_lab_remembers_setup_b_between_openings():
+    window, lab, seeds = _window()
+    try:
+        _settle(lab)
+        form = lab.cards["b"].form
+        form.method.setCurrentIndex(form.method.findData("dic"))
+        form.field("subset_radius", "dic").setValue(12)
+        lab.count_box.setValue(10)
+        lab.order_box.setCurrentIndex(lab.order_box.findData("seed"))
+        _settle(lab)
+        lab.close()
+        _APP.processEvents()
+        window, lab, _ = _window(window=window)
+        # A opens as the settings in use, B as it was left; the probe count and order too.
+        assert lab.setup("a")[0] == "lk_affine" and lab.in_use("a")
+        assert lab.setup("b")[0] == "dic" and lab.setup("b")[1]["subset_radius"] == 12
+        assert lab.count_box.value() == 10 and lab.order_box.currentData() == "seed"
+        _settle(lab)
+        assert len(lab.probes()) == 10 and lab.result("b").tracking_method == "dic"
+        assert lab.grid.order() == list(range(10))
+    finally:
+        close_discarding(window)
+
+
 def test_lab_probes_can_be_picked_on_the_image():
     from PySide6.QtCore import QPointF
 
@@ -499,13 +632,15 @@ def test_lab_probes_can_be_picked_on_the_image():
     try:
         _settle(lab)
         probes = lab.probes()
-        lab.count_box.setValue(8)
-        lab.pick_btn.click()
+        lab.count_box.setValue(8)  # chooses at once
         _settle(lab)
-        assert len(lab.probes()) == 8 and lab.result("draft").n_points == 8
+        assert len(lab.probes()) == 8 and lab.result("b").n_points == 8
+        lab.choose_btn.click()
+        _settle(lab)
+        assert len(lab.probes()) == 8
         lab.set_probes([5, 3, 3, 40])
         _settle(lab)
-        assert list(lab.probes()) == [3, 5, 40] and lab.table.rowCount() == 3
+        assert list(lab.probes()) == [3, 5, 40] and len(lab.grid.order()) == 3
         for bad in ([-1], [len(seeds)]):
             try:
                 lab.set_probes(bad)
@@ -516,23 +651,23 @@ def test_lab_probes_can_be_picked_on_the_image():
         # The picker takes the canvas; a click on a seed of the reference frame adds a probe,
         # a click on a probe selects it.
         window.add_points_action.setChecked(True)
-        lab.image_btn.setChecked(True)
+        lab.pick_btn.setChecked(True)
         assert window.canvas._interaction is lab._tool and not window.add_points_action.isChecked()
         window.session.set_current_frame(0)
         x, y = seeds[20]
         lab.handle_canvas_click(QPointF(float(x), float(y)))
         assert list(lab.probes()) == [3, 5, 20, 40] and lab.selected_seed() == 20
         _settle(lab)
-        assert lab.result("draft").n_points == 4
+        assert lab.result("b").n_points == 4 and lab.selected_seed() == 20
         x, y = seeds[40]
         lab.handle_canvas_click(QPointF(float(x), float(y)))
         assert lab.selected_seed() == 40 and len(lab.probes()) == 4
         lab.handle_canvas_click(QPointF(3.0, 3.0))  # nothing there: nothing happens
         assert lab.selected_seed() == 40 and len(lab.probes()) == 4
-        # On another frame a click selects the probe where the draft tracked it to.
+        # On another frame a click selects the probe where it was tracked to.
         window.session.set_current_frame(3)
         row = int(np.flatnonzero(lab.probes() == 5)[0])
-        px, py = lab.result("draft").coords_fw[3, row]
+        px, py = lab.result("b").coords_fw[3, row]
         lab.handle_canvas_click(QPointF(float(px), float(py)))
         assert lab.selected_seed() == 5
         x, y = seeds[10]
@@ -540,14 +675,14 @@ def test_lab_probes_can_be_picked_on_the_image():
         assert len(lab.probes()) == 4
 
         lab.remove_btn.click()
-        assert list(lab.probes()) == [3, 20, 40]
+        assert list(lab.probes()) == [3, 20, 40] and lab.selected_seed() is not None
         _settle(lab)
         # Another tool takes the canvas: the picker lets go, and its button shows it.
         window.pan_tool_action.setChecked(True)
         window.add_points_action.setChecked(True)
-        assert lab._tool is None and not lab.image_btn.isChecked()
-        lab.image_btn.setChecked(True)
-        lab.image_btn.setChecked(False)
+        assert lab._tool is None and not lab.pick_btn.isChecked()
+        lab.pick_btn.setChecked(True)
+        lab.pick_btn.setChecked(False)
         assert window.canvas._interaction is None
         lab.set_probes([7])
         _settle(lab)
@@ -555,7 +690,7 @@ def test_lab_probes_can_be_picked_on_the_image():
         assert len(probes) == 24
 
         # Closing gives the canvas back.
-        lab.image_btn.setChecked(True)
+        lab.pick_btn.setChecked(True)
         lab.close()
         _APP.processEvents()
         assert window._tracker_lab is None and window.canvas._interaction is None
@@ -567,34 +702,37 @@ def test_lab_probes_can_be_picked_on_the_image():
 def test_lab_without_seeds_and_with_failing_settings():
     window, lab, seeds = _window(seeds=False)
     try:
-        assert len(lab.probes()) == 0 and not lab.busy() and lab.result("draft") is None
-        assert "seed points first" in lab.status_label.text() and not lab.run_btn.isEnabled()
-        assert not lab.pick_btn.isEnabled() and not lab.grab().isNull()
+        assert len(lab.probes()) == 0 and not lab.busy() and lab.result("b") is None
+        assert lab.status_label.text() == "No seed points" and not lab.run_btn.isEnabled()
+        assert not lab.choose_btn.isEnabled() and not lab.grab().isNull()
         window.session.set_seeds(seeds)
         _settle(lab)
-        assert len(lab.probes()) == 24 and lab.result("draft") is not None
+        assert len(lab.probes()) == 24 and lab.result("b") is not None
 
-        # Settings the tracker refuses are reported in the window, and it recovers from them.
+        # Settings the tracker refuses are reported on their card; the other setup still works.
         from app.core.trackers import lk_affine
 
         def refuse(self, params):
             raise ValueError("this window size is not possible")
 
         with patch.object(lk_affine.AffineLucasKanade, "start_pass", refuse):
-            lab.form.field("win_size").setValue(25)
+            lab.cards["b"].form.field("win_size").setValue(25)
             _settle(lab)
-            assert lab.result("draft") is None and not lab.busy()
-            assert lab.status_label.text() == "this window size is not possible"
-            assert lab.patch_view._note == "this window size is not possible"
-        lab.form.field("win_size").setValue(27)
+            assert lab.result("b") is None and lab.result("a") is not None and not lab.busy()
+            card = lab.score_cards["b"]
+            assert "this window size is not possible" in card.message.text()
+            assert card.message.property("error") == "true"
+            assert "cannot be tracked" in lab.sentences["b"].text()
+            assert lab.status_label.text() == "Up to date"
+        lab.cards["b"].form.field("win_size").setValue(27)
         _settle(lab)
-        assert lab.result("draft").win_size == 27 and lab.status_label.text() == "Preview, not applied yet."
+        assert lab.result("b").win_size == 27
+        assert lab.score_cards["b"].message.property("error") == "false"
 
-        # "Back to the applied settings" drops the draft.
-        lab.reset_btn.click()
-        assert lab.is_applied() and lab.form.field("win_size").value() == 21 and not lab.reset_btn.isEnabled()
+        lab.reset_setup("b")
+        assert lab.in_use("b") and lab.cards["b"].form.field("win_size").value() == 21
         _settle(lab)
-        assert lab.result("draft") is lab.result("applied")
+        assert lab.result("b") is lab.result("a")
     finally:
         close_discarding(window)
 
@@ -617,27 +755,27 @@ def test_lab_never_uses_results_of_a_session_state_that_is_gone():
         result = reseed_and_track(window.session)  # (the run's progress pauses and resumes the Lab)
         assert result.n_points == 10 and window.state.result is result
         _settle(lab)
-        assert int(lab.probes().max()) < 10 and lab.result("draft").n_points == len(lab.probes())
+        assert int(lab.probes().max()) < 10 and lab.result("a").n_points == len(lab.probes())
 
         window.session.set_seeds(seeds)
         window.session.set_frame_range(last=4)
         _settle(lab)
-        assert lab.result("draft").n_frames == 5
+        assert lab.result("a").n_frames == 5
         window.set_scripts_running(True)  # paused: nothing is tracked until the script ends
         window.session.set_frame_range(last=N_FRAMES - 1)
-        assert lab.result("draft") is None and lab.result("applied") is None
+        assert lab.result("a") is None and lab.result("b") is None
         window.session.set_current_frame(8)  # a frame the kept results do not have
         window.canvas.repaint()
         _APP.processEvents()
         assert lab._paint_probes in window.canvas._overlays  # the overlay did not fail
-        assert lab.patch_view._images is None and not lab.grab().isNull()
+        assert not lab.patches.has_images() and not lab.grab().isNull()
         window.session.set_seeds(seeds[:12])  # and other seeds, still paused
-        assert int(lab.probes().max()) < 12 and lab.result("draft") is None
+        assert int(lab.probes().max()) < 12 and lab.result("a") is None
         window.canvas.repaint()
         window.set_scripts_running(False)
         _settle(lab)
-        assert lab.result("draft").n_frames == N_FRAMES
-        assert lab.result("draft").n_points == len(lab.probes()) == 12
+        assert lab.result("a").n_frames == N_FRAMES
+        assert lab.result("a").n_points == len(lab.probes()) == 12
         assert lab._paint_probes in window.canvas._overlays
     finally:
         close_discarding(window)
@@ -652,16 +790,16 @@ def test_lab_gives_the_canvas_back_and_ends_with_the_main_window():
         window._open_point_manager()
         _APP.processEvents()
         assert isinstance(window.canvas._interaction, PointSelectInteraction)
-        lab.image_btn.setChecked(True)
+        lab.pick_btn.setChecked(True)
         assert window.canvas._interaction is lab._tool
-        lab.image_btn.setChecked(False)  # the Point Manager selects by click again
+        lab.pick_btn.setChecked(False)  # the Point Manager selects by click again
         assert isinstance(window.canvas._interaction, PointSelectInteraction)
-        lab.image_btn.setChecked(True)
+        lab.pick_btn.setChecked(True)
         window._point_manager.close()
         window._open_point_manager()  # opening it takes the canvas from the picker
         assert isinstance(window.canvas._interaction, PointSelectInteraction)
-        assert lab._tool is None and not lab.image_btn.isChecked()
-        lab.form.field("win_size").setValue(25)
+        assert lab._tool is None and not lab.pick_btn.isChecked()
+        lab.cards["b"].form.field("win_size").setValue(25)
         lab._schedule(now=True)  # probes are being tracked when the main window closes
     finally:
         close_discarding(window)
@@ -670,29 +808,33 @@ def test_lab_gives_the_canvas_back_and_ends_with_the_main_window():
 
 
 def test_lab_keeps_exact_values_it_only_shows_rounded():
-    """A number box rounds to its decimals. A stored value with more of them is not a draft, and
-    applying another change must not round it."""
+    """A number box rounds to its decimals. A stored value with more of them is not an edit, and
+    using a setup with another change must not round it."""
     window, lab, _ = _window()
     try:
         _settle(lab)
         exact = dict(min_eig_threshold=0.00012345678, epsilon=0.0123456789)
         window.session.set_tracking_params(**exact)
         _settle(lab)
-        assert lab.form.field("min_eig_threshold").value() != exact["min_eig_threshold"]
-        assert lab.is_applied() and not lab.apply_btn.isEnabled() and not lab.reset_btn.isEnabled()
-        assert {k: lab.draft()[1][k] for k in exact} == exact
-        assert lab.result("draft") is lab.result("applied")
-        lab.form.field("win_size").setValue(25)
-        params = lab.draft()[1]
+        form = lab.cards["b"].form
+        assert form.field("min_eig_threshold").value() != exact["min_eig_threshold"]
+        assert lab.in_use("a") and lab.in_use("b") and lab.cards["b"].in_use.isVisibleTo(lab)
+        assert {k: lab.setup("b")[1][k] for k in exact} == exact
+        assert lab.result("b") is lab.result("a")
+        form.field("win_size").setValue(25)
+        params = lab.setup("b")[1]
         assert params["win_size"] == 25 and {k: params[k] for k in exact} == exact
-        lab.form.field("epsilon").setValue(0.02)  # this one the user did change
-        assert lab.draft()[1]["epsilon"] == 0.02
-        lab.apply_btn.click()
+        form.field("epsilon").setValue(0.02)  # this one the user did change
+        assert lab.setup("b")[1]["epsilon"] == 0.02
+        assert lab.use("b")
         applied = window.session.tracking_params
         assert applied["min_eig_threshold"] == exact["min_eig_threshold"]
-        assert applied["epsilon"] == 0.02 and applied["win_size"] == 25 and lab.is_applied()
+        assert applied["epsilon"] == 0.02 and applied["win_size"] == 25 and lab.in_use("b")
+        # Copying a setup keeps the exact values too.
+        lab.copy_setup("b", "a")
+        assert lab.setup("a") == lab.setup("b") and lab.in_use("a")
         # The Tracker dialog's form, on its own, reports the shown values.
-        assert lab.form.values()[1]["min_eig_threshold"] == lab.form.field("min_eig_threshold").value()
+        assert form.values()[1]["min_eig_threshold"] == form.field("min_eig_threshold").value()
     finally:
         close_discarding(window)
 
@@ -702,25 +844,26 @@ def test_lab_tracks_on_a_background_thread_and_drops_stale_results():
     try:
         assert lab._runner.background
         _settle(lab)
-        applied = lab.result("applied")
+        applied = lab.result("a")
         assert applied is not None
         direct = track(ImageSequence(discover(window.state.source_dir)), 0, N_FRAMES - 1,
                        seeds[lab.probes()], dict(window.session.tracking_params), method="lk_affine")
         assert _same_result(applied, direct)  # the thread tracks what the pipeline tracks
 
         # Two changes in quick succession: the first run is abandoned, its results are dropped.
-        lab.form.field("win_size").setValue(17)
+        form = lab.cards["b"].form
+        form.field("win_size").setValue(17)
         lab._schedule(now=True)
         token = lab._runner.token
-        lab.form.field("win_size").setValue(19)
+        form.field("win_size").setValue(19)
         lab._schedule(now=True)
         assert lab._runner.token > token
         _settle(lab)
-        assert lab.result("draft").win_size == 19
+        assert lab.result("b").win_size == 19
         assert all(entry[0].win_size != 17 for entry in lab._results.values())
 
         # Closing while probes are tracked ends the run quietly.
-        lab.form.field("win_size").setValue(25)
+        form.field("win_size").setValue(25)
         lab._schedule(now=True)
         lab.close()
         lab.wait(30)
@@ -731,6 +874,49 @@ def test_lab_tracks_on_a_background_thread_and_drops_stale_results():
         assert window.state.result is not None
     finally:
         close_discarding(window)
+
+
+def test_probe_map_shows_every_frame_and_reports_clicks():
+    global _APP
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QColor
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    _APP = QApplication.instance() or QApplication([])
+    from app.gui.tracker_lab import STATE_HEX, ProbeGrid, _nice_step
+
+    assert [_nice_step(12, 10), _nice_step(1000, 10), _nice_step(5, 10), _nice_step(60, 4)] == [2, 100, 1, 20]
+    grid = ProbeGrid()
+    grid.resize(400, 200)
+    grid.show()
+    frames, points = 1000, 3
+    states = np.zeros((frames, points), dtype=np.uint8)
+    states[500, 1] = probe.LOST_HERE  # one frame among a thousand
+    states[501:, 1] = probe.NO_POSITION
+    grid.set_data(10, frames, ["#1", "#2", "#3"], [("A", QColor("#2563eb"), states)], [2, 0, 1])
+    _APP.processEvents()
+    # A column of the narrow map that covers several frames shows the one that says most.
+    left, width = grid._lanes_span()
+    image = grid._lane_image(0, int(width))
+    middle = int(width * 500 / frames)
+    columns = {image.pixelColor(x, 1).name() for x in range(max(0, middle - 1), middle + 2)}
+    assert STATE_HEX[probe.LOST_HERE] in columns, columns
+    assert image.pixelColor(0, 0).name() == STATE_HEX[probe.ON_TRACK]
+    rows, frames_asked = [], []
+    grid.probeSelected.connect(rows.append)
+    grid.frameRequested.connect(frames_asked.append)
+    height = grid.row_height()
+    QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(int(left + width / 2), height + 2))
+    assert rows == [0] and frames_asked and abs(frames_asked[-1] - 510) <= 2  # the second row shown: probe 0
+    QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(10, 2))
+    assert rows[-1] == 2 and len(frames_asked) == 1  # on the label: no frame
+    grid.set_selected(0)
+    grid.set_current(15)
+    assert not grid.grab().isNull()
+    grid.set_hint("Nothing to show")
+    assert grid.order() == [] and not grid.grab().isNull()
+    grid.close()
 
 
 if __name__ == "__main__":

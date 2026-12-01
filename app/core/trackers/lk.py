@@ -68,6 +68,7 @@ _REFERENCE = Param(
 
 class LucasKanade(TrackingAlgorithm):
     id = "lk"
+    size_param = "win_size"
     label = "Pyramidal Lucas-Kanade"
     description = "Sparse optical flow on an image pyramid (OpenCV calcOpticalFlowPyrLK)."
     params = (

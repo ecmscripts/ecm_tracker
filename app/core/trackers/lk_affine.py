@@ -352,6 +352,7 @@ class _AffineLkMatcher(Matcher):
 
 class AffineLucasKanade(TrackingAlgorithm):
     id = "lk_affine"
+    size_param = "win_size"
     parallel = True  # every window is matched on its own
     label = "Affine Lucas-Kanade"
     description = ("Lucas-Kanade whose window stretches, shears and rotates with the material. "
